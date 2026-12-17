@@ -7,7 +7,7 @@
 #
 # In the machine's flake:
 #
-#   inputs.poldq.url = "github:tunnell/poldq";
+#   inputs.poldq.url = "github:PolonaiseExperiment/poldq";
 #   inputs.poldq.inputs.nixpkgs.follows = "nixpkgs";
 #   ...
 #   modules = [ ./configuration.nix poldq.nixosModules.default ./example-host.nix ];
