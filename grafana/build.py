@@ -1,0 +1,3161 @@
+#!/usr/bin/env python3
+"""Generate every Grafana file of poldq: five dashboards and the alert rules.
+
+    python grafana/build.py           write the files
+    python grafana/build.py --check   exit 1 if the committed files are stale
+
+Output (committed; never edit by hand, edit this file and re-run):
+
+    grafana/dashboards/overview.json   uid poldq-overview   the shifter page
+    grafana/dashboards/signal.json     uid poldq-signal     RMS, readout, bands, modes, spectrum
+    grafana/dashboards/timeline.json   uid poldq-timeline   gaps, segments, live time, flags
+    grafana/dashboards/storage.json    uid poldq-storage    compression
+    grafana/dashboards/modes.json      uid poldq-modes      the wall display: modes, readout
+    grafana/alerting/rules.json        four alert rules, group "poldq"
+
+Standard library only. All table and column names come from
+src/poldq/schema.sql. Check the SQL with:
+    python -m poldq.sqlcheck grafana/dashboards grafana/alerting
+
+How to read this file: each dashboard is one function near the bottom. It is
+a list of `d.row(height, panel, panel, ...)` calls. Panels are made by seven
+helpers (stat, timeseries, table, state_timeline, heatmap, xychart, barchart)
+plus form() for the two plugin panels, and each panel carries its SQL as a
+multi-line string right next to it. `Dashboard.row` gives out panel ids and
+grid positions, so two panels can never share an id or overlap.
+
+Grafana rules the code depends on, read in the sources of Grafana (13.3.1,
+13.0.13) and of the PostgreSQL datasource plugin:
+  * Every panel carries "pluginVersion": the XY chart migrates options whose
+    pluginVersion is empty or below 11.1 as if they were the old format.
+  * $__timeFrom() and $__timeTo() become untyped strings, so cast them:
+    $__timeFrom()::timestamptz.
+  * TRAP 1: $__timeGroup(...) directly followed by a comma becomes
+    "... AS time"; so GROUP BY 1, 2, never GROUP BY $__timeGroup(...), x.
+    TRAP 2: macro arguments end at the first ")", so an argument is a plain
+    column, never a function call. poldq.sqlcheck reads macros the same way.
+  * A variable query without rows is an error, and "All" of a variable
+    without options sends "run IN ()". So every variable query returns a
+    placeholder row; see variable().
+  * Heatmap: options.filterValues.le defaults to 1e-9 and hides every cell
+    at or below it; decibels are negative. Grafana reads at most 1,000,000
+    rows of a query, and the spectrogram returns one per time bucket and
+    band; see SPECTROGRAM_BUCKETS.
+  * Alerts: a condition takes single numbers, so node B reduces the one
+    point of query A and node C compares B. A rule that names a contact
+    point which does not exist stops Grafana from starting, so the rules
+    name none. The NixOS module routes the label service=poldq to its
+    contact point.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import textwrap
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DASHBOARD_DIR = HERE / "dashboards"
+ALERTING_DIR = HERE / "alerting"
+
+# --- names shared with the NixOS module ----------------------------------------
+# Read-only datasource (PostgreSQL role grafana): every variable and alert,
+# and every panel but the two forms.
+DATASOURCE = {"type": "grafana-postgresql-datasource", "uid": "poldq-pg"}
+# Datasource of the two forms, the only panels that write (PostgreSQL role
+# poldq_settings: it may change mode_settings and add or move a levitation).
+SETTINGS_DATASOURCE = {"type": "grafana-postgresql-datasource", "uid": "poldq-settings"}
+# Business Forms panel plugin; the NixOS module pins this version.
+FORM_PANEL = "volkovlabs-form-panel"
+FORM_PANEL_VERSION = "6.3.6"
+FOLDER = "POLONAISE"
+RULE_GROUP = "poldq"
+# file name -> (uid, title). The order is the order of the header links.
+DASHBOARDS = {
+    "overview": ("poldq-overview", "POLONAISE DQ - Overview"),
+    "signal": ("poldq-signal", "POLONAISE DQ - Signal"),
+    "timeline": ("poldq-timeline", "POLONAISE DQ - Timeline"),
+    "storage": ("poldq-storage", "POLONAISE DQ - Storage"),
+    "modes": ("poldq-modes", "POLONAISE DQ - Modes"),
+}
+
+# --- Grafana facts (see the module docstring) --------------------------------
+# The version of the classic dashboard JSON that Grafana 13 writes.
+SCHEMA_VERSION = 42
+# Any version >= 11.1, so that no panel migration rewrites our options. 13.3.1
+# is the release the Grafana sources were read at.
+PLUGIN_VERSION = "13.3.1"
+GRID_COLUMNS = 24
+
+# --- time zone ------------------------------------------------------------------
+# The database stores UTC. Dashboards show Central European time: time axes
+# through the dashboard's "timezone", times in tables as text made in SQL by
+# local_time(). The daily live-time bars stay cut at UTC midnight.
+DISPLAY_TIMEZONE = "Europe/Berlin"
+
+# --- alert thresholds ---------------------------------------------------------
+# The two ages are also where the overview tiles "heartbeat age" and "age of
+# newest data" turn red (a test checks that tile and alert agree).
+HEARTBEAT_MAX_AGE_S = 30 * 60
+NO_NEW_FILE_MAX_AGE_S = 3 * 3600
+# Where the "age of newest data" tile turns yellow. Later than a healthy
+# 5 kHz run ever gets: 100 minutes of data + 15 minutes skip_recent + a scan
+# is about 2 hours.
+NO_NEW_FILE_WARN_AGE_S = 150 * 60
+# The bad-file alert counts bad and unreadable files the worker checked in
+# this window (a failed FLAC copy counts without it, see the rule). It is
+# twice the hour after which the worker tries an unreadable file again
+# (RETRY_FAILED_AFTER in src/poldq/worker.py), so such a file is still in
+# the window when its next try is stored.
+BAD_FILE_WINDOW_S = 2 * 3600
+
+# --- two numbers of src/poldq/schema.sql ---------------------------------------
+# View file_timeline starts a new segment after a gap longer than the first,
+# and flags a file OVERLAP that starts more than the second before the
+# previous one ended. The view decides; here the numbers only draw a line and
+# are quoted in descriptions (a test compares them with the view).
+GAP_TOLERANCE_S = 5.0
+OVERLAP_TOLERANCE_S = 1.0
+
+# --- time buckets -------------------------------------------------------------
+# Smallest bucket of every panel that groups chunks by time: twice the default
+# [metrics] chunk_s. A bucket inside a file then always holds a chunk, so an
+# empty bucket is a real pause. Raise it together with chunk_s.
+MIN_BUCKET = "2m"
+# Number of time buckets the spectrogram asks for. Its query returns a row per
+# bucket and band, and Grafana reads at most 1,000,000 rows. Grafana rounds
+# the bucket length, at worst down from just under 7 days to 1 day, so a time
+# range can get about 7 times this many buckets; a test checks the worst case.
+SPECTROGRAM_BUCKETS = 300
+# The "run median" spectrum is taken over at most this many files, the newest
+# in the time range. A spectrum has up to 1343 points (50 kHz with the default
+# [metrics]; 1153 at 5 kHz), so the database sorts at most 270,000 values
+# whatever the time range. Without a limit a year at 50 kHz is 70 million.
+MEDIAN_SPECTRUM_FILES = 200
+
+# Status colours are used for a verdict (on a file, on the worker's last pass,
+# on FLAC copies that failed) and nothing else. Ordinary series are blue so
+# that a green line is never read as "good".
+VERDICT_COLORS = {"good": "green", "warn": "yellow", "bad": "red", "unknown": "#808080"}
+SERIES_COLOR = "blue"
+NEUTRAL = "text"  # Grafana's name for the theme's text colour
+
+# --- the SQUID readout (view readout_state of src/poldq/schema.sql) -------------
+# Nothing records whether the SQUID is locked: the view INFERS a state per
+# chunk from the signal, and every title, text and description that shows
+# one says "inferred". The view decides; the numbers below only draw dashed
+# lines and are quoted in descriptions (tests compare them with the view and
+# with config/poldq.example.toml).
+# A chunk is out of lock when its output stood still this long (chunks.flat_s) ...
+OUT_OF_LOCK_FLAT_S = 0.1
+# ... or when it holds this many jumps or more (chunks.n_jumps); fewer make it 'jump' ...
+OUT_OF_LOCK_JUMPS = 10
+# ... or when the low bands and the pulse-tube lines hold less than this
+# share of its variance (column lf_share of the view).
+OUT_OF_LOCK_LF_SHARE = 0.1
+# The default of metrics.jump_min_v: the smallest change in volts that counts as a jump.
+JUMP_MIN_V = 0.1
+# The worker looks for jumps in the change of the signal over this time
+# (JUMP_LAG_S of src/poldq/metrics.py), in milliseconds.
+JUMP_LAG_MS = 0.5
+# Title of the alert rule on the readout; descriptions on the dashboards name it.
+READOUT_ALERT_TITLE = "poldq readout out of lock (inferred)"
+# The states of the view from best to worst: (state, text shown, colour).
+# A panel that groups chunks into time buckets shows the worst state of each
+# bucket: the number of a state is its place in this list, counted from 1,
+# and the bucket gets the highest. A bucket is green only if every chunk in
+# it was in lock; 'no data' (NaN or infinity in a chunk) and 'unknown'
+# (stored before the readout was measured) say that a chunk could not be judged.
+READOUT_STATES = [
+    ("in lock", "in lock (inferred)", VERDICT_COLORS["good"]),
+    ("unknown", "unknown", VERDICT_COLORS["unknown"]),
+    ("no data", "no data", VERDICT_COLORS["unknown"]),
+    ("jump", "jump (inferred)", VERDICT_COLORS["warn"]),
+    ("out of lock", "out of lock (inferred)", VERDICT_COLORS["bad"]),
+]
+# Most time buckets a readout timeline asks for (maxDataPoints). A state much
+# shorter than a pixel does not show: one 60 s chunk out of lock in a day
+# drawn 600 px wide is 0.4 px. A bucket of about 1/300 of the time range (5
+# minutes in a day) is about 2 px on the wall.
+READOUT_BUCKETS = 300
+
+
+# --- force noise and kicks ------------------------------------------------------
+# Smallest bucket of the force noise: a median over about 27 chunks, which
+# scatters by about 14 % in aN/rtHz (16 to 84 % of simulated buckets: 0.87
+# to 1.14 times the true value).
+FORCE_BUCKET = "30m"
+# A chunk in which the force on a mode did this many times the usual work is
+# marked as a kick. By chance that happens to one chunk in 5e8.
+KICK_RATIO = 20
+# The mark of a kick names every mode that did this many times its usual
+# work in the same minute: by chance one chunk in 150 does. A knock moves
+# several modes, but not all of them far.
+KICK_ALSO = 5
+
+
+def sql(text: str) -> str:
+    """Remove the Python indentation from a query written as a ''' block."""
+    return textwrap.dedent(text).strip()
+
+
+def local_time(column: str) -> str:
+    """SQL: a timestamptz as text in DISPLAY_TIMEZONE with zone and offset,
+    e.g. '2026-12-15 13:05:00 CET (UTC+01:00)', whatever the session's time
+    zone. Europe/Berlin has been UTC+1 (CET) or UTC+2 (CEST) since 1980."""
+    local = f"{column} AT TIME ZONE '{DISPLAY_TIMEZONE}'"
+    return (f"to_char({local}, 'YYYY-MM-DD HH24:MI:SS')"
+            f" || CASE WHEN {local} - ({column} AT TIME ZONE 'UTC') = interval '2 hours'"
+            " THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END")
+
+
+# =============================================================================
+# Small building blocks
+# =============================================================================
+
+
+def target(query: str, fmt: str) -> dict:
+    """One query. `fmt` is "table" or "time_series" (never left to default)."""
+    assert fmt in ("table", "time_series")
+    return {
+        "refId": "A",
+        "datasource": DATASOURCE,
+        "editorMode": "code",
+        "rawQuery": True,
+        "format": fmt,
+        "rawSql": sql(query),
+    }
+
+
+def override(field: str, properties: dict) -> dict:
+    """Field-config override for the result column called `field`."""
+    return {
+        "matcher": {"id": "byName", "options": field},
+        "properties": [{"id": key, "value": value} for key, value in properties.items()],
+    }
+
+
+def thresholds(*steps: tuple[str, float | None]) -> dict:
+    """thresholds(("green", None), ("red", 10)): green below 10, red from 10."""
+    return {"mode": "absolute", "steps": [{"color": c, "value": v} for c, v in steps]}
+
+
+def fixed(color: str) -> dict:
+    return {"mode": "fixed", "fixedColor": color}
+
+
+def from_one(color: str) -> dict:
+    """Properties of a count: in the text colour, `color` from 1."""
+    return {"color": {"mode": "thresholds"}, "thresholds": thresholds((NEUTRAL, None), (color, 1))}
+
+
+def value_mappings(values: dict[str, tuple[str, str]]) -> list[dict]:
+    """Value mapping: value as text -> (text to show, colour)."""
+    options = {
+        value: {"text": text, "color": color, "index": i}
+        for i, (value, (text, color)) in enumerate(values.items())
+    }
+    return [{"type": "value", "options": options}]
+
+
+def verdict_mappings() -> list[dict]:
+    """Value mapping good/warn/bad/unknown -> status colour (text unchanged)."""
+    return value_mappings({name: (name, color) for name, color in VERDICT_COLORS.items()})
+
+
+def colored_cell(mappings: list[dict]) -> dict:
+    """Override properties: a table cell filled with the colour of its mapping."""
+    return {
+        "mappings": mappings,
+        "custom.cellOptions": {"type": "color-background", "mode": "basic"},
+    }
+
+
+VERDICT_CELL = colored_cell(verdict_mappings())
+# heartbeat.ok, shown as a word. The colours are those of good and bad.
+LAST_PASS = {True: ("ok", VERDICT_COLORS["good"]), False: ("failed", VERDICT_COLORS["bad"])}
+LEGEND_OFF = {"showLegend": False, "displayMode": "list", "placement": "bottom", "calcs": []}
+LEGEND_ON = {"showLegend": True, "displayMode": "list", "placement": "bottom", "calcs": []}
+
+
+def panel(kind: str, title: str, description: str, w: int, query: str, fmt: str,
+          defaults: dict, overrides: list[dict], options: dict, **extra) -> dict:
+    """Common part of every panel. `w` is taken off again by Dashboard.row."""
+    return {
+        "w": w,
+        "type": kind,
+        "title": title,
+        "description": description,
+        "datasource": DATASOURCE,
+        "pluginVersion": PLUGIN_VERSION,
+        "targets": [target(query, fmt)],
+        "fieldConfig": {"defaults": defaults, "overrides": overrides},
+        "options": options,
+        **extra,
+    }
+
+
+# =============================================================================
+# The seven panel helpers
+# =============================================================================
+
+
+def stat(title: str, query: str, *, w: int, description: str,
+         overrides: list[dict], no_value: str = "no data",
+         text_mode: str = "value_and_name", wide_layout: bool = True,
+         fields: str = "") -> dict:
+    """Big numbers: one tile per numeric column of a one-row table query.
+
+    Units and colours differ per tile, so they are given as overrides.
+    `text_mode` "value" leaves out the column name. `fields` "/^x$/" shows
+    column x instead of the numeric columns, also when x is text.
+    `wide_layout` False: in a tile more than 2.5 times as wide as high
+    Grafana otherwise puts the name beside the value and gives the value a
+    third of the width (BigValueLayout, WideNoChartLayout); the strip of
+    short tiles on the wall needs the name above the value.
+    """
+    defaults = {"color": fixed(NEUTRAL), "noValue": no_value}
+    options = {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": fields, "values": False},
+        "textMode": text_mode,
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": wide_layout,
+    }
+    return panel("stat", title, description, w, query, "table", defaults, overrides, options)
+
+
+def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
+               style: str = "points", log_y: bool = False, axis_label: str = "",
+               y_min: float | None = None, y_max: float | None = None,
+               color: dict | None = None, line_at: float | None = None,
+               min_interval: str | None = None,
+               overrides: list[dict] | None = None) -> dict:
+    """Values over time. `style` is one of
+
+    "points"        One point per row. For queries with one row per file:
+                    the data has pauses, and a line would be drawn straight
+                    across a pause as if there were data in it.
+    "line"          Points joined by a thin line that stops at a NULL. Only
+                    for queries that group with $__timeGroup(..., NULL):
+                    Grafana then puts a NULL into every bucket without
+                    data, so a pause is a gap in the line.
+    "stacked_bars"  One bar from each time stamp to the next.
+
+    `min_interval` is the smallest $__interval the panel asks for.
+    """
+    if style == "points":
+        custom = {"drawStyle": "points", "pointSize": 3, "showPoints": "always"}
+    elif style == "line":
+        custom = {"drawStyle": "line", "lineInterpolation": "linear", "lineWidth": 1,
+                  "spanNulls": False, "pointSize": 3, "showPoints": "always"}
+    elif style == "stacked_bars":
+        custom = {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 0,
+            "barAlignment": 1,  # bar starts at its time stamp (a day starts at midnight)
+            "stacking": {"mode": "normal", "group": "A"},
+        }
+    else:
+        raise ValueError(f"unknown style {style!r}")
+    custom["axisLabel"] = axis_label
+    if log_y:
+        custom["scaleDistribution"] = {"type": "log", "log": 10}
+    defaults: dict = {"unit": unit, "custom": custom, "color": color or fixed(SERIES_COLOR)}
+    if y_min is not None:
+        defaults["min"] = y_min
+    if y_max is not None:
+        defaults["max"] = y_max
+    if line_at is not None:
+        # One dashed reference line. The base step is transparent on purpose.
+        defaults["thresholds"] = thresholds(("transparent", None), (NEUTRAL, line_at))
+        custom["thresholdsStyle"] = {"mode": "dashed"}
+    options = {"legend": LEGEND_ON, "tooltip": {"mode": "multi", "sort": "none"}}
+    extra = {"interval": min_interval} if min_interval else {}
+    return panel("timeseries", title, description, w, query, "time_series",
+                 defaults, overrides or [], options, **extra)
+
+
+def table(title: str, query: str, *, w: int, description: str,
+          overrides: list[dict] | None = None) -> dict:
+    """Rows as they come from the query (sort and LIMIT in SQL)."""
+    defaults = {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}
+    options = {"showHeader": True, "cellHeight": "sm"}
+    return panel("table", title, description, w, query, "table", defaults, overrides or [], options)
+
+
+def state_timeline(title: str, query: str, *, w: int, description: str,
+                   mappings: list[dict] | None = None, show_value: str = "auto",
+                   legend: bool = True, line_width: int = 0,
+                   buckets: int | None = None) -> dict:
+    """Coloured bars over time, in one of two forms.
+
+    Without `buckets`, a table query returns "time" (state start), a second
+    time column (state end), then one text column with the state.
+    With `buckets`, the query groups by $__timeGroup(..., $__interval, NULL)
+    and returns "time" and one number per time bucket, which `mappings`
+    turn into text and colour: a state lasts from its bucket to the next,
+    and a bucket without data is a gap. `buckets` is the most buckets the
+    panel asks for (maxDataPoints); the smallest bucket is MIN_BUCKET.
+    """
+    defaults = {
+        "color": fixed(SERIES_COLOR),  # used for states that have no mapping
+        "mappings": mappings or [],
+        "custom": {"lineWidth": line_width, "fillOpacity": 80},
+    }
+    options = {
+        "mergeValues": True,
+        "showValue": show_value,
+        "alignValue": "center",
+        "rowHeight": 0.9,
+        "legend": LEGEND_ON if legend else LEGEND_OFF,
+        "tooltip": {"mode": "single", "sort": "none"},
+    }
+    if buckets is None:
+        return panel("state-timeline", title, description, w, query, "table", defaults, [], options)
+    return panel("state-timeline", title, description, w, query, "time_series", defaults, [],
+                 options, interval=MIN_BUCKET, maxDataPoints=buckets)
+
+
+def heatmap(title: str, query: str, *, w: int, description: str,
+            y_unit: str, cell_unit: str, value_name: str) -> dict:
+    """Pre-bucketed heatmap. The query returns long rows (time, metric, value).
+    Grafana makes each metric one y bucket, all of the same height, sorted by
+    the metric read as a number: metric is the lower edge of the band as text."""
+    options = {
+        "calculate": False,
+        "rowsFrame": {"layout": "ge", "value": value_name},
+        "yAxis": {"axisPlacement": "left", "unit": y_unit, "reverse": False},
+        "cellValues": {"unit": cell_unit},
+        # One hue, low values fade into the background. Blue, because green,
+        # yellow, orange and red mean a verdict on these dashboards.
+        "color": {"mode": "scheme", "scheme": "Blues", "fill": "dark-orange",
+                  "scale": "exponential", "exponent": 0.5, "steps": 64, "reverse": False},
+        # The default (1e-9) hides every cell <= 1e-9. Decibels are negative.
+        "filterValues": {"le": -1e9},
+        "cellGap": 0,
+        "showValue": "never",
+        "legend": {"show": True},
+        "tooltip": {"mode": "single", "yHistogram": False, "showColorScale": True},
+        "exemplars": {"color": "rgba(255,0,255,0.7)"},
+    }
+    # interval = smallest $__interval, maxDataPoints = range / $__interval
+    # before Grafana rounds it.
+    return panel("heatmap", title, description, w, query, "time_series", {}, [], options,
+                 interval=MIN_BUCKET, maxDataPoints=SPECTROGRAM_BUCKETS)
+
+
+def xychart(title: str, query: str, *, w: int, description: str, x: str,
+            x_unit: str, x_label: str, y_unit: str, y_label: str,
+            colors: dict[str, str], log_x: bool = True) -> dict:
+    """Lines of y against x, y on a log axis. Table query, one row per point;
+    column `x` is the x axis, every other numeric column is one line.
+    `colors` gives the colour of each y column."""
+    defaults = {
+        "unit": y_unit,  # the y columns share one axis because they share a unit
+        "custom": {
+            "show": "lines",
+            "lineWidth": 1,
+            "axisLabel": y_label,
+            "scaleDistribution": {"type": "log", "log": 10},
+        },
+    }
+    overrides = [override(x, {"unit": x_unit, "custom.axisLabel": x_label, **(
+        {} if log_x else {"custom.scaleDistribution": {"type": "linear"}})})]
+    overrides += [override(column, {"color": fixed(color)}) for column, color in colors.items()]
+    options = {
+        "mapping": "auto",
+        "series": [{"x": {"matcher": {"id": "byName", "options": x}}}],
+        "legend": LEGEND_ON,
+        "tooltip": {"mode": "single", "sort": "none"},
+    }
+    return panel("xychart", title, description, w, query, "table", defaults, overrides, options)
+
+
+def barchart(title: str, query: str, *, w: int, description: str, x: str) -> dict:
+    """One horizontal bar per row of a table query; column `x` is the label."""
+    defaults = {"unit": "none", "color": fixed(SERIES_COLOR),
+                "custom": {"fillOpacity": 80, "lineWidth": 0}}
+    options = {
+        "xField": x,
+        "orientation": "horizontal",
+        "showValue": "always",
+        "stacking": "none",
+        "barWidth": 0.8,
+        "groupWidth": 0.7,
+        "legend": LEGEND_OFF,
+        "tooltip": {"mode": "single", "sort": "none"},
+    }
+    return panel("barchart", title, description, w, query, "table", defaults, [], options)
+
+
+# =============================================================================
+# The forms that edit tables mode_settings and levitations (Business Forms)
+# =============================================================================
+# Read from the plugin's source at tag v6.3.6 (github.com/grafana/business-forms:
+# src/types/panel.ts, src/components/FormPanel/FormPanel.tsx, src/utils/request.ts,
+# and useDatasourceRequest of @volkovlabs/components 4.6.0).
+#   * A request with method "datasource" runs `payload` as the query of the
+#     datasource named by uid in `datasource`. Before that the query is turned
+#     into JSON text and passed through Grafana's variable interpolation, with
+#     the object returned by `getPayload` as variable "payload": so the SQL
+#     reads ${payload.f0_hz}. That object is pasted into the SQL as it is, so
+#     getPayload returns ready SQL literals and nothing a user typed.
+#   * After the initial request every element with a `fieldName` takes the
+#     value of that column in the last row of the result.
+#   * A "number" element turns an empty input into 0, so f0 is a "string"
+#     element: empty means NULL.
+#   * `elementValueChanged` runs after every change; here it reloads the row
+#     of the chosen mode. `sync` false: a dashboard refresh does not overwrite
+#     what someone is typing.
+# The only SQL that writes: UPDATE_MODE_SQL and BEGIN_LEVITATION_SQL.
+# poldq.sqlcheck lets them through because each is the update payload of a
+# form panel, and only in these shapes.
+
+_JS_VALUES = sql("""
+    const value = {};
+    context.panel.elements.forEach((element) => { value[element.id] = element.value; });
+""")
+# The choice "levitation/mode" as two SQL literals, or NULL (matches no row)
+# if either is anything but letters, digits, "_", "." and "-".
+_JS_KEY = r"""const key = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));
+const levitation = key ? "'" + key[1] + "'" : 'NULL';
+const name = key ? "'" + key[2] + "'" : 'NULL';"""
+
+READ_MODE_PAYLOAD = _JS_VALUES + "\n" + _JS_KEY + "\nreturn { levitation, name };"
+
+# A value that is not a valid number becomes a fixed text, which PostgreSQL
+# refuses with "invalid input syntax for type double precision: <the text>";
+# the panel shows that error and nothing is saved.
+UPDATE_MODE_PAYLOAD = _JS_VALUES + "\n" + _JS_KEY + "\n" + sql("""
+    const optional = (raw, what) => {
+      const text = String(raw ?? '').trim();
+      const number = Number(text);
+      return text === '' ? 'NULL'
+        : (Number.isFinite(number) && number > 0 ? String(number) : "'" + what + " must be empty or a positive number'");
+    };
+    const halfWidth = Number(value.half_width_hz);
+    return {
+      levitation,
+      name,
+      f0_hz: optional(value.f0_hz, 'f0'),
+      half_width_hz: Number.isFinite(halfWidth) && halfWidth > 0 ? String(halfWidth)
+        : "'half width must be a positive number of Hz'",
+      check_snr: value.check_snr === true ? 'true' : 'false',
+      conv_per_v: optional(value.conv_per_v, 'calibration'),
+      modal_mass: optional(value.modal_mass, 'mass'),
+      q: optional(value.q, 'Q'),
+    };
+""")
+
+READ_MODE_SQL = """
+    SELECT levitation || '/' || name AS key, f0_hz, half_width_hz, check_snr, conv_per_v, modal_mass, q
+    FROM mode_settings
+    WHERE levitation = ${payload.levitation} AND name = ${payload.name}
+"""
+
+# An empty f0 hands the mode back to the worker (source 'auto'), which then
+# fills in the strongest free line of the next file. RETURNING tells the
+# panel whether a row was changed.
+UPDATE_MODE_SQL = """
+    UPDATE mode_settings
+    SET f0_hz = ${payload.f0_hz},
+        half_width_hz = ${payload.half_width_hz},
+        check_snr = ${payload.check_snr},
+        conv_per_v = ${payload.conv_per_v},
+        modal_mass = ${payload.modal_mass},
+        q = ${payload.q},
+        source = CASE WHEN ${payload.f0_hz} IS NULL THEN 'auto' ELSE 'manual' END,
+        updated_at = now(),
+        updated_by = ${__user.login:sqlstring}
+    WHERE levitation = ${payload.levitation} AND name = ${payload.name}
+    RETURNING name
+"""
+
+# The time is typed as it is shown on these dashboards, and PostgreSQL reads
+# it in that zone. 'default' cannot move (schema.sql), nor can an empty name
+# be saved.
+BEGIN_LEVITATION_PAYLOAD = _JS_VALUES + "\n" + r"""const name = String(value.name ?? '').trim();
+const since = String(value.since ?? '').trim();
+return {
+  name: /^[A-Za-z0-9_.-]+$/.test(name) && name !== 'default' ? "'" + name + "'" : "''",
+  since: /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(since) ? "'" + since + " """ + DISPLAY_TIMEZONE + r"""'"
+    : "'the time must look like 2030-03-10 14:00'",
+};"""
+
+BEGIN_LEVITATION_SQL = """
+    INSERT INTO levitations (name, since, updated_by)
+    VALUES (${payload.name}, ${payload.since}, ${__user.login:sqlstring})
+    ON CONFLICT (name) DO UPDATE SET since = EXCLUDED.since, updated_by = EXCLUDED.updated_by
+    RETURNING name
+"""
+
+
+def after_save_code(what: str, saved: str, nothing: str) -> str:
+    """What the panel says when its request has come back."""
+    return sql("""
+        const frames = (context.panel.response && context.panel.response.data) || [];
+        if (!context.panel.response) {
+          return;
+        }
+        if (frames.some((frame) => frame.length > 0)) {
+          context.grafana.notifySuccess(['WHAT', 'SAVED']);
+          context.grafana.refresh();
+        } else {
+          context.grafana.notifyError(['WHAT', 'NOTHING']);
+        }
+    """).replace("WHAT", what).replace("SAVED", saved).replace("NOTHING", nothing)
+
+
+ON_CHANGE_CODE = sql("""
+    if (context.element.id === 'key' && context.panel.initialRequest) {
+      context.panel.initialRequest();
+    }
+""")
+
+
+def form_request(query: str, payload_code: str, code: str) -> dict:
+    """The "initial" or "update" request of the form: one SQL query on the
+    settings datasource."""
+    return {
+        "method": "datasource",
+        "datasource": SETTINGS_DATASOURCE["uid"],
+        "url": "",
+        "header": [],
+        "contentType": "application/json",
+        "payloadMode": "custom",
+        "getPayload": payload_code,
+        "payload": {"refId": "A", "datasource": SETTINGS_DATASOURCE, "editorMode": "code",
+                    "rawQuery": True, "format": "table", "rawSql": sql(query)},
+        "code": code,
+        "highlight": False,
+        "highlightColor": "red",
+        "confirm": True,
+    }
+
+
+def form_element(id_: str, title: str, kind: str, tooltip: str, **extra) -> dict:
+    return {"uid": f"mode-settings-{id_}", "id": id_, "title": title, "type": kind,
+            "labelWidth": 14, "width": None, "tooltip": tooltip, "section": "", "unit": "",
+            "hidden": False, **extra}
+
+
+def form(title: str, *, w: int, description: str, query: str, elements: list[dict],
+         initial: dict, update: dict, modal: dict, on_change: str = "") -> dict:
+    """One form panel. `query` is the panel's own, for the choices of a select."""
+    button = {"variant": "hidden", "text": "", "icon": "process",
+              "foregroundColor": "", "backgroundColor": ""}
+    options = {
+        "sync": False,
+        "initial": initial,
+        "updateEnabled": "auto",
+        "update": update,
+        "resetAction": {"mode": "initial", "code": "", "datasource": "", "getPayload": "",
+                        "payload": {}, "confirm": False},
+        "buttonGroup": {"orientation": "left", "size": "md"},
+        "submit": {"variant": "primary", "text": "Save", "icon": "save",
+                   "foregroundColor": "", "backgroundColor": ""},
+        "reset": {**button, "text": "Reset"},
+        "saveDefault": {"variant": "hidden", "text": "Save Default", "icon": "save"},
+        "elements": elements,
+        "layout": {"variant": "single", "sections": [], "padding": 10,
+                   "orientation": "horizontal", "sectionVariant": "default"},
+        "confirmModal": {
+            **modal,
+            "columns": {"include": ["name", "oldValue", "newValue"], "name": "Field",
+                        "oldValue": "Old value", "newValue": "New value"},
+            "confirm": "Save",
+            "cancel": "Cancel",
+            "elementDisplayMode": "all",
+        },
+        "elementValueChanged": on_change,
+    }
+    return {
+        "w": w,
+        "type": FORM_PANEL,
+        "title": title,
+        "description": description,
+        "datasource": SETTINGS_DATASOURCE,
+        "pluginVersion": FORM_PANEL_VERSION,
+        "targets": [{"refId": "A", "datasource": SETTINGS_DATASOURCE, "editorMode": "code",
+                     "rawQuery": True, "format": "table", "rawSql": query}],
+        "options": options,
+    }
+
+
+def mode_settings_form(title: str, *, w: int, description: str) -> dict:
+    """Choose a mode of a levitation, change its values, save."""
+    return form(
+        title, w=w, description=description,
+        # The newest levitation first.
+        query=("SELECT s.levitation || '/' || s.name AS key FROM mode_settings s "
+               "JOIN levitations l ON l.name = s.levitation ORDER BY l.since DESC, s.name"),
+        initial={**form_request(READ_MODE_SQL, READ_MODE_PAYLOAD, ""), "confirm": False},
+        update=form_request(UPDATE_MODE_SQL, UPDATE_MODE_PAYLOAD, after_save_code(
+            "Mode settings", "Saved. The worker uses it from its next pass.",
+            "Nothing saved: choose a mode first.")),
+        on_change=ON_CHANGE_CODE,
+        modal={"title": "Save mode settings",
+               "body": "New files use these values from the worker's next pass; the calibration "
+                       "applies to every file of the levitation at once."},
+        elements=[
+            # Choices: column key of the panel's own query (refId A).
+            form_element("key", "Levitation/mode", "select", "The mode to change.", value="",
+                         optionsSource="Query", options=[], allowCustomValue=False,
+                         queryOptions={"source": "A", "value": "key", "label": "key"}),
+            form_element("f0_hz", "f0 (Hz)", "string",
+                         "Centre frequency. Empty: not known, the worker detects it.",
+                         value="", fieldName="f0_hz"),
+            form_element("half_width_hz", "Half width (Hz)", "number",
+                         "The peak is searched within f0 +- this.", value=0.5, min=0.001,
+                         fieldName="half_width_hz"),
+            form_element("check_snr", "Check SNR", "boolean",
+                         "Whether a weak line makes a file warn.", value=False,
+                         fieldName="check_snr"),
+            form_element("conv_per_v", "Calibration (m/V)", "string",
+                         "Motion per volt, e.g. 2e-7 (rad/V with a moment of inertia as mass). "
+                         "Empty: not known, no temperature.", value="", fieldName="conv_per_v"),
+            form_element("modal_mass", "Mass (kg)", "string",
+                         "Modal mass, e.g. 1e-6. Empty: not known, no temperature.",
+                         value="", fieldName="modal_mass"),
+            form_element("q", "Quality factor Q", "string",
+                         "Frequency over the width of the resonance, e.g. 1e6; empty: not known, "
+                         "no temperature from the force noise.", value="", fieldName="q"),
+        ])
+
+
+def levitation_form(title: str, *, w: int, description: str) -> dict:
+    """Begin a levitation, or move the start of one."""
+    return form(
+        title, w=w, description=description,
+        query="SELECT name FROM levitations ORDER BY since DESC",
+        initial={**form_request("SELECT name FROM levitations WHERE name IS NULL", "return {};", ""),
+                 "confirm": False},
+        update=form_request(BEGIN_LEVITATION_SQL, BEGIN_LEVITATION_PAYLOAD, after_save_code(
+            "Levitation", "Saved. The worker processes the files after its start again.", "Nothing saved.")),
+        modal={"title": "Begin a levitation",
+               "body": "Every file from this time on is processed again, with new modes."},
+        elements=[
+            form_element("name", "Name", "string", "Letters, digits, '_', '.' and '-'. A name that "
+                         "exists moves the start of that levitation; 'default' cannot move.", value=""),
+            form_element("since", "Since", "string",
+                         "When it began, Central European time, like 2030-03-10 14:00.", value=""),
+        ])
+
+
+# =============================================================================
+# Dashboard: layout, variables, links
+# =============================================================================
+
+
+def variable(name: str, label: str, query: str, *, multi: bool) -> dict:
+    """A template variable filled by a query.
+
+    In SQL a variable is always written  column IN (${name:sqlstring}).
+
+    THE QUERY MUST ALWAYS RETURN AT LEAST ONE ROW, or the variable goes into
+    an error state and the panels send "run IN ()" (see the module
+    docstring). So each query below is written as
+
+        SELECT coalesce(x.col, '(placeholder)') ...
+        FROM (SELECT 1) AS one
+        LEFT JOIN ( <the real query> ) AS x ON true
+
+    which gives the rows of the real query, or one placeholder row if it has
+    none. The placeholder matches nothing, so the panels show "No data".
+    """
+    text = sql(query)
+    var = {
+        "name": name,
+        "label": label,
+        "type": "query",
+        "datasource": DATASOURCE,
+        # Object form (Grafana >= 12.4), so that `poldq check-sql` finds the
+        # SQL under the key "rawSql" like every other query.
+        "query": {"refId": name, "editorMode": "code", "rawQuery": True,
+                  "format": "table", "rawSql": text},
+        "definition": text,
+        # 2 = run the query again whenever the time range changes, and every
+        # auto-refresh changes it. So a new run, and the first data in place
+        # of the placeholder row, appear without reloading the page. (1 would
+        # be: only when the dashboard is loaded.)
+        "refresh": 2,
+        "sort": 0,  # keep the order of the query
+        "multi": multi,
+        "includeAll": multi,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+    }
+    if multi:
+        var["current"] = {"selected": True, "text": ["All"], "value": ["$__all"]}
+    return var
+
+
+def var_run() -> dict:
+    return variable(
+        "run", "Run", multi=True,
+        query="""
+            SELECT coalesce(r.run, '(no data yet)') AS run
+            FROM (SELECT 1) AS one
+            LEFT JOIN (
+                SELECT run, max(mtime) AS newest
+                FROM files
+                GROUP BY run
+            ) AS r ON true
+            ORDER BY r.newest DESC
+        """,
+    )
+
+
+def var_mode() -> dict:
+    # Every mode of table mode_settings, also one whose frequency is not known
+    # yet, so the list does not depend on the time range.
+    return variable(
+        "mode", "Mode", multi=True,
+        query="""
+            SELECT coalesce(m.name, '(no modes)') AS mode
+            FROM (SELECT 1) AS one
+            LEFT JOIN (
+                SELECT DISTINCT name
+                FROM mode_settings
+            ) AS m ON true
+            ORDER BY m.name
+        """,
+    )
+
+
+def var_file() -> dict:
+    # Files with data in the time range: a file that started before the range
+    # and ends inside it counts too, otherwise "Last 1 hour" would rarely
+    # offer any file (a 5 kHz file is 100 minutes long). Newest first, so the
+    # default is the latest file.
+    return variable(
+        "file", "File", multi=False,
+        query="""
+            SELECT
+                coalesce(f.name, '(no file in this time range)') AS __text,
+                coalesce(f.path, '(no file in this time range)') AS __value
+            FROM (SELECT 1) AS one
+            LEFT JOIN (
+                SELECT name, path, t_start
+                FROM files
+                WHERE t_end >= $__timeFrom()::timestamptz
+                  AND t_start <= $__timeTo()::timestamptz
+                  AND run IN (${run:sqlstring})
+                ORDER BY t_start DESC
+                LIMIT 1000
+            ) AS f ON true
+            ORDER BY f.t_start DESC
+        """,
+    )
+
+
+class Dashboard:
+    """One dashboard, built row by row.
+
+    `row` is the only way to add panels. It numbers them 1, 2, 3, ... and
+    places them left to right, each row below the previous one, so ids are
+    unique and panels cannot overlap.
+    """
+
+    def __init__(self, key: str, *, time_from: str, refresh: str, variables: list[dict]):
+        self.key = key
+        self.uid, self.title = DASHBOARDS[key]
+        self.time_from = time_from
+        self.refresh = refresh
+        self.variables = variables
+        self.panels: list[dict] = []
+        self.annotations: list[dict] = []
+        self._y = 0
+
+    def annotate(self, name: str, query: str, color: str) -> None:
+        """Vertical marks on every time axis: rows (time, text)."""
+        self.annotations.append({"name": name, "datasource": DATASOURCE, "enable": True, "hide": False,
+                                 "iconColor": color, "target": target(query, "table")})
+
+    def row(self, height: int, *panels: dict) -> None:
+        total = sum(p["w"] for p in panels)
+        if total > GRID_COLUMNS:
+            raise ValueError(f"{self.key}: row is {total} wide, the grid has {GRID_COLUMNS} columns")
+        x = 0
+        for p in panels:
+            body = dict(p)
+            w = body.pop("w")
+            self.panels.append({
+                "id": len(self.panels) + 1,
+                "gridPos": {"h": height, "w": w, "x": x, "y": self._y},
+                **body,
+            })
+            x += w
+        self._y += height
+
+    def json(self) -> dict:
+        links = [
+            {"type": "link", "title": title.split(" - ")[-1], "url": f"/d/{uid}",
+             "icon": "dashboard", "tooltip": title, "tags": [], "asDropdown": False,
+             "targetBlank": False, "includeVars": True, "keepTime": True}
+            for uid, title in DASHBOARDS.values() if uid != self.uid
+        ]
+        return {
+            "uid": self.uid,
+            "title": self.title,
+            "tags": ["poldq"],
+            "schemaVersion": SCHEMA_VERSION,
+            "editable": True,
+            # The same zone for everyone, whatever their browser says.
+            "timezone": DISPLAY_TIMEZONE,
+            "graphTooltip": 1,  # shared crosshair
+            "time": {"from": self.time_from, "to": "now"},
+            "refresh": self.refresh,
+            "links": links,
+            "templating": {"list": self.variables},
+            "annotations": {"list": self.annotations},
+            "panels": self.panels,
+        }
+
+
+# =============================================================================
+# Panels that more than one dashboard shows
+# =============================================================================
+# The overview and the wall display (dashboard modes) show the same worker
+# and data tiles, made here once, so that on both they turn red where the
+# alerts fire (a test compares them).
+
+# A count of FLAC copies that went wrong.
+FAILED_COPIES = {"unit": "none", **from_one(VERDICT_COLORS["bad"])}
+
+
+def worker_tile(*, w: int, wide_layout: bool = True) -> dict:
+    return stat(
+        "Worker",
+        w=w,
+        wide_layout=wide_layout,
+        description=(
+            "The newest heartbeat of the poldq worker: its age, whether its last pass over "
+            "the archive worked, and how many files are still to process. Current state: not "
+            "affected by the time range or the run. The age is yellow from "
+            f"{HEARTBEAT_MAX_AGE_S // 2 // 60} minutes and red from "
+            f"{HEARTBEAT_MAX_AGE_S // 60} minutes. 'last pass' is red and reads 'failed' when "
+            "the worker is running but a whole pass failed, for example because the archive "
+            "is not mounted. Either of them fires the alert after 5 more minutes. 'files "
+            "pending' reads 'unknown' when the worker does not know the number. When it is "
+            "red: the worker's own message is in the table 'Worker status' on dashboard "
+            f"{DASHBOARDS['overview'][1]}; then look at the service on the machine that runs "
+            "it (systemctl status poldq)."
+        ),
+        no_value="no heartbeat",
+        # Newest row wins if several workers ever wrote one. heartbeat.ok
+        # becomes 1 or 0 because the tiles show numbers only; the mapping
+        # below turns it back into a word.
+        query="""
+            SELECT
+                extract(epoch FROM now() - at)::float8 AS "heartbeat age",
+                (CASE WHEN ok THEN 1 ELSE 0 END)::float8 AS "last pass",
+                n_pending::float8 AS "files pending"
+            FROM heartbeat
+            ORDER BY at DESC
+            LIMIT 1
+        """,
+        overrides=[
+            override("heartbeat age", {
+                "unit": "s",
+                "color": {"mode": "thresholds"},
+                "thresholds": thresholds(("green", None),
+                                         ("yellow", HEARTBEAT_MAX_AGE_S // 2),
+                                         ("red", HEARTBEAT_MAX_AGE_S)),
+            }),
+            override("last pass", {
+                "mappings": value_mappings({"1": LAST_PASS[True], "0": LAST_PASS[False]}),
+            }),
+            # n_pending is NULL when the worker does not know the number.
+            # That alone is no fault ('last pass' shows faults), so the
+            # text has no status colour. Without this mapping the tile
+            # would print the panel's "no heartbeat".
+            override("files pending", {
+                "unit": "none",
+                "mappings": [{"type": "special", "options": {
+                    "match": "null",
+                    "result": {"text": "unknown", "color": NEUTRAL, "index": 0},
+                }}],
+            }),
+        ],
+    )
+
+
+def newest_data_tile(*, w: int, text_mode: str = "value_and_name",
+                     wide_layout: bool = True) -> dict:
+    return stat(
+        "Newest data",
+        w=w,
+        text_mode=text_mode,
+        wide_layout=wide_layout,
+        description=(
+            "Time since the end of the newest data in the database, of all runs. Current "
+            "state: not affected by the time range or the run. Normally up to about 2 hours "
+            "at 5 kHz: a file is 100 minutes long and is processed about 20 minutes after it "
+            f"ends. Yellow from {NO_NEW_FILE_WARN_AGE_S / 3600:g} hours; red from "
+            f"{NO_NEW_FILE_MAX_AGE_S // 3600} hours, which is when the alert fires. A "
+            "negative age means the clock of the DAQ PC is ahead. When it is red: if "
+            "'Worker' is red too, start there. Otherwise files may be waiting ('files "
+            "pending' in 'Worker'), the new run folder may be outside the worker's scope "
+            "(archive.runs and archive.ignore_file in its configuration), or the DAQ "
+            "stopped writing files."
+        ),
+        no_value="no data yet",
+        # An aggregate without GROUP BY: always one row, NULL without files.
+        # The worker accepts files stamped up to an hour after its own
+        # clock, so the age can be as low as minus one hour.
+        query="""
+            SELECT extract(epoch FROM now() - max(t_end))::float8 AS "age of newest data"
+            FROM files
+        """,
+        overrides=[
+            override("age of newest data", {
+                "unit": "s",
+                "color": {"mode": "thresholds"},
+                "thresholds": thresholds(("green", None),
+                                         ("yellow", NO_NEW_FILE_WARN_AGE_S),
+                                         ("red", NO_NEW_FILE_MAX_AGE_S)),
+            }),
+        ],
+    )
+
+
+def readout_timeline(*, w: int, legend: bool) -> dict:
+    """The inferred state of the SQUID readout (view readout_state) over the
+    time range, as the worst state of each time bucket (READOUT_STATES)."""
+    numbers = "\n".join(f"                        WHEN '{state}' THEN {number}"
+                        for number, (state, _text, _color) in enumerate(READOUT_STATES, 1))
+    return state_timeline(
+        "SQUID readout (inferred)",
+        w=w,
+        legend=legend,
+        buckets=READOUT_BUCKETS,
+        mappings=value_mappings({str(number): (text, color) for number, (_state, text, color)
+                                 in enumerate(READOUT_STATES, 1)}),
+        description=(
+            "The state of the SQUID readout, INFERRED from the recorded signal: nothing "
+            "records whether the SQUID is locked (view readout_state). Every chunk of data "
+            "gets a state. Red, 'out of lock (inferred)': the output stood still for "
+            f"{OUT_OF_LOCK_FLAT_S:g} s or longer (an unlocked loop rails at a constant value), "
+            f"or the chunk holds {OUT_OF_LOCK_JUMPS} or more jumps, or the low-frequency bands "
+            f"and the pulse-tube lines hold less than {100 * OUT_OF_LOCK_LF_SHARE:g} % of its "
+            "variance (a working readout of a sensor in a cryostat is dominated by the "
+            "cryostat's vibration; a readout that does not measure flux shows noise without "
+            "it). Yellow, 'jump (inferred)': 1 to "
+            f"{OUT_OF_LOCK_JUMPS - 1} jumps, each a flux jump or a reset of the flux-locked "
+            "loop; the step also makes the mode amplitudes of that chunk read high. Green, "
+            "'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the "
+            "chunk) or 'unknown' (processed before the readout was measured). The strip is "
+            "cut into time buckets of about 1/300 of the time range, and each bucket shows "
+            "the worst state of its chunks, so one bad chunk is never hidden; hover over a "
+            "bar for its time. Where there is no bar, no chunk was stored (no file, or a "
+            "gap between files). A file that ends in zeros (an aborted acquisition) also "
+            "reads out of lock in its last chunk. When it is red: check "
+            "the SQUID electronics and lock the SQUID again; the numbers behind the states "
+            f"are in the 'Readout' panels of dashboard {DASHBOARDS['signal'][1]}. Out of "
+            "lock in a file checked in the last "
+            f"{BAD_FILE_WINDOW_S // 3600} hours also fires the alert "
+            f"'{READOUT_ALERT_TITLE}'."
+        ),
+        # The files are chosen first, by overlap with the time range and by
+        # run, and handed to the view as an array of paths. PostgreSQL pushes
+        # a condition on `path` into the view, because the view's window
+        # function is partitioned by path, but not one on t or run: the
+        # view would then read every chunk ever stored, and the band rows of
+        # each, on every refresh. Measured on PostgreSQL 17 with a year of
+        # chunks: 3.4 s with the filter on the view's output, 26 ms this way.
+        query=f"""
+            SELECT
+                $__timeGroup(r.t, $__interval, NULL) AS "time",
+                max(CASE r.state
+{numbers}
+                    END) AS state
+            FROM readout_state r
+            WHERE $__timeFilter(r.t)
+              AND r.path = ANY (ARRAY(
+                  SELECT f.path
+                  FROM files f
+                  WHERE f.t_end >= $__timeFrom()::timestamptz
+                    AND f.t_start <= $__timeTo()::timestamptz
+                    AND f.run IN (${{run:sqlstring}})
+              ))
+            GROUP BY 1
+            ORDER BY 1
+        """,
+    )
+
+
+# The low-frequency bands (table band_power) and the pulse-tube lines
+# (chunks.pt_power_v2), one series each, per time bucket. A band is named by
+# its edges, the lower one padded as in MODE_SERIES, so that the text order
+# of the names, which Grafana keeps, is the order of the frequencies; the
+# pulse-tube lines sort after the bands. A chunk without them (no
+# metrics.pulse_tube_hz, or no harmonic measured) adds no row, so without
+# them the series is absent. `aggregate` works on x.power_v2 (V^2).
+BAND_SERIES = ("lpad(to_char(b.f_lo, 'FM9990.00'), 7) || ' to '"
+               " || to_char(b.f_hi, 'FM9990.00') || ' Hz'")
+PULSE_TUBE_SERIES = "pulse-tube lines"
+BAND_SQL = """
+    SELECT
+        $__timeGroup(x.t, $__interval, NULL) AS "time",
+        x.series AS metric,
+        {aggregate} AS {name}
+    FROM (
+        SELECT b.t, {band} AS series, b.power_v2
+        FROM band_power b
+        JOIN files f USING (path)
+        WHERE $__timeFilter(b.t)
+          AND f.run IN (${{run:sqlstring}})
+        UNION ALL
+        SELECT c.t, '{pulse_tube}' AS series, c.pt_power_v2 AS power_v2
+        FROM chunks c
+        JOIN files f USING (path)
+        WHERE $__timeFilter(c.t)
+          AND f.run IN (${{run:sqlstring}})
+          AND c.pt_power_v2 IS NOT NULL
+    ) AS x
+    GROUP BY 1, 2
+    ORDER BY 1, 2
+"""
+
+
+def band_sql(aggregate: str, name: str) -> str:
+    return BAND_SQL.format(aggregate=aggregate, name=name, band=BAND_SERIES,
+                           pulse_tube=PULSE_TUBE_SERIES)
+
+
+# =============================================================================
+# Dashboard 1: overview (the shifter page)
+# =============================================================================
+
+
+def overview() -> Dashboard:
+    d = Dashboard("overview", time_from="now-24h", refresh="1m", variables=[var_run()])
+
+    d.row(
+        4,
+        worker_tile(w=6),
+        newest_data_tile(w=3),
+        stat(
+            "Files by verdict",
+            w=7,
+            description=(
+                "Number of files whose data starts in the time range, by final verdict "
+                "(view file_timeline). Unreadable files are not counted here; see the table "
+                "at the bottom."
+            ),
+            query="""
+                SELECT
+                    count(*) FILTER (WHERE verdict = 'good')::float8 AS good,
+                    count(*) FILTER (WHERE verdict = 'warn')::float8 AS warn,
+                    count(*) FILTER (WHERE verdict = 'bad')::float8 AS bad,
+                    count(*) FILTER (WHERE verdict = 'unknown')::float8 AS unknown
+                FROM file_timeline
+                WHERE $__timeFilter(t_start)
+                  AND run IN (${run:sqlstring})
+            """,
+            # warn and bad only take their colour when there is at least one.
+            overrides=[
+                override("good", {"color": fixed(VERDICT_COLORS["good"])}),
+                override("warn", from_one(VERDICT_COLORS["warn"])),
+                override("bad", from_one(VERDICT_COLORS["bad"])),
+            ],
+        ),
+        stat(
+            "FLAC copies",
+            w=3,
+            description=(
+                "Number of files whose data starts in the time range and whose FLAC copy "
+                "failed, for example because the output disk is full, nearly full or cannot "
+                "be written to. Red from 1. The worker tries such a file again every hour, so "
+                "the number goes back to 0 when the cause is gone. While the output disk is "
+                "nearly full (compression.min_free_bytes) it does not try: 'Worker status' "
+                "then says 'copies paused' at every scan and while the worker is idle, and "
+                "the copies are made once there is room. A "
+                "failed copy of data of the last 7 days also fires the alert for bad files. "
+                "The files and the reasons are in 'Skipped and failed compressions' on "
+                f"dashboard {DASHBOARDS['storage'][1]}."
+            ),
+            # Without this tile nothing on this page shows that copies fail:
+            # the file itself is good, and so is the worker's pass.
+            query="""
+                SELECT count(*)::float8 AS failed
+                FROM compression c
+                JOIN files f USING (path)
+                WHERE c.status = 'failed'
+                  AND $__timeFilter(f.t_start)
+                  AND f.run IN (${run:sqlstring})
+            """,
+            overrides=[override("failed", FAILED_COPIES)],
+        ),
+        stat(
+            "Live-time fraction",
+            w=5,
+            description=(
+                "Fraction of the time covered by recorded data, from the start of the time "
+                "range to its end or to the end of the newest data in the database, whichever "
+                "is earlier. Files are clipped at both ends. The time after the newest data is "
+                "left out because those files are not processed yet (up to about 2 hours at "
+                "5 kHz). So if the DAQ stops, this number does not fall until data come again: "
+                "watch 'Newest data' for that."
+            ),
+            no_value="no data in range",
+            # span: the time the fraction is taken over. It ends at the newest
+            # data, not at "now": with "now" a gap-free run would read 91 to
+            # 99 % over 24 hours and 0 to 67 % over one hour, going up and
+            # down with every file. least() ignores a NULL, so an empty table
+            # gives the plain time range.
+            # clipped: every file that overlaps the span, cut to it. Not
+            # $__timeFilter(t_start): that would drop the file that straddles
+            # the start of the range (100 minutes at 5 kHz, 7 % of a day).
+            # "t_to > t_from" keeps the division from ever seeing a zero.
+            # No file in the span gives NULL, shown as the no-value text.
+            query="""
+                WITH span AS (
+                    SELECT
+                        $__timeFrom()::timestamptz AS t_from,
+                        least($__timeTo()::timestamptz, max(t_end)) AS t_to
+                    FROM files
+                ),
+                clipped AS (
+                    SELECT
+                        t.verdict,
+                        extract(epoch FROM least(t.t_end, span.t_to)
+                                         - greatest(t.t_start, span.t_from))
+                            / extract(epoch FROM span.t_to - span.t_from) AS fraction
+                    FROM file_timeline t
+                    CROSS JOIN span
+                    WHERE t.t_end >= span.t_from
+                      AND t.t_start <= span.t_to
+                      AND span.t_to > span.t_from
+                      AND t.run IN (${run:sqlstring})
+                )
+                SELECT
+                    sum(fraction)::float8 AS "all files",
+                    sum(CASE WHEN verdict = 'good' THEN fraction ELSE 0 END)::float8 AS "good files"
+                FROM clipped
+            """,
+            overrides=[
+                override("all files", {"unit": "percentunit", "decimals": 1}),
+                override("good files", {"unit": "percentunit", "decimals": 1}),
+            ],
+        ),
+    )
+
+    d.row(
+        4,
+        table(
+            "Worker status",
+            w=18,
+            description=(
+                "What the worker said with its newest heartbeat: when (Central European "
+                "time), whether its last pass "
+                "worked, its message, the last file it stored and its version. last_pass "
+                "'failed' means the worker is running but cannot work (for example the "
+                "archive is not mounted or the database refused it); the message says why. "
+                "Current state: not affected by the time range or the run."
+            ),
+            # The same row the "Worker" tiles are computed from.
+            query=f"""
+                SELECT
+                    {local_time("at")} AS heartbeat_at,
+                    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS last_pass,
+                    message,
+                    last_path,
+                    version
+                FROM heartbeat
+                ORDER BY at DESC
+                LIMIT 1
+            """,
+            # Narrow fixed columns, so the message gets the room.
+            overrides=[
+                override("heartbeat_at", {"custom.width": 260}),
+                override("last_pass", {
+                    "custom.width": 90,
+                    **colored_cell(value_mappings({text: (text, color)
+                                                   for text, color in LAST_PASS.values()})),
+                }),
+                override("version", {"custom.width": 100}),
+            ],
+        ),
+        stat(
+            "Sample rate",
+            w=6,
+            description=(
+                "The run of the newest file that starts in the time range: its most common "
+                "sample rate (view run_reference, over all files of the run), and how many "
+                "files of that run have another rate. Those files carry the flag FS!=."
+            ),
+            no_value="no file in range",
+            # round() as in view run_reference, so the count matches flag FS!=.
+            query="""
+                WITH newest AS (
+                    SELECT run
+                    FROM files
+                    WHERE $__timeFilter(t_start)
+                      AND run IN (${run:sqlstring})
+                    ORDER BY t_start DESC
+                    LIMIT 1
+                )
+                SELECT
+                    r.fs_mode::float8 AS "sample rate",
+                    (SELECT count(*)
+                       FROM files f
+                      WHERE f.run = r.run
+                        AND f.t_start IS NOT NULL
+                        AND round(f.fs_hz) <> r.fs_mode)::float8 AS "files at another rate"
+                FROM newest
+                JOIN run_reference r USING (run)
+            """,
+            overrides=[
+                override("sample rate", {"unit": "hertz"}),
+                override("files at another rate", {"unit": "none", **from_one(VERDICT_COLORS["warn"])}),
+            ],
+        ),
+    )
+
+    d.row(
+        4,
+        state_timeline(
+            "File verdicts",
+            w=24,
+            description=(
+                "One bar per file from its first to its last sample, coloured by verdict. "
+                "Empty stretches are times without data, or, at the right edge, data that is "
+                "not processed yet."
+            ),
+            mappings=verdict_mappings(),
+            show_value="never",
+            # t_end is the second time column: the end of each bar. Files are
+            # chosen by overlap with the time range, not by $__timeFilter(t_start):
+            # that would leave out the file that is running when the range starts
+            # and draw up to 100 minutes of data as an empty stretch.
+            query="""
+                SELECT
+                    t_start AS "time",
+                    t_end,
+                    verdict
+                FROM file_timeline
+                WHERE t_end >= $__timeFrom()::timestamptz
+                  AND t_start <= $__timeTo()::timestamptz
+                  AND run IN (${run:sqlstring})
+                ORDER BY t_start
+            """,
+        ),
+    )
+
+    # Under the file verdicts, on the same time axis.
+    d.row(4, readout_timeline(w=24, legend=True))
+
+    d.row(
+        10,
+        table(
+            "Latest files",
+            w=24,
+            description=(
+                "Newest first, at most 100. gap_before_s is the time since the end of the "
+                "previous file of the same run. flags compare a file with its run (view "
+                "file_timeline): DUR!= and FS!= mean that its length or sample rate is not "
+                "the most common one among the files of the run; RMS_OUTLIER and ADC_STEP "
+                "that its RMS or ADC step is far from the median of the run's files that are "
+                f"not bad; OVERLAP that it starts more than {OVERLAP_TOLERANCE_S:g} s before the "
+                "previous file ended. A file with a flag is warn at best. In a run with two "
+                "sample rates every file at the less common rate has FS!=, and DUR!= too "
+                "because its length is counted in samples. ratio is raw size / compressed size. "
+                "t_start is the start of the data in Central European time."
+            ),
+            # flags is text[]; array_to_string makes it one readable cell.
+            query=f"""
+                SELECT
+                    t.name,
+                    {local_time("t.t_start")} AS t_start,
+                    t.fs_hz,
+                    t.duration_s,
+                    t.gap_before_s,
+                    array_to_string(t.flags, ' ') AS flags,
+                    t.verdict,
+                    c.ratio
+                FROM file_timeline t
+                LEFT JOIN compression c USING (path)
+                WHERE $__timeFilter(t.t_start)
+                  AND t.run IN (${{run:sqlstring}})
+                ORDER BY t.t_start DESC
+                LIMIT 100
+            """,
+            overrides=[
+                override("t_start", {"custom.width": 260}),
+                override("fs_hz", {"unit": "hertz"}),
+                override("duration_s", {"unit": "dthms"}),
+                override("gap_before_s", {"unit": "s", "decimals": 2}),
+                override("verdict", VERDICT_CELL),
+                override("ratio", {"unit": "none", "decimals": 2}),
+            ],
+        ),
+    )
+
+    d.row(
+        8,
+        table(
+            "Failed checks",
+            w=14,
+            description=(
+                "Every per-file check that came out warn or bad, for files whose data starts "
+                "in the time range. Files without a start time are not listed here: see "
+                "'Unreadable files', which gives the reason. Newest first, at most 200. "
+                "t_start is the start of the data in Central European time."
+            ),
+            query=f"""
+                SELECT
+                    {local_time("f.t_start")} AS t_start,
+                    f.name,
+                    f.fs_hz,
+                    k.name AS check_name,
+                    k.quality,
+                    k.value,
+                    k.detail
+                FROM checks k
+                JOIN files f USING (path)
+                WHERE k.quality <> 'good'
+                  AND $__timeFilter(f.t_start)
+                  AND f.run IN (${{run:sqlstring}})
+                ORDER BY f.t_start DESC, k.name
+                LIMIT 200
+            """,
+            overrides=[
+                override("t_start", {"custom.width": 260}),
+                override("fs_hz", {"unit": "hertz"}),
+                override("quality", VERDICT_CELL),
+            ],
+        ),
+        table(
+            "Unreadable files",
+            w=10,
+            description=(
+                "Files without a usable start time (view unreadable_files): the worker could "
+                "not read them, or their time base is unusable, for example because the DAQ "
+                "clock was not set. reason is the worker's error message or, without one, "
+                "the checks that came out bad. The worker tries a file it could not read "
+                "again every hour. A file of a kind its reader does not take (several "
+                "channels, NI scaling) is checked once and stays listed. The time range is "
+                "applied to the file's modification time (mtime, Central European time). "
+                "Newest first, at most 100. The sample rate of these files is not known."
+            ),
+            # These files have no t_start, so they are in no other panel.
+            # `reason` comes from the view; no join with table checks here.
+            # ORDER BY names the table: a bare "mtime" would be the text column.
+            query=f"""
+                SELECT
+                    {local_time("mtime")} AS mtime,
+                    run,
+                    name,
+                    size_bytes,
+                    reason
+                FROM unreadable_files
+                WHERE $__timeFilter(mtime)
+                  AND run IN (${{run:sqlstring}})
+                ORDER BY unreadable_files.mtime DESC
+                LIMIT 100
+            """,
+            # Narrow fixed columns, so the reason gets the room; it is wrapped
+            # because it can be a long error message.
+            overrides=[
+                override("mtime", {"custom.width": 260}),
+                override("size_bytes", {"unit": "decbytes", "custom.width": 90}),
+                override("reason", {"custom.wrapText": True}),
+            ],
+        ),
+    )
+    return d
+
+
+# =============================================================================
+# Dashboard 2: signal
+# =============================================================================
+
+# The three chunk panels differ only in the aggregate and the unit. Each
+# point is one $__interval bucket, so a month is as cheap to draw as a day.
+# Mean for the RMS (a level); maximum for peak-to-peak and kurtosis (they
+# exist to show spikes, which a mean would hide). The NULL makes Grafana add
+# a row for every bucket without data, which breaks the line at a pause.
+CHUNK_SQL = """
+    SELECT
+        $__timeGroup(c.t, $__interval, NULL) AS "time",
+        {aggregate} AS {name}
+    FROM chunks c
+    JOIN files f USING (path)
+    WHERE $__timeFilter(c.t)
+      AND f.run IN (${{run:sqlstring}})
+    GROUP BY 1
+    ORDER BY 1
+"""
+
+
+def signal() -> Dashboard:
+    d = Dashboard("signal", time_from="now-24h", refresh="5m",
+                  variables=[var_run(), var_mode(), var_file()])
+
+    d.row(
+        7,
+        timeseries(
+            "Chunk RMS",
+            w=8,
+            unit="volt",
+            style="line",
+            min_interval=MIN_BUCKET,
+            description=(
+                "RMS of each chunk after mean removal. Each point is the mean over one time "
+                "bucket. The line stops where a bucket has no data."
+            ),
+            query=CHUNK_SQL.format(aggregate="avg(c.rms)", name="rms"),
+        ),
+        timeseries(
+            "Chunk peak-to-peak",
+            w=8,
+            unit="volt",
+            style="line",
+            min_interval=MIN_BUCKET,
+            description=(
+                "Maximum minus minimum of each chunk. Each point is the largest value in one "
+                "time bucket. The line stops where a bucket has no data."
+            ),
+            query=CHUNK_SQL.format(aggregate="max(c.p2p)", name="p2p"),
+        ),
+        timeseries(
+            "Chunk kurtosis",
+            w=8,
+            unit="none",
+            style="line",
+            min_interval=MIN_BUCKET,
+            description=(
+                "Excess kurtosis of each chunk; spikes push it up, Gaussian noise gives 0. "
+                "Each point is the largest value in one time bucket. The line stops where a "
+                "bucket has no data."
+            ),
+            query=CHUNK_SQL.format(aggregate="max(c.kurtosis)", name="kurtosis"),
+        ),
+    )
+
+    # The readout, per chunk: the numbers from which view readout_state
+    # infers the state that dashboards overview and modes show. Each point is
+    # the extreme of one time bucket, so that one chunk across a dashed line
+    # is never averaged away.
+    inferred = (f"'{READOUT_STATES[-1][1]}' in 'SQUID readout (inferred)' on dashboards "
+                f"{DASHBOARDS['modes'][1]} and {DASHBOARDS['overview'][1]}")
+    d.row(
+        7,
+        timeseries(
+            "Readout: min and max",
+            w=6,
+            unit="volt",
+            style="line",
+            min_interval=MIN_BUCKET,
+            description=(
+                "The lowest and the highest sample of each chunk; each point is the extreme "
+                "of one time bucket. An output at the end of its range (railed) shows as min "
+                "or max standing at a fixed value. The line stops where a bucket has no data."
+            ),
+            query="""
+                SELECT
+                    $__timeGroup(c.t, $__interval, NULL) AS "time",
+                    min(c.min) AS "min",
+                    max(c.max) AS "max"
+                FROM chunks c
+                JOIN files f USING (path)
+                WHERE $__timeFilter(c.t)
+                  AND f.run IN (${run:sqlstring})
+                GROUP BY 1
+                ORDER BY 1
+            """,
+        ),
+        timeseries(
+            f"Readout: largest step in {JUMP_LAG_MS:g} ms",
+            w=6,
+            unit="volt",
+            style="line",
+            log_y=True,
+            line_at=JUMP_MIN_V,
+            min_interval=MIN_BUCKET,
+            description=(
+                f"The largest change of the signal over {JUMP_LAG_MS:g} ms in each chunk; each "
+                "point is the largest of one time bucket. A change counts as a jump (a flux "
+                "jump, or a reset of the flux-locked loop) when it is larger than 30 times the "
+                "usual spread of such changes in its chunk and at least metrics.jump_min_v; the "
+                f"dashed line is that floor, {JUMP_MIN_V:g} V by default. 1 to "
+                f"{OUT_OF_LOCK_JUMPS - 1} jumps in a chunk make it '{READOUT_STATES[-2][1]}', "
+                f"{OUT_OF_LOCK_JUMPS} or more {inferred}. Log scale: a time bucket whose "
+                "output stood still all the time has a change of 0, which is not drawn; see "
+                "'Readout: longest flat run'."
+            ),
+            query=CHUNK_SQL.format(aggregate="max(c.max_step_v)", name="max_step_v"),
+        ),
+        timeseries(
+            "Readout: jumps per chunk",
+            w=6,
+            unit="none",
+            style="line",
+            y_min=0,
+            line_at=OUT_OF_LOCK_JUMPS,
+            min_interval=MIN_BUCKET,
+            description=(
+                "The number of jumps in a chunk (see 'Readout: largest step in "
+                f"{JUMP_LAG_MS:g} ms'); each point is the most of one chunk in the time bucket. "
+                "Changes less than 2 ms apart count as one jump. The dashed line is "
+                f"{OUT_OF_LOCK_JUMPS}: from there a chunk is {inferred}; 1 to {OUT_OF_LOCK_JUMPS - 1} make it "
+                f"'{READOUT_STATES[-2][1]}'."
+            ),
+            query=CHUNK_SQL.format(aggregate="max(c.n_jumps)", name="n_jumps"),
+        ),
+        timeseries(
+            "Readout: longest flat run",
+            w=6,
+            unit="s",
+            style="line",
+            log_y=True,
+            line_at=OUT_OF_LOCK_FLAT_S,
+            min_interval=MIN_BUCKET,
+            description=(
+                "The longest stretch of identical samples in each chunk, in seconds; each "
+                "point is the longest of one time bucket. A working readout always shows some "
+                "noise, and an unlocked loop rails at a constant value. The dashed line is "
+                f"{OUT_OF_LOCK_FLAT_S:g} s: from there a chunk is {inferred}. Log scale."
+            ),
+            query=CHUNK_SQL.format(aggregate="max(c.flat_s)", name="flat_s"),
+        ),
+    )
+
+    d.row(
+        7,
+        timeseries(
+            "Band power",
+            w=24,
+            unit="sci",
+            style="line",
+            log_y=True,
+            color={"mode": "palette-classic"},
+            axis_label="V^2",
+            min_interval=MIN_BUCKET,
+            description=(
+                "The power of the signal in each low-frequency band (table band_power; the "
+                "bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where the springs "
+                "of a vibration isolation resonate), and in the lines of a pulse-tube cooler "
+                f"alone ('{PULSE_TUBE_SERIES}', chunks.pt_power_v2; only with "
+                "metrics.pulse_tube_hz), in V^2. Each point is the mean over one time bucket. "
+                "The pulse-tube lines and the tracked modes of the sample are left out of the "
+                "bands. With a working readout these bands and lines hold most of the "
+                "signal's variance; when they hold less than "
+                f"{100 * OUT_OF_LOCK_LF_SHARE:g} % of it, a chunk is {inferred}. Dashboard "
+                f"{DASHBOARDS['modes'][1]} shows the square root of the same numbers, in "
+                "volts. Log scale."
+            ),
+            query=band_sql("avg(x.power_v2)", "power_v2"),
+        ),
+    )
+
+    # Why a chunk is not green: the view's reason, chunk by chunk. The files
+    # go to the view as an array of paths, as in readout_timeline().
+    d.row(
+        7,
+        table(
+            "Readout: chunks not in lock (inferred)",
+            w=24,
+            description=(
+                "Every chunk whose SQUID readout the worker infers to be not in lock (view "
+                "readout_state), with the rule that decided (reason): the output stood still, "
+                f"many jumps, the low bands holding less than {100 * OUT_OF_LOCK_LF_SHARE:g} % "
+                "of the variance (lf_share), or 1 to "
+                f"{OUT_OF_LOCK_JUMPS - 1} jumps; 'no data' and 'unknown' chunks too. The state "
+                "is INFERRED from the signal: nothing records the lock. t is the start of the "
+                "chunk (Central European time); max_step_v the largest change over "
+                f"{JUMP_LAG_MS:g} ms (volts); flat_s the longest run of identical samples "
+                "(seconds). Newest first, at most 200."
+            ),
+            query=f"""
+                SELECT
+                    {local_time("r.t")} AS t,
+                    r.run,
+                    f.name,
+                    r.state,
+                    r.reason,
+                    r.n_jumps,
+                    r.max_step_v,
+                    r.flat_s,
+                    r.lf_share
+                FROM readout_state r
+                JOIN files f USING (path)
+                WHERE $__timeFilter(r.t)
+                  AND r.state <> '{READOUT_STATES[0][0]}'
+                  AND r.path = ANY (ARRAY(
+                      SELECT f2.path
+                      FROM files f2
+                      WHERE f2.t_end >= $__timeFrom()::timestamptz
+                        AND f2.t_start <= $__timeTo()::timestamptz
+                        AND f2.run IN (${{run:sqlstring}})
+                  ))
+                ORDER BY r.t DESC
+                LIMIT 200
+            """,
+            overrides=[
+                override("t", {"custom.width": 260}),
+                override("state", colored_cell(value_mappings(
+                    {state: (text, color) for state, text, color in READOUT_STATES}))),
+                override("max_step_v", {"unit": "volt", "decimals": 3}),
+                override("flat_s", {"unit": "s", "decimals": 2}),
+                override("lf_share", {"unit": "percentunit", "decimals": 1}),
+                override("reason", {"custom.wrapText": True}),
+            ],
+        ),
+    )
+
+    # Mode frequency: one panel with the DEVIATION of every mode from its own
+    # median, instead of one repeated panel per mode. The modes sit tens of
+    # hertz apart and move by millihertz, so on a shared absolute axis each is a
+    # flat line, and six repeated panels do not fit a screen. The median is
+    # taken over the visible time range; the table on the right gives its
+    # value, so the absolute frequency is not lost.
+    by_mode = {"mode": "palette-classic-by-name"}  # a mode has the same colour in both plots
+    d.row(
+        7,
+        timeseries(
+            "Mode frequency, deviation from median",
+            w=9,
+            unit="hertz",
+            color=by_mode,
+            style="line",
+            min_interval=MIN_BUCKET,
+            description=(
+                "Peak frequency of each tracked mode minus that mode's median over the visible "
+                "time range (the medians are in the table on the right). Each point is the mean "
+                "over one time bucket; the line stops where a bucket has no data. Filtered by "
+                "the Mode variable."
+            ),
+            # With the NULL fill every mode gets a row for every bucket of
+            # the time range, NULL where it has no value.
+            query="""
+                WITH sel AS (
+                    SELECT m.t, m.mode, m.freq_hz
+                    FROM modes m
+                    JOIN files f USING (path)
+                    WHERE $__timeFilter(m.t)
+                      AND f.run IN (${run:sqlstring})
+                      AND m.mode IN (${mode:sqlstring})
+                ),
+                ref AS (
+                    SELECT
+                        mode,
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY freq_hz) AS f_median
+                    FROM sel
+                    GROUP BY mode
+                )
+                SELECT
+                    $__timeGroup(sel.t, $__interval, NULL) AS "time",
+                    sel.mode AS metric,
+                    avg(sel.freq_hz - ref.f_median) AS deviation
+                FROM sel
+                JOIN ref USING (mode)
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+        timeseries(
+            "Mode SNR",
+            w=9,
+            unit="dB",
+            color=by_mode,
+            style="line",
+            min_interval=MIN_BUCKET,
+            description=(
+                "Peak over median PSD in the search window of each tracked mode. Each point is "
+                "the mean over one time bucket; the line stops where a bucket has no data. "
+                "Filtered by the Mode variable."
+            ),
+            query="""
+                SELECT
+                    $__timeGroup(m.t, $__interval, NULL) AS "time",
+                    m.mode AS metric,
+                    avg(m.snr_db) AS snr_db
+                FROM modes m
+                JOIN files f USING (path)
+                WHERE $__timeFilter(m.t)
+                  AND f.run IN (${run:sqlstring})
+                  AND m.mode IN (${mode:sqlstring})
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+        table(
+            "Mode summary",
+            w=6,
+            description=(
+                "Per tracked mode over the visible time range: median peak frequency (the zero "
+                "of the plot on the left), largest minus smallest peak frequency, and median SNR."
+            ),
+            query="""
+                SELECT
+                    m.mode,
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS median_hz,
+                    max(m.freq_hz) - min(m.freq_hz) AS spread_hz,
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS median_snr_db
+                FROM modes m
+                JOIN files f USING (path)
+                WHERE $__timeFilter(m.t)
+                  AND f.run IN (${run:sqlstring})
+                  AND m.mode IN (${mode:sqlstring})
+                GROUP BY m.mode
+                ORDER BY m.mode
+            """,
+            overrides=[
+                # Fixed "Hz" with four decimals: the unit "hertz" would shorten 41.3125.
+                override("median_hz", {"unit": "suffix:Hz", "decimals": 4}),
+                override("spread_hz", {"unit": "hertz"}),
+                override("median_snr_db", {"unit": "dB", "decimals": 1}),
+            ],
+        ),
+    )
+
+    d.row(
+        10,
+        heatmap(
+            "Spectrogram",
+            w=14,
+            y_unit="hertz",
+            cell_unit="dB",
+            value_name="PSD",
+            description=(
+                "PSD in dB (10 log10 V^2/Hz) per frequency band and time bucket, averaged over "
+                "the chunks in the bucket. The bands are log-spaced; each label is the lower "
+                "edge of its band. Empty stretches are times without data. The last bucket, "
+                "the one the end of the time range falls into, is not drawn."
+            ),
+            # "time" is the END of the bucket (Grafana draws a cell to the left
+            # of its time). metric is the band's lower edge; Grafana sorts the
+            # bands by that number. The NULL fill gives every bucket of the
+            # time range a row, which is what fixes the cell width at one
+            # bucket; it also drops every row later than the end of the range,
+            # so the bucket that ends after it. Rows: buckets x bands, see
+            # SPECTROGRAM_BUCKETS.
+            query="""
+                SELECT
+                    $__timeGroup(t, $__interval, NULL) + $__interval_ms / 1000.0 AS "time",
+                    f_lo::text AS metric,
+                    avg(psd_db) AS psd_db
+                FROM spectrogram_long
+                WHERE $__timeFilter(t)
+                  AND run IN (${run:sqlstring})
+                GROUP BY 1, 2
+                ORDER BY 1
+            """,
+        ),
+        xychart(
+            "Amplitude spectrum of one file",
+            w=10,
+            x="freq_hz",
+            x_unit="hertz",
+            x_label="frequency",
+            y_unit="sci",
+            y_label="V/\u221aHz",
+            colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
+            description=(
+                "The amplitude spectral density (the square root of the Welch PSD) of the file "
+                "chosen with the File variable, on log-log axes. 'run median' is the median, per frequency bin, over the files of the "
+                "same run and sample rate that start in the time range, and over the newest "
+                f"{MEDIAN_SPECTRUM_FILES} of them if there are more."
+            ),
+            # The median is over files that start in the time range, and over
+            # no more than MEDIAN_SPECTRUM_FILES of them: every point of
+            # every one of these spectra is read and sorted, so without the
+            # limit the cost grows with the time range (see the constant).
+            # `newest` picks the files from table files alone; only their
+            # spectra are then read.
+            # It is taken over files with the sample rate of the chosen file
+            # only. Files share a frequency grid when they share a sample
+            # rate, so the join on freq_hz matches bin for bin. Files with
+            # another rate have another grid, but a few hundred bins are the
+            # same numbers on both (from 0.1 Hz up, where every bin is kept),
+            # and there the median would mix the two rates.
+            # round() as in view run_reference. Zeros are dropped because a
+            # log axis cannot show them.
+            query="""
+                WITH chosen AS (
+                    SELECT run, round(fs_hz) AS fs
+                    FROM files
+                    WHERE path IN (${{file:sqlstring}})
+                ),
+                sel AS (
+                    SELECT freq_hz, psd
+                    FROM spectra_long
+                    WHERE path IN (${{file:sqlstring}})
+                ),
+                newest AS (
+                    SELECT f.path
+                    FROM files f
+                    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)
+                    WHERE $__timeFilter(f.t_start)
+                    ORDER BY f.t_start DESC
+                    LIMIT {files}
+                ),
+                med AS (
+                    SELECT
+                        s.freq_hz,
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd
+                    FROM newest
+                    JOIN spectra_long s USING (path)
+                    GROUP BY s.freq_hz
+                )
+                SELECT
+                    sel.freq_hz,
+                    sqrt(sel.psd) AS "this file",
+                    sqrt(nullif(med.psd, 0)) AS "run median"
+                FROM sel
+                LEFT JOIN med USING (freq_hz)
+                WHERE sel.freq_hz > 0
+                  AND sel.psd > 0
+                ORDER BY sel.freq_hz
+            """.format(files=MEDIAN_SPECTRUM_FILES),
+        ),
+    )
+
+    d.row(
+        9,
+        xychart(
+            "Low-frequency spectrum of one file",
+            w=14,
+            x="freq_hz",
+            x_unit="hertz",
+            x_label="frequency",
+            y_unit="sci",
+            y_label="V/\u221aHz",
+            log_x=False,
+            colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
+            description=(
+                "The low end of the spectrum of the file chosen with the File variable, at "
+                "the resolution of one chunk (1/60 Hz by default): the springs of the "
+                "vibration isolation and the lines of a pulse-tube cooler (its frequency and "
+                "every multiple of it) stand side by side. 'run median' is the median over "
+                "the newest 100 files of the same run and sample rate that start in the time "
+                "range. A spring line well above the median means that this spring is moving "
+                "more than usual; its motion can reach the modes above it."
+            ),
+            query="""
+                WITH chosen AS (
+                    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd
+                    FROM files f
+                    JOIN spectra_low l USING (path)
+                    WHERE f.path IN (${file:sqlstring})
+                ),
+                newest AS (
+                    SELECT l.psd
+                    FROM files f
+                    JOIN spectra_low l USING (path)
+                    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz
+                    WHERE $__timeFilter(f.t_start)
+                    ORDER BY f.t_start DESC
+                    LIMIT 100
+                ),
+                med AS (
+                    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd
+                    FROM newest n
+                    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)
+                    GROUP BY u.i
+                )
+                SELECT
+                    (u.i - 1) * c.df_hz AS freq_hz,
+                    sqrt(nullif(u.psd, 0)) AS "this file",
+                    sqrt(nullif(med.psd, 0)) AS "run median"
+                FROM chosen c
+                CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)
+                LEFT JOIN med USING (i)
+                WHERE (u.i - 1) * c.df_hz >= 0.2
+                ORDER BY u.i
+            """,
+        ),
+        timeseries(
+            "Detection noise beside each mode (pm/\u221aHz)",
+            w=10,
+            unit="suffix: pm/\u221aHz",
+            style="line",
+            log_y=True,
+            color=by_mode,
+            min_interval=MIN_BUCKET,
+            description=(
+                "The detection noise near each mode, as a motion of the magnet (view "
+                "mode_temperature, noise_psd): how small a motion the readout can see. It is "
+                "the noise 2 to 6 half widths of the search window below and above the mode's "
+                "frequency, from the side with less noise: right next to the line the mode's "
+                "own motion under the force noise is often larger. Each point is the mean over "
+                "one time bucket. A step in all modes at once is a change of the SQUID, its "
+                "gain or its tuning. A mode without a calibration has no line."
+            ),
+            query="""
+                SELECT
+                    $__timeGroup(m.t, $__interval, NULL) AS "time",
+                    m.mode AS metric,
+                    1e12 * sqrt(avg(m.noise_psd)) AS noise
+                FROM mode_temperature m
+                JOIN files f USING (path)
+                WHERE $__timeFilter(m.t)
+                  AND f.run IN (${run:sqlstring})
+                  AND m.mode IN (${mode:sqlstring})
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+    )
+    d.row(
+        9,
+        timeseries(
+            "Detected lines",
+            w=24,
+            unit="hertz",
+            log_y=True,
+            color={"mode": "palette-classic"},
+            axis_label="frequency",
+            description=(
+                "The strongest narrow lines the worker found in the mean spectrum of each "
+                "file, one point per line at the start of the file; 'rank 01' is the "
+                "strongest. A mode shows as a row of points at one frequency. Use it to "
+                "choose f0 in 'Edit mode settings'. Times in Central European time."
+            ),
+            # Two digits, so that the series sort by rank. lpad cuts a longer
+            # text, so a rank of 100 or more keeps all of its digits.
+            query="""
+                SELECT
+                    f.t_start AS "time",
+                    'rank ' || lpad(d.rank::text, greatest(length(d.rank::text), 2), '0') AS metric,
+                    d.f_hz
+                FROM detected_lines d
+                JOIN files f USING (path)
+                WHERE $__timeFilter(f.t_start)
+                  AND f.run IN (${run:sqlstring})
+                ORDER BY 1, 2
+            """,
+        ),
+    )
+
+    d.row(
+        11,
+        table(
+            "Mode settings",
+            w=12,
+            description=(
+                "The modes of each levitation (tables mode_settings and levitations), the "
+                "newest levitation first, as the worker uses them from its next pass. A "
+                "levitation lasts from 'since' (Central European time) until the next one "
+                "begins. f0 empty: not known yet; the worker fills it from the detected lines "
+                "(source auto). updated_by: 'config', the row follows the worker's "
+                "configuration; 'poldq', the worker made the row or found the frequency, and "
+                "the configuration still wins where it gives a value; else the Grafana login "
+                "sent with the change (not checked), and then nothing else changes the row. "
+                "conv_per_v (m/V), modal_mass (kg) and the quality factor q are the "
+                "calibration. Current state: not affected by the time range or the run."
+            ),
+            query=f"""
+                SELECT
+                    s.levitation,
+                    {local_time("l.since")} AS since,
+                    s.name,
+                    s.f0_hz,
+                    s.half_width_hz,
+                    s.check_snr,
+                    s.conv_per_v,
+                    s.modal_mass,
+                    s.q,
+                    s.source,
+                    s.updated_by
+                FROM mode_settings s
+                JOIN levitations l ON l.name = s.levitation
+                ORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name
+            """,
+            overrides=[
+                override("f0_hz", {"unit": "suffix:Hz", "decimals": 4, "mappings": [
+                    {"type": "special", "options": {
+                        "match": "null",
+                        "result": {"text": "not known yet", "index": 0},
+                    }}]}),
+                override("half_width_hz", {"unit": "suffix:Hz"}),
+                override("conv_per_v", {"unit": "sci", "decimals": 2}),
+                override("modal_mass", {"unit": "sci", "decimals": 2}),
+                override("q", {"unit": "sci", "decimals": 2}),
+            ],
+        ),
+        mode_settings_form(
+            "Edit mode settings",
+            w=7,
+            description=(
+                "Choose a mode, change its values and press Save. From then on the row is "
+                "yours: neither the worker nor its configuration changes it again. New files "
+                "use the values from the worker's next pass; files already stored keep their "
+                "results until they are processed again (poldq-reprocess), except that the "
+                "calibration applies to every file of the levitation at once. To let the "
+                "worker detect f0 again, empty the f0 field and save. Anyone who can open "
+                "this dashboard can save here: every Grafana user, role Viewer included, and "
+                "with anonymous access anyone who reaches Grafana. updated_by holds the login "
+                "the browser sends with the change; Grafana does not check it."
+            ),
+        ),
+        levitation_form(
+            "Begin a levitation",
+            w=5,
+            description=(
+                "The frequencies of the modes change every time the magnet is cooled down. "
+                "Give the new levitation a name and the time it began; the worker then "
+                "processes the files from that time on again, takes the strongest lines as "
+                "the modes, the lowest as mode1, and measures those files once more with "
+                "them. Then check the frequencies and set the calibration in 'Edit mode "
+                "settings'. A name that exists moves the start of that levitation; a "
+                "levitation entered by mistake is put out of use by a start far in the "
+                "future. 'default' holds the data before the first levitation and cannot "
+                "move, and every levitation begins after 1970. Anyone who can open this "
+                "dashboard can save here."
+            ),
+        ),
+    )
+    return d
+
+
+# =============================================================================
+# Dashboard 3: timeline
+# =============================================================================
+
+
+def timeline() -> Dashboard:
+    d = Dashboard("timeline", time_from="now-30d", refresh="5m", variables=[var_run()])
+
+    d.row(
+        8,
+        timeseries(
+            "Gap before each file",
+            w=16,
+            unit="s",
+            log_y=True,
+            line_at=GAP_TOLERANCE_S,
+            description=(
+                "Time between the end of the previous file of the run and the start of this "
+                "one, on a log axis. A file change usually takes about a second, and "
+                f"some seconds when the recording computer is busy. The dashed line is {GAP_TOLERANCE_S:g} s: a "
+                "longer gap starts a new segment. Overlaps (negative gaps) cannot be drawn on "
+                "a log axis; they are counted as OVERLAP on the right."
+            ),
+            query="""
+                SELECT
+                    t_start AS "time",
+                    gap_before_s
+                FROM file_timeline
+                WHERE $__timeFilter(t_start)
+                  AND run IN (${run:sqlstring})
+                  AND gap_before_s > 0
+                ORDER BY 1
+            """,
+        ),
+        barchart(
+            "Files per flag",
+            w=8,
+            x="flag",
+            description=(
+                "Number of files carrying each run-relative flag of view file_timeline. "
+                "DUR!= and FS!=: the length or the sample rate is not the most common one "
+                "among the files of the run. RMS_OUTLIER and ADC_STEP: the RMS or the ADC "
+                "step is far from the median of the run's files that are not bad. OVERLAP: "
+                f"the file starts more than {OVERLAP_TOLERANCE_S:g} s before the previous one "
+                "ended. 'No data' means no file in the time range is flagged."
+            ),
+            query="""
+                SELECT
+                    u.flag,
+                    count(*) AS files
+                FROM file_timeline t
+                CROSS JOIN LATERAL unnest(t.flags) AS u (flag)
+                WHERE $__timeFilter(t.t_start)
+                  AND t.run IN (${run:sqlstring})
+                GROUP BY u.flag
+                ORDER BY u.flag
+            """,
+        ),
+    )
+
+    d.row(
+        5,
+        state_timeline(
+            "Continuous segments",
+            w=24,
+            legend=False,
+            line_width=1,
+            description=(
+                "One bar per continuous segment: files of a run that follow each other with "
+                f"gaps of at most {GAP_TOLERANCE_S:g} s and no overlap of more than "
+                f"{OVERLAP_TOLERANCE_S:g} s. The number is the segment number within its run."
+            ),
+            # One row per segment; max(t_end) is the end of its bar. Files
+            # are chosen by overlap with the time range, as for "File
+            # verdicts" on the overview, so a segment that is running when
+            # the range starts is drawn from the left edge.
+            query="""
+                SELECT
+                    min(t_start) AS "time",
+                    max(t_end) AS t_end,
+                    segment::text AS segment
+                FROM file_timeline
+                WHERE t_end >= $__timeFrom()::timestamptz
+                  AND t_start <= $__timeTo()::timestamptz
+                  AND run IN (${run:sqlstring})
+                GROUP BY run, file_timeline.segment
+                ORDER BY 1
+            """,
+        ),
+    )
+
+    d.row(
+        9,
+        timeseries(
+            "Daily live time",
+            w=24,
+            unit="suffix:h",  # no space after the colon: Grafana adds one itself
+            style="stacked_bars",
+            y_min=0,
+            y_max=24,  # the view splits a file at midnight, so no day has more
+            axis_label="hours of data per UTC day",
+            description=(
+                "Hours of recorded data per UTC day (view livetime_daily). The whole bar is "
+                "all files; the green part is files with verdict good. A file that runs over "
+                "midnight is split between the two days, so a day without pauses reads just "
+                "under 24 hours: every file change takes about a second. The first and the "
+                "last day of the time range are shown too, each with the hours of the whole "
+                "day. A day without a bar has no data. Days are split at UTC midnight, not "
+                "at midnight Central European time: on this time axis, which shows Central "
+                "European time, a bar starts at 01:00 (02:00 in summer)."
+            ),
+            # Two parts that add up to the total, so they can be stacked.
+            # `day` is the midnight that STARTS a UTC day. $__timeFilter(day)
+            # would therefore drop the day in which the time range begins
+            # (with "Last 24 hours": yesterday), so the range start is moved
+            # back to its own UTC midnight, with the same date_trunc as in
+            # the view: the third argument makes it independent of the
+            # session time zone.
+            # $__timeGroup leaves `day` as it is (it is already a multiple of
+            # one day). It is there for its NULL: Grafana then adds a row
+            # for every day without data, and the bars stay one day wide
+            # when days are missing.
+            query="""
+                SELECT
+                    $__timeGroup(day, '1d', NULL) AS "time",
+                    coalesce(sum(good_live_s), 0) / 3600.0 AS "good files",
+                    (sum(live_s) - coalesce(sum(good_live_s), 0)) / 3600.0 AS "other files"
+                FROM livetime_daily
+                WHERE day >= date_trunc('day', $__timeFrom()::timestamptz, 'UTC')
+                  AND day <= $__timeTo()::timestamptz
+                  AND run IN (${run:sqlstring})
+                GROUP BY 1
+                ORDER BY 1
+            """,
+            overrides=[
+                override("good files", {"color": fixed(VERDICT_COLORS["good"])}),
+                override("other files", {"color": fixed(VERDICT_COLORS["unknown"])}),
+            ],
+        ),
+    )
+    return d
+
+
+# =============================================================================
+# Dashboard 4: storage
+# =============================================================================
+
+# Compression panels use the START OF THE DATA (files.t_start) as their time,
+# like every other dashboard, not the time the file was compressed.
+COMPRESSION_SQL = """
+    SELECT
+        f.t_start AS "time",
+        c.{column}
+    FROM compression c
+    JOIN files f USING (path)
+    WHERE c.status = 'done'
+      AND $__timeFilter(f.t_start)
+      AND f.run IN (${{run:sqlstring}})
+    ORDER BY 1
+"""
+
+
+def storage() -> Dashboard:
+    d = Dashboard("storage", time_from="now-30d", refresh="5m", variables=[var_run()])
+
+    d.row(
+        5,
+        stat(
+            "Raw versus compressed",
+            w=10,
+            description=(
+                "Totals over the compressed files whose data starts in the time range: size of "
+                "the raw TDMS files, size of their FLAC + sidecar bundles, and the fraction saved."
+            ),
+            no_value="nothing compressed",
+            query="""
+                SELECT
+                    sum(f.size_bytes)::float8 AS raw,
+                    sum(c.flac_bytes + coalesce(c.sidecar_bytes, 0))::float8 AS compressed,
+                    (1 - sum(c.flac_bytes + coalesce(c.sidecar_bytes, 0))
+                         / nullif(sum(f.size_bytes), 0))::float8 AS saved
+                FROM compression c
+                JOIN files f USING (path)
+                WHERE c.status = 'done'
+                  AND $__timeFilter(f.t_start)
+                  AND f.run IN (${run:sqlstring})
+            """,
+            overrides=[
+                override("raw", {"unit": "decbytes"}),
+                override("compressed", {"unit": "decbytes"}),
+                override("saved", {"unit": "percentunit", "decimals": 1}),
+            ],
+        ),
+        stat(
+            "FLAC copies read back",
+            w=6,
+            description=(
+                "The files whose data starts in the time range, by the round trip through "
+                "FLAC that every file makes from 0.3.0 on: its copy is written, read back "
+                "from the disk and compared with the raw data, and the file's numbers are "
+                "computed from the copy as read back. 'verified': equal bit for bit. That "
+                "includes copies that are not kept (copies off, a small file, no usable time "
+                "base, a full disk), which make the round trip in a scratch folder. 'not "
+                "verified': no copy could be made and read back equal, so the file has no "
+                "numbers; red from 1. The reason is in the table below; a file with status "
+                "failed is tried again every hour. 'not read back': processed by a worker "
+                "older than 0.3.0."
+            ),
+            # verified is true for every file that has numbers, whatever the
+            # status of its copy; NULL in rows stored before 0.3.0.
+            query="""
+                SELECT
+                    count(*) FILTER (WHERE c.verified)::float8 AS verified,
+                    count(*) FILTER (WHERE NOT c.verified)::float8 AS "not verified",
+                    count(*) FILTER (WHERE c.verified IS NULL)::float8 AS "not read back"
+                FROM compression c
+                JOIN files f USING (path)
+                WHERE $__timeFilter(f.t_start)
+                  AND f.run IN (${run:sqlstring})
+            """,
+            overrides=[
+                override("verified", {"unit": "none"}),
+                override("not verified", FAILED_COPIES),
+                override("not read back", {"unit": "none"}),
+            ],
+        ),
+        barchart(
+            "Encoding",
+            w=8,
+            x="encoding",
+            description="Number of compressed files per integer encoding and FLAC sample width.",
+            # concat() skips NULLs, so a missing value cannot blank the label.
+            query="""
+                SELECT
+                    concat(c.encoding, ' ', c.bits_per_sample, '-bit') AS encoding,
+                    count(*) AS files
+                FROM compression c
+                JOIN files f USING (path)
+                WHERE c.status = 'done'
+                  AND $__timeFilter(f.t_start)
+                  AND f.run IN (${run:sqlstring})
+                GROUP BY 1
+                ORDER BY 1
+            """,
+        ),
+    )
+
+    d.row(
+        8,
+        timeseries(
+            "Compression ratio",
+            w=12,
+            unit="none",
+            axis_label="raw size / compressed size",
+            description="One point per compressed file, at the start of its data.",
+            query=COMPRESSION_SQL.format(column="ratio"),
+        ),
+        timeseries(
+            "Bits on disk per sample",
+            w=12,
+            unit="none",
+            axis_label="bits per sample",
+            description=(
+                "FLAC bytes x 8 / number of samples, one point per compressed file. The raw "
+                "files use 64 bits per sample."
+            ),
+            query=COMPRESSION_SQL.format(column="bits_on_disk"),
+        ),
+    )
+
+    d.row(
+        9,
+        table(
+            "Skipped and failed compressions",
+            w=24,
+            description=(
+                "Files whose FLAC copy is not kept, with the reason. 'skipped': copies are "
+                "off, or the file is small, was not read cleanly or has no usable time base, "
+                "or no copy of it can be made at all. 'failed': the copy could not be made or "
+                "kept, for example on a full disk; the worker tries again every hour. "
+                "'verified': the copy, made in a scratch folder if it is not kept, was read "
+                "back equal to the raw data, so the file has its numbers; false: the file has "
+                "no numbers (check flac_copy in 'Failed checks' on dashboard "
+                f"{DASHBOARDS['overview'][1]}). The failed copies and the files that are not "
+                "verified come first, then the others; newest data first in each, at most "
+                "200. t_start is the start of the data in Central European time."
+            ),
+            # With copies off every file has a row here; what needs a look
+            # comes first, so that the tiles that name this table lead to it.
+            query=f"""
+                SELECT
+                    {local_time("f.t_start")} AS t_start,
+                    f.name,
+                    f.fs_hz,
+                    c.status,
+                    c.verified,
+                    c.reason,
+                    f.size_bytes
+                FROM compression c
+                JOIN files f USING (path)
+                WHERE c.status IN ('skipped', 'failed')
+                  AND $__timeFilter(f.t_start)
+                  AND f.run IN (${{run:sqlstring}})
+                ORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC
+                LIMIT 200
+            """,
+            overrides=[
+                override("t_start", {"custom.width": 260}),
+                override("fs_hz", {"unit": "hertz"}),
+                override("size_bytes", {"unit": "decbytes"}),
+            ],
+        ),
+    )
+    return d
+
+
+# =============================================================================
+# Dashboard 5: modes (amplitude and temperature; the wall display)
+# =============================================================================
+
+# How a mode is named in legends and tables: by its frequency setting first.
+# Numbering schemes differ and frequencies change with every levitation, so
+# the frequency is the one name everybody reads the same.
+MODE_LABEL = ("coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known')"
+              " || ' (' || m.mode || ')'")
+# The same for the series of a time series panel. Grafana orders the series
+# by their name as text ('120.50 Hz' before '45.25 Hz'); spaces in front of
+# the frequency make that the order of the frequencies. The legend does not
+# show them; the tooltip does.
+MODE_SERIES = ("coalesce(lpad(to_char(s.f0_hz, 'FM9990.00'), 7) || ' Hz', 'f0 not known')"
+               " || ' (' || m.mode || ')'")
+
+
+# The frequency alone, for lists of modes.
+MODE_FREQUENCY = "coalesce(to_char(s.f0_hz, 'FM9990.0') || ' Hz', m.mode)"
+
+
+def modes() -> Dashboard:
+    d = Dashboard("modes", time_from="now-24h", refresh="1m", variables=[var_run(), var_mode()])
+    # Colours by series number: both plots have the same series (every mode,
+    # a mode without calibration too) in the same order, so a mode has the
+    # same colour in both, and the first colours of the palette are far
+    # apart. Colours by name came out nearly the same for two modes. With
+    # the Mode variable set to some modes, the colours move.
+    by_mode = {"mode": "palette-classic"}
+    where = """
+                WHERE $__timeFilter(m.t)
+                  AND f.run IN (${run:sqlstring})
+                  AND m.mode IN (${mode:sqlstring})"""
+
+    # The wall display: a monitor of 1920 x 1200 shows this dashboard in
+    # kiosk mode to people a few metres away, without scrolling. The rows
+    # add up to 30 grid units of 38 px (3 + 11 + 8 + 8): what the screen holds
+    # with Grafana's row of controls hidden, as the NixOS module's wall display
+    # does (with that row, 29). The table at the bottom has room for a header
+    # and six modes (rows of 36 px).
+    #
+    # Temperature first: it is what the page is for.
+    #
+    # Kicks: minutes in which the force on a mode did KICK_RATIO times its
+    # usual work, the median over the time range / ln 2 (the work of a random
+    # force is spread like an exponential distribution). The mark names every
+    # mode at KICK_ALSO times or more in that minute, with its factor. Several
+    # modes at once are a knock on the cryostat; one alone was driven.
+    d.annotate("Kicks", color="orange", query=f"""
+        WITH x AS (
+            SELECT m.t, {MODE_FREQUENCY} AS mode, m.drive_v2_per_s AS drive,
+                   m.step_noise_v2_per_s AS noise, s.f0_hz, f.levitation, m.mode AS name
+            FROM modes m
+            JOIN files f USING (path)
+            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+              AND m.drive_v2_per_s IS NOT NULL
+        ),
+        usual AS (
+            SELECT levitation, name,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + noise) / ln(2.0::float8)
+                   - avg(noise) AS drive
+            FROM x
+            GROUP BY levitation, name
+        ),
+        times AS (
+            SELECT x.t, x.mode, x.f0_hz, x.drive / usual.drive AS times
+            FROM x
+            JOIN usual USING (levitation, name)
+            WHERE usual.drive > 0
+        )
+        SELECT t AS "time",
+               'kick: ' || string_agg(mode || ' ' || round(times)::text || 'x', ', ' ORDER BY f0_hz) AS text
+        FROM times
+        WHERE times >= {KICK_ALSO}
+        GROUP BY t
+        HAVING max(times) > {KICK_RATIO}
+        ORDER BY t DESC
+        LIMIT 100
+    """)
+
+    # The strip: what is shown, the readout, and whether data still comes in.
+    # Its tiles are short and wide, so they keep the name above the value
+    # (wide_layout False, see stat()); Worker and Newest data are the
+    # overview's tiles.
+    d.row(
+        3,
+        stat(
+            "Runs shown",
+            w=4,
+            text_mode="value",
+            wide_layout=False,
+            fields="/^runs$/",
+            no_value="no data in range",
+            description=(
+                "The runs with data in the time range, newest first, among the runs chosen "
+                "with the Run variable: every panel on this page shows these runs. 'no data "
+                "in range': none of the chosen runs has data in the time range; then look at "
+                "'Newest data' and 'Worker'."
+            ),
+            # Files by overlap with the time range, like the chunks the plots show.
+            query="""
+                SELECT string_agg(r.run, ', ' ORDER BY r.newest DESC) AS runs
+                FROM (
+                    SELECT f.run, max(f.t_end) AS newest
+                    FROM files f
+                    WHERE f.t_end >= $__timeFrom()::timestamptz
+                      AND f.t_start <= $__timeTo()::timestamptz
+                      AND f.run IN (${run:sqlstring})
+                    GROUP BY f.run
+                ) AS r
+            """,
+            overrides=[],
+        ),
+        readout_timeline(w=9, legend=False),
+        newest_data_tile(w=3, text_mode="value", wide_layout=False),
+        worker_tile(w=5, wide_layout=False),
+        stat(
+            "FLAC copies",
+            w=3,
+            wide_layout=False,
+            description=(
+                "The FLAC copies of the files whose data starts in the time range. "
+                "'verified': files whose copy was read back from the disk and was equal to "
+                "the raw data bit for bit; their numbers come from that copy. A copy that is "
+                "not kept (copies off, a small file, no usable time base) makes the same "
+                "round trip in a scratch folder and counts too. 'failed': files whose copy "
+                "failed, red from 1; the worker tries such a file again every hour, so the "
+                "count goes back to 0 when the cause is gone. A file processed by a worker "
+                "older than 0.3.0 was not read back and is not counted as verified. When "
+                "'failed' is red: the output disk may be full, nearly full or not writable; "
+                "the files and the reasons are in the table 'Skipped and failed compressions' "
+                f"on dashboard {DASHBOARDS['storage'][1]}."
+            ),
+            # Every file has a row in compression from 0.3.0 on, also when no
+            # copy is kept; verified is true for every file that has numbers,
+            # whatever its status. A count of status other than 'done' would
+            # count those as failures.
+            query="""
+                SELECT
+                    count(*) FILTER (WHERE c.verified)::float8 AS verified,
+                    count(*) FILTER (WHERE c.status = 'failed')::float8 AS failed
+                FROM compression c
+                JOIN files f USING (path)
+                WHERE $__timeFilter(f.t_start)
+                  AND f.run IN (${run:sqlstring})
+            """,
+            overrides=[
+                override("verified", {"unit": "none"}),
+                override("failed", FAILED_COPIES),
+            ],
+        ),
+    )
+    d.row(
+        11,
+        timeseries(
+            "Mode temperature (equipartition, kelvin)",
+            w=24,
+            unit="kelvin",
+            style="line",
+            log_y=True,
+            color=by_mode,
+            min_interval=MIN_BUCKET,
+            description=(
+                "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean "
+                "energy of the mode in units of k_B, from the line power P (V^2, as in the "
+                "amplitude panel), the measured frequency f, and the calibration of the mode "
+                "in its levitation (conv in m/V, modal mass M in kg; table 'Mode settings' on "
+                f"dashboard {DASHBOARDS['signal'][1]}). A mode without a calibration has no "
+                "line. Each point is the mean over one time bucket. The energy of a thermal "
+                "mode changes over about half its ring-down time (hours for Q ~ 1e6), so a "
+                "single point scatters by about 100 %; the level over many hours is the "
+                "temperature. A mode far hotter than its surroundings is driven by "
+                "something else, usually vibration: 'Force noise' shows how hard, within "
+                "minutes. Orange marks are kicks: one minute in which the force on a mode did "
+                f"{KICK_RATIO} times its usual work (the median over the time range / ln 2); the "
+                f"mark names every mode at {KICK_ALSO} times or more in that minute, with its "
+                "factor. Several modes at once mean a knock on the cryostat, one mode alone "
+                "that something drove it; the modes keep the energy for hours afterwards."
+            ),
+            query=f"""
+                SELECT
+                    $__timeGroup(m.t, $__interval, NULL) AS "time",
+                    {MODE_SERIES} AS metric,
+                    avg(m.t_k) AS temperature
+                FROM mode_temperature m
+                JOIN files f USING (path)
+                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+    )
+    d.row(
+        8,
+        timeseries(
+            "Mode amplitude (rms of the line, volts)",
+            w=12,
+            unit="volt",
+            style="line",
+            log_y=True,
+            color=by_mode,
+            min_interval=MIN_BUCKET,
+            description=(
+                "For each tracked mode, the rms of its line in the SQUID signal: the square root "
+                "of the line power, which is the PSD of a 60 s Hann chunk summed over the "
+                "strongest bin in the mode's window and two bins on each side (column "
+                "line_power_v2). Each point is the rms over one time bucket (square root of the "
+                "mean power). The noise in those 5 bins is included, so a mode that is not "
+                "there reads as the noise level. The line stops where a bucket has no data. "
+                "Filtered by the Mode variable. If every mode rises at the same moment, look "
+                "at 'SQUID readout (inferred)': a jump in the readout makes the line powers "
+                "of its chunk read high. If one mode falls to the noise level, its line may "
+                "have left the search window: compare 'Detected lines' with 'Mode settings' "
+                f"on dashboard {DASHBOARDS['signal'][1]}."
+            ),
+            query=f"""
+                SELECT
+                    $__timeGroup(m.t, $__interval, NULL) AS "time",
+                    {MODE_SERIES} AS metric,
+                    sqrt(avg(m.line_power_v2)) AS amplitude
+                FROM modes m
+                JOIN files f USING (path)
+                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+        timeseries(
+            "Force noise on each mode (aN/\u221aHz)",
+            w=12,
+            unit="suffix: aN/\u221aHz",
+            style="line",
+            log_y=True,
+            color=by_mode,
+            min_interval=FORCE_BUCKET,
+            description=(
+                "The random force on each mode, from how far its motion (amplitude and phase) "
+                "moves from one minute to the next (view mode_temperature). Unlike the "
+                "temperature it does not remember the last hours, so it shows within half an "
+                "hour that the surroundings got quieter or louder. Each point is the median "
+                "of the steps over one time bucket of at least 30 minutes, divided by ln 2 "
+                "(which makes it the mean for random noise, without the kicks), less the mean "
+                "part of the detection noise in them, as the square root; it scatters by about "
+                "14 %. In equilibrium the force noise and the temperature T say the same: "
+                "S_F = 4 k_B T M 2 pi f / Q. For a rotational mode calibrated in m/V it is the "
+                "equivalent force on the whole mass. A mode that rings down in some minutes "
+                "reads about 5 % low. While a mode with energy E far above its equilibrium "
+                "energy E_eq rings down it reads high, by a fraction of about E/E_eq x "
+                "L/(3 tau) (L = 60 s, tau the ring-down time of the amplitude): 10 % at "
+                "100 E_eq for tau = 20000 s. With feedback "
+                "cooling it is not the force of the surroundings: the feedback's force and "
+                "damping are in the steps. No line: the mode has no calibration, or its line "
+                "stood less than 15 dB above the noise, where a step cannot be told from noise."
+            ),
+            query=f"""
+                SELECT
+                    $__timeGroup(m.t, $__interval, NULL) AS "time",
+                    {MODE_SERIES} AS metric,
+                    1e18 * sqrt(nullif(greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.force_psd_step)
+                                                / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0)) AS force_noise
+                FROM mode_temperature m
+                JOIN files f USING (path)
+                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+    )
+    d.row(
+        8,
+        timeseries(
+            "Mass-spring bands (rms in each band, volts)",
+            w=8,
+            unit="volt",
+            style="line",
+            log_y=True,
+            color={"mode": "palette-classic"},
+            min_interval=MIN_BUCKET,
+            description=(
+                "How strongly the springs of the vibration isolation move, as the SQUID "
+                "signal shows it: for each low-frequency band, the rms of the signal in that "
+                "band, the square root of its power in the spectrum of each chunk (table "
+                "band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, "
+                "where such springs resonate). Each point is the rms over one time bucket. "
+                "The lines of a pulse-tube cooler and the tracked modes of the sample are "
+                f"left out of the bands; '{PULSE_TUBE_SERIES}' is the rms of the cooler's "
+                "lines alone, shown only when the worker measures them "
+                "(metrics.pulse_tube_hz). Log scale: one decade is a factor 10 in "
+                "amplitude. A band that rises means more shaking in its frequency range, "
+                "for example from the cooler, pumps or other machines, or people nearby; "
+                "compare with the mode amplitudes above. If every band drops far at once, the "
+                "readout may have stopped measuring: see 'SQUID readout (inferred)'."
+            ),
+            query=band_sql("sqrt(avg(x.power_v2))", "rms"),
+        ),
+        table(
+            "Modes over the time range",
+            w=16,
+            description=(
+                "Per mode over the time range, in the order of the frequency settings; a mode "
+                "has one row per levitation. 'f': median measured frequency. 'rms (V)' and "
+                "'rms (pm)': the square root of the mean line power, and the motion it stands "
+                "for. 'T mean' and 'T median': the equipartition temperature over the chunks; "
+                "the mean is the definition. For a mode at rest with a steady random force the "
+                "median is ln 2 = 0.69 of the mean; far below that, a few large excursions "
+                "make the mean (kicks). 'T force': the temperature that the force noise keeps "
+                "the mode at, S_F Q / (4 k_B M 2\u03c0f), empty without Q; for a mode that rings "
+                "down within some minutes it reads up to 10 % low. Near 'T mean', the mode is in "
+                "equilibrium with what drives it; 'T mean' far above it, the mode still holds "
+                "energy from a kick. 'Force': the force noise, as in 'Force noise on each "
+                "mode', over the whole time range. 'Detection': the detection noise near the "
+                "mode as a motion, 2 to 6 half widths of the search window from it: what the "
+                "readout can see. 'SNR': peak over the median PSD "
+                "of the search window; about 8 dB means no line. 'set by': 'auto' means that "
+                "the worker chose the strongest free line, which need not be a mode; drive it "
+                "to confirm, then save its frequency. Empty cells: no calibration. The "
+                "frequencies and calibrations are in 'Mode settings' on dashboard "
+                f"{DASHBOARDS['signal'][1]}."
+            ),
+            # The force noise is used twice: worked out once, in the subquery.
+            query=f"""
+                SELECT mode, "f (Hz)", "rms (V)", "rms (pm)", "T mean (K)", "T median (K)",
+                       force_psd * t_k_per_force_psd AS "T force (K)",
+                       1e18 * sqrt(force_psd) AS "Force (aN/\u221aHz)",
+                       "Detection (pm/\u221aHz)", "SNR (dB)", "set by"
+                FROM (
+                    SELECT
+                        {MODE_LABEL} AS mode,
+                        m.mode AS name,
+                        s.f0_hz,
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS "f (Hz)",
+                        sqrt(avg(m.line_power_v2)) AS "rms (V)",
+                        1e12 * sqrt(avg(m.amp_rms ^ 2)) AS "rms (pm)",
+                        avg(m.t_k) AS "T mean (K)",
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.t_k) AS "T median (K)",
+                        nullif(greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.force_psd_step)
+                                 / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0) AS force_psd,
+                        avg(m.t_k_per_force_psd) AS t_k_per_force_psd,
+                        1e12 * sqrt(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.noise_psd))
+                            AS "Detection (pm/\u221aHz)",
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS "SNR (dB)",
+                        s.source AS "set by"
+                    FROM mode_temperature m
+                    JOIN files f USING (path)
+                    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                    GROUP BY f.levitation, m.mode, s.f0_hz, s.source
+                ) per_mode
+                ORDER BY f0_hz NULLS LAST, name
+            """,
+            # Widths that fit each column name on one line in the panel's
+            # 1240 px; the mode's name takes the rest.
+            overrides=[
+                override("f (Hz)", {"decimals": 4, "custom.width": 95}),
+                override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 95}),
+                # Plain numbers: the unit "short" writes 3700 as "3.7 K", in a column of
+                # kelvin. Without "decimals" Grafana shows about three digits of any size.
+                *(override(name, {"unit": "none", "custom.width": width})
+                  for name, width in (("rms (pm)", 95), ("T mean (K)", 100), ("T median (K)", 115),
+                                      ("T force (K)", 105), ("Force (aN/\u221aHz)", 135),
+                                      ("Detection (pm/\u221aHz)", 165))),
+                override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
+                override("set by", {"custom.width": 75}),
+            ],
+        ),
+    )
+    return d
+
+
+# =============================================================================
+# Alert rules
+# =============================================================================
+
+
+def alert_rule(uid: str, title: str, *, query: str, window_s: int, above: float,
+               wait: str, no_data: str, on_error: str, severity: str,
+               summary: str, description: str) -> dict:
+    """One rule: query A gives one number, the rule fires while it is > `above`.
+
+    `query` must return exactly one row with two columns: "time" (now() will
+    do) and the number. That is the time_series format with a single point;
+    node B takes that point and node C compares it (see the docstring).
+    `window_s` is the time range $__timeFilter gets, in seconds before now.
+    `wait` is how long the condition must hold before firing.
+    """
+    expression = {"type": "__expr__", "uid": "__expr__"}
+    data = [
+        {
+            "refId": "A",
+            "datasourceUid": DATASOURCE["uid"],
+            "relativeTimeRange": {"from": window_s, "to": 0},  # whole seconds
+            "model": {**target(query, "time_series"), "intervalMs": 1000, "maxDataPoints": 43200},
+        },
+        {
+            "refId": "B",
+            "datasourceUid": "__expr__",
+            "relativeTimeRange": {"from": 0, "to": 0},
+            "model": {
+                "refId": "B",
+                "type": "reduce",
+                "datasource": expression,
+                "expression": "A",
+                "reducer": "last",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+            },
+        },
+        {
+            "refId": "C",
+            "datasourceUid": "__expr__",
+            "relativeTimeRange": {"from": 0, "to": 0},
+            "model": {
+                "refId": "C",
+                "type": "threshold",
+                "datasource": expression,
+                "expression": "B",
+                # Grafana reads only "evaluator". The other keys are what its
+                # own export writes, kept so the rule opens cleanly in the UI.
+                "conditions": [{
+                    "type": "query",
+                    "evaluator": {"type": "gt", "params": [above]},
+                    "operator": {"type": "and"},
+                    "query": {"params": ["C"]},
+                    "reducer": {"type": "last", "params": []},
+                }],
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+            },
+        },
+    ]
+    return {
+        "uid": uid,
+        "title": title,
+        "condition": "C",
+        "data": data,
+        "noDataState": no_data,
+        "execErrState": on_error,
+        "for": wait,
+        "annotations": {"summary": summary, "description": description},
+        # service=poldq is what a notification policy can match on. The rule
+        # names no contact point on purpose; see the end of the docstring.
+        "labels": {"service": "poldq", "severity": severity},
+        "isPaused": False,
+    }
+
+
+def alert_rules() -> dict:
+    overview_title = DASHBOARDS["overview"][1]
+    # The thresholds and the window, as the texts give them.
+    heartbeat_age = f"{HEARTBEAT_MAX_AGE_S // 60} minutes"
+    bad_file_window = f"{BAD_FILE_WINDOW_S // 3600} hours"
+    no_new_file_age = f"{NO_NEW_FILE_MAX_AGE_S // 3600} hours"
+    rules = [
+        # The number is the age of the newest heartbeat row, the same row the
+        # "Worker" tiles show. Two cases are turned into a huge age, so that
+        # one threshold covers all three ways the worker can be out of work:
+        # no row at all (the subquery is NULL), and ok = false (the worker
+        # is alive and its heartbeat is fresh, but the whole pass failed).
+        # If the database cannot be reached the worker cannot write either,
+        # so an error counts as alerting. The 5 minute wait keeps a database
+        # restart from paging anyone; the other two rules keep their last
+        # state on errors, so one outage gives one alert, not three.
+        # A failed pass is tried again after [worker] scan_interval_s, 5
+        # minutes by default. So one failed pass that the next one cures is
+        # on the edge of the wait and may or may not be reported.
+        alert_rule(
+            "poldq-heartbeat",
+            "poldq worker stopped or failing",
+            window_s=600,  # unused by the query, but Grafana requires from > to
+            above=HEARTBEAT_MAX_AGE_S,
+            wait="5m",
+            no_data="Alerting",
+            on_error="Alerting",
+            severity="critical",
+            summary=f"The poldq worker has not reported for {heartbeat_age}, or its last pass failed.",
+            description=(
+                f"Table heartbeat has no row newer than {heartbeat_age} (or no row at all, or the "
+                "database cannot be queried), or the newest row says that the last pass over "
+                "the archive failed as a whole, for example because the archive is not "
+                "mounted. New files are not being checked or compressed. The worker's own "
+                f"message is in 'Worker status' on dashboard {overview_title}; then check "
+                "'systemctl status poldq'."
+            ),
+            query="""
+                SELECT
+                    now() AS "time",
+                    coalesce((
+                        SELECT CASE WHEN ok THEN extract(epoch FROM now() - at) ELSE 1e9 END
+                        FROM heartbeat
+                        ORDER BY at DESC
+                        LIMIT 1
+                    ), 1e9)::float8 AS age_s
+            """,
+        ),
+        # The window is on processed_at, the time the worker CHECKED the
+        # file, because that is when a bad file becomes known. A window on
+        # the time of the data would miss every file that is processed late:
+        # a 5 kHz file is 100 minutes long and is normally processed about
+        # 20 minutes after it ends, and after an outage the worker stores
+        # files whose data is many hours old.
+        # Re-processing (`poldq once --all`, a new worker version) gives
+        # every file a new processed_at. So that this does not page for the
+        # bad files of an old run, only data of the last 7 days counts;
+        # unreadable files have no t_end, so their modification time is used.
+        # Table files is read directly: verdict 'bad' in view file_timeline
+        # is exactly quality 'bad', and the view would sort all files of all
+        # runs on every evaluation, once a minute.
+        # A file whose FLAC copy failed counts as well, whatever its quality.
+        # When the output disk is full or cannot be written to, every copy
+        # fails while the files are good and the worker's passes succeed, so
+        # no other rule sees it. One count over files and their compression
+        # row, so that a bad file whose copy failed is one file, not two.
+        # How long it fires: a file that is bad for a reason inside it is
+        # checked once, so the rule ends by itself when the window has
+        # passed. A file the worker could not read is tried again every hour
+        # (RETRY_FAILED_AFTER in src/poldq/worker.py) and gets a new
+        # processed_at each time. The window is two hours, so the rule keeps
+        # firing until the file can be read, or is 7 days old.
+        # A failed copy counts for as long as it is failed, without the
+        # window. The worker does not read a file again only to copy it
+        # while the output disk is below compression.min_free_bytes
+        # (choose_pending in src/poldq/worker.py), so processed_at gets old
+        # while the copy is still missing; with the window the rule would go
+        # quiet two hours after the last new file, on a disk that is still
+        # full. It ends when the copy is made or the data are 7 days old.
+        # count(*) always gives one row, so "no rows" cannot happen; if
+        # Grafana still reports no data that is not evidence of a bad file,
+        # hence OK.
+        alert_rule(
+            "poldq-bad-file",
+            "poldq file bad, unreadable or not copied",
+            window_s=BAD_FILE_WINDOW_S,
+            above=0,
+            wait="0s",
+            no_data="OK",
+            on_error="KeepLast",
+            severity="warning",
+            summary=(f"A data file checked in the last {bad_file_window} is bad or unreadable, "
+                     "or a FLAC copy failed."),
+            description=(
+                f"The worker checked a file in the last {bad_file_window} and found it bad or could not "
+                "read it, or the FLAC copy of a file could not be written. Only files with "
+                "data of the last 7 days count (for a file that could not be read: modified "
+                "in the last 7 days). The worker tries a file it could not read again every "
+                "hour, so this alert keeps firing until the file can be read, or is 7 days "
+                "old. A failed copy counts until the copy is made, or the data are 7 days "
+                "old. For a file that is bad for a reason inside it, or of a kind the reader "
+                f"does not take, the alert ends by itself after {bad_file_window}. If many copies fail "
+                "at once, the output disk is probably full, nearly full or cannot be written "
+                "to; while it is nearly full the worker makes no copies, and 'Worker status' "
+                "says 'copies paused' at every scan and while the worker is idle. See the "
+                "tables 'Failed checks' and "
+                f"'Unreadable files' on dashboard {overview_title} and 'Skipped and failed "
+                f"compressions' on dashboard {DASHBOARDS['storage'][1]}; set the time range "
+                "to 7 days if the file is not listed."
+            ),
+            query="""
+                SELECT
+                    now() AS "time",
+                    (
+                        (SELECT count(*)
+                           FROM files f
+                           LEFT JOIN compression c USING (path)
+                          WHERE f.t_start IS NOT NULL
+                            AND f.t_end > now() - interval '7 days'
+                            AND (c.status = 'failed'
+                                 OR (f.quality = 'bad' AND $__timeFilter(f.processed_at))))
+                        + (SELECT count(*) FROM unreadable_files
+                            WHERE $__timeFilter(processed_at)
+                              AND mtime > now() - interval '7 days')
+                    )::float8 AS n_files
+            """,
+        ),
+        # With no file at all max(t_end) is NULL -> huge age -> fires: "no
+        # file has ever arrived" is also "no new file". At 5 kHz the newest
+        # processed file is normally up to about 2 hours old (100 minutes of
+        # data + 15 minutes skip_recent + a scan), so 3 hours leaves an hour.
+        # The worker accepts files stamped up to an hour after its own clock.
+        # Such a file makes the age negative and this rule up to an hour late.
+        alert_rule(
+            "poldq-no-new-file",
+            "poldq no new data file",
+            window_s=600,  # unused by the query, but Grafana requires from > to
+            above=NO_NEW_FILE_MAX_AGE_S,
+            wait="0s",
+            no_data="Alerting",
+            on_error="KeepLast",
+            severity="critical",
+            summary=f"No data file has ended in the last {no_new_file_age}.",
+            description=(
+                f"The newest data in the database ended more than {no_new_file_age} ago, or the database "
+                "holds no data at all. If the alert for the worker fires as well, start "
+                "there: an archive that is not mounted, for example, makes every pass fail. "
+                "Otherwise check in this order. 1: 'files pending' on dashboard "
+                f"{overview_title}. If files are waiting, the worker is behind or is "
+                "processing the archive again. 2: the newest run folder in the archive "
+                "against archive.runs and archive.ignore_file in the worker's configuration "
+                "(/etc/poldq/poldq.toml on NixOS). A folder that is not in scope is skipped "
+                "without any message, and the worker still reports a pass that worked. "
+                "3: the DAQ; it may have stopped writing files."
+            ),
+            query="""
+                SELECT
+                    now() AS "time",
+                    coalesce(extract(epoch FROM now() - max(t_end)), 1e9)::float8 AS age_s
+                FROM files
+            """,
+        ),
+        # The readout out of lock, as view readout_state infers it from the
+        # signal (nothing records the lock), in a file the worker checked in
+        # the window: the window and the 7 days of the bad-file rule, for the
+        # same reasons. A file is checked once, so the rule ends by itself
+        # when the window has passed; processing old data again does not
+        # fire it. The number is the count of such files.
+        # The files are chosen first and handed to the view as an array of
+        # paths, which PostgreSQL pushes into the view (see
+        # readout_timeline()); a filter on the view's output would read every
+        # chunk ever stored, once a minute. count() always gives one row, so
+        # no data is not evidence of anything, hence OK.
+        alert_rule(
+            "poldq-readout",
+            READOUT_ALERT_TITLE,
+            window_s=BAD_FILE_WINDOW_S,
+            above=0,
+            wait="0s",
+            no_data="OK",
+            on_error="KeepLast",
+            severity="warning",
+            summary=(f"In a data file checked in the last {bad_file_window}, the SQUID readout is "
+                     "out of lock (inferred from the signal) in at least one chunk."),
+            description=(
+                "No signal records whether the SQUID is locked: view readout_state infers it "
+                "from the recorded signal, chunk by chunk. A chunk is out of lock (inferred) "
+                f"when the output stood still for {OUT_OF_LOCK_FLAT_S:g} s or longer, when it "
+                f"holds {OUT_OF_LOCK_JUMPS} or more jumps, or when the low-frequency bands and "
+                f"the pulse-tube lines hold less than {100 * OUT_OF_LOCK_LF_SHARE:g} % of its "
+                "variance. This rule counts the files checked in the last "
+                f"{bad_file_window} with at least one such chunk. Only files with data of the "
+                "last 7 days count, so processing old data again does not fire it; it ends by "
+                f"itself {bad_file_window} after the last such file was checked. A file that "
+                "ends in zeros (an aborted acquisition) also reads out of lock in its last "
+                "chunk. See 'SQUID readout (inferred)' on dashboards "
+                f"{DASHBOARDS['modes'][1]} and {overview_title}, and the 'Readout' panels on "
+                f"dashboard {DASHBOARDS['signal'][1]}. If the readout did lose lock, check the "
+                "SQUID electronics and lock it again."
+            ),
+            query="""
+                SELECT
+                    now() AS "time",
+                    count(DISTINCT r.path)::float8 AS n_files
+                FROM readout_state r
+                WHERE r.state = 'out of lock'
+                  AND r.path = ANY (ARRAY(
+                      SELECT f.path
+                      FROM files f
+                      WHERE $__timeFilter(f.processed_at)
+                        AND f.t_end > now() - interval '7 days'
+                  ))
+            """,
+        ),
+    ]
+    return {
+        "apiVersion": 1,
+        "groups": [{
+            "orgId": 1,
+            "name": RULE_GROUP,
+            "folder": FOLDER,
+            "interval": "1m",
+            "rules": rules,
+        }],
+    }
+
+
+# =============================================================================
+# Writing the files
+# =============================================================================
+
+
+def outputs() -> dict[Path, bytes]:
+    """Every generated file: path -> exact bytes."""
+    documents = {DASHBOARD_DIR / f"{d.key}.json": d.json()
+                 for d in (overview(), signal(), timeline(), storage(), modes())}
+    documents[ALERTING_DIR / "rules.json"] = alert_rules()
+    # ASCII only and a fixed layout, so the output is the same on every machine.
+    return {path: (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("ascii")
+            for path, doc in documents.items()}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Generate the Grafana dashboards and alert rules.")
+    ap.add_argument("--check", action="store_true",
+                    help="write nothing; exit 1 if the files on disk differ from the generator")
+    args = ap.parse_args(argv)
+
+    wanted = outputs()
+    # A JSON file the generator does not know would still be provisioned.
+    on_disk = set(DASHBOARD_DIR.glob("*.json")) | set(ALERTING_DIR.glob("*.json"))
+    strays = sorted(on_disk - set(wanted))
+
+    if args.check:
+        stale = [p for p, content in wanted.items()
+                 if not p.exists() or p.read_bytes() != content]
+        for p in stale:
+            print(f"stale: {p.relative_to(HERE.parent)}  (run: python grafana/build.py)",
+                  file=sys.stderr)
+        for p in strays:
+            print(f"not generated by build.py: {p.relative_to(HERE.parent)}  (delete it)",
+                  file=sys.stderr)
+        if stale or strays:
+            return 1
+        print(f"{len(wanted)} files up to date")
+        return 0
+
+    for p, content in wanted.items():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+        print(f"wrote {p.relative_to(HERE.parent)}")
+    for p in strays:
+        print(f"warning: {p.relative_to(HERE.parent)} is not generated by build.py; "
+              "delete it or it will be provisioned", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

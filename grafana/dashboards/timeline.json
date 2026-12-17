@@ -1,0 +1,404 @@
+{
+  "uid": "poldq-timeline",
+  "title": "POLONAISE DQ - Timeline",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "links": [
+    {
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/poldq-overview",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Overview",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Signal",
+      "url": "/d/poldq-signal",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Signal",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Storage",
+      "url": "/d/poldq-storage",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Storage",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "run",
+        "label": "Run",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "run",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC"
+        },
+        "definition": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 0
+      },
+      "type": "timeseries",
+      "title": "Gap before each file",
+      "description": "Time between the end of the previous file of the run and the start of this one, on a log axis. A file change usually takes about a second, and some seconds when the recording computer is busy. The dashed line is 5 s: a longer gap starts a new segment. Overlaps (negative gaps) cannot be drawn on a log axis; they are counted as OVERLAP on the right.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    t_start AS \"time\",\n    gap_before_s\nFROM file_timeline\nWHERE $__timeFilter(t_start)\n  AND run IN (${run:sqlstring})\n  AND gap_before_s > 0\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "text",
+                "value": 5.0
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "type": "barchart",
+      "title": "Files per flag",
+      "description": "Number of files carrying each run-relative flag of view file_timeline. DUR!= and FS!=: the length or the sample rate is not the most common one among the files of the run. RMS_OUTLIER and ADC_STEP: the RMS or the ADC step is far from the median of the run's files that are not bad. OVERLAP: the file starts more than 1 s before the previous one ended. 'No data' means no file in the time range is flagged.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    u.flag,\n    count(*) AS files\nFROM file_timeline t\nCROSS JOIN LATERAL unnest(t.flags) AS u (flag)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nGROUP BY u.flag\nORDER BY u.flag"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "xField": "flag",
+        "orientation": "horizontal",
+        "showValue": "always",
+        "stacking": "none",
+        "barWidth": 0.8,
+        "groupWidth": 0.7,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "type": "state-timeline",
+      "title": "Continuous segments",
+      "description": "One bar per continuous segment: files of a run that follow each other with gaps of at most 5 s and no overlap of more than 1 s. The number is the segment number within its run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    min(t_start) AS \"time\",\n    max(t_end) AS t_end,\n    segment::text AS segment\nFROM file_timeline\nWHERE t_end >= $__timeFrom()::timestamptz\n  AND t_start <= $__timeTo()::timestamptz\n  AND run IN (${run:sqlstring})\nGROUP BY run, file_timeline.segment\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "mappings": [],
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "auto",
+        "alignValue": "center",
+        "rowHeight": 0.9,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "type": "timeseries",
+      "title": "Daily live time",
+      "description": "Hours of recorded data per UTC day (view livetime_daily). The whole bar is all files; the green part is files with verdict good. A file that runs over midnight is split between the two days, so a day without pauses reads just under 24 hours: every file change takes about a second. The first and the last day of the time range are shown too, each with the hours of the whole day. A day without a bar has no data. Days are split at UTC midnight, not at midnight Central European time: on this time axis, which shows Central European time, a bar starts at 01:00 (02:00 in summer).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(day, '1d', NULL) AS \"time\",\n    coalesce(sum(good_live_s), 0) / 3600.0 AS \"good files\",\n    (sum(live_s) - coalesce(sum(good_live_s), 0)) / 3600.0 AS \"other files\"\nFROM livetime_daily\nWHERE day >= date_trunc('day', $__timeFrom()::timestamptz, 'UTC')\n  AND day <= $__timeTo()::timestamptz\n  AND run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:h",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 0,
+            "barAlignment": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "axisLabel": "hours of data per UTC day"
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "min": 0,
+          "max": 24
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "good files"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "other files"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#808080"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,1411 @@
+{
+  "uid": "poldq-overview",
+  "title": "POLONAISE DQ - Overview",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "links": [
+    {
+      "type": "link",
+      "title": "Signal",
+      "url": "/d/poldq-signal",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Signal",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Timeline",
+      "url": "/d/poldq-timeline",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Timeline",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Storage",
+      "url": "/d/poldq-storage",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Storage",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "run",
+        "label": "Run",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "run",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC"
+        },
+        "definition": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Worker",
+      "description": "The newest heartbeat of the poldq worker: its age, whether its last pass over the archive worked, and how many files are still to process. Current state: not affected by the time range or the run. The age is yellow from 15 minutes and red from 30 minutes. 'last pass' is red and reads 'failed' when the worker is running but a whole pass failed, for example because the archive is not mounted. Either of them fires the alert after 5 more minutes. 'files pending' reads 'unknown' when the worker does not know the number. When it is red: the worker's own message is in the table 'Worker status' on dashboard POLONAISE DQ - Overview; then look at the service on the machine that runs it (systemctl status poldq).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    extract(epoch FROM now() - at)::float8 AS \"heartbeat age\",\n    (CASE WHEN ok THEN 1 ELSE 0 END)::float8 AS \"last pass\",\n    n_pending::float8 AS \"files pending\"\nFROM heartbeat\nORDER BY at DESC\nLIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no heartbeat"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "heartbeat age"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 900
+                    },
+                    {
+                      "color": "red",
+                      "value": 1800
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "last pass"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "0": {
+                        "text": "failed",
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "files pending"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null",
+                      "result": {
+                        "text": "unknown",
+                        "color": "text",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 6,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Newest data",
+      "description": "Time since the end of the newest data in the database, of all runs. Current state: not affected by the time range or the run. Normally up to about 2 hours at 5 kHz: a file is 100 minutes long and is processed about 20 minutes after it ends. Yellow from 2.5 hours; red from 3 hours, which is when the alert fires. A negative age means the clock of the DAQ PC is ahead. When it is red: if 'Worker' is red too, start there. Otherwise files may be waiting ('files pending' in 'Worker'), the new run folder may be outside the worker's scope (archive.runs and archive.ignore_file in its configuration), or the DAQ stopped writing files.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT extract(epoch FROM now() - max(t_end))::float8 AS \"age of newest data\"\nFROM files"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no data yet"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "age of newest data"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 9000
+                    },
+                    {
+                      "color": "red",
+                      "value": 10800
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 4,
+        "w": 7,
+        "x": 9,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Files by verdict",
+      "description": "Number of files whose data starts in the time range, by final verdict (view file_timeline). Unreadable files are not counted here; see the table at the bottom.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    count(*) FILTER (WHERE verdict = 'good')::float8 AS good,\n    count(*) FILTER (WHERE verdict = 'warn')::float8 AS warn,\n    count(*) FILTER (WHERE verdict = 'bad')::float8 AS bad,\n    count(*) FILTER (WHERE verdict = 'unknown')::float8 AS unknown\nFROM file_timeline\nWHERE $__timeFilter(t_start)\n  AND run IN (${run:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no data"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "good"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "warn"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bad"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 16,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "FLAC copies",
+      "description": "Number of files whose data starts in the time range and whose FLAC copy failed, for example because the output disk is full, nearly full or cannot be written to. Red from 1. The worker tries such a file again every hour, so the number goes back to 0 when the cause is gone. While the output disk is nearly full (compression.min_free_bytes) it does not try: 'Worker status' then says 'copies paused' at every scan and while the worker is idle, and the copies are made once there is room. A failed copy of data of the last 7 days also fires the alert for bad files. The files and the reasons are in 'Skipped and failed compressions' on dashboard POLONAISE DQ - Storage.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT count(*)::float8 AS failed\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'failed'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no data"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "failed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 19,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Live-time fraction",
+      "description": "Fraction of the time covered by recorded data, from the start of the time range to its end or to the end of the newest data in the database, whichever is earlier. Files are clipped at both ends. The time after the newest data is left out because those files are not processed yet (up to about 2 hours at 5 kHz). So if the DAQ stops, this number does not fall until data come again: watch 'Newest data' for that.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH span AS (\n    SELECT\n        $__timeFrom()::timestamptz AS t_from,\n        least($__timeTo()::timestamptz, max(t_end)) AS t_to\n    FROM files\n),\nclipped AS (\n    SELECT\n        t.verdict,\n        extract(epoch FROM least(t.t_end, span.t_to)\n                         - greatest(t.t_start, span.t_from))\n            / extract(epoch FROM span.t_to - span.t_from) AS fraction\n    FROM file_timeline t\n    CROSS JOIN span\n    WHERE t.t_end >= span.t_from\n      AND t.t_start <= span.t_to\n      AND span.t_to > span.t_from\n      AND t.run IN (${run:sqlstring})\n)\nSELECT\n    sum(fraction)::float8 AS \"all files\",\n    sum(CASE WHEN verdict = 'good' THEN fraction ELSE 0 END)::float8 AS \"good files\"\nFROM clipped"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no data in range"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "all files"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "good files"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 6,
+      "gridPos": {
+        "h": 4,
+        "w": 18,
+        "x": 0,
+        "y": 4
+      },
+      "type": "table",
+      "title": "Worker status",
+      "description": "What the worker said with its newest heartbeat: when (Central European time), whether its last pass worked, its message, the last file it stored and its version. last_pass 'failed' means the worker is running but cannot work (for example the archive is not mounted or the database refused it); the message says why. Current state: not affected by the time range or the run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    to_char(at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN at AT TIME ZONE 'Europe/Berlin' - (at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS heartbeat_at,\n    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS last_pass,\n    message,\n    last_path,\n    version\nFROM heartbeat\nORDER BY at DESC\nLIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "heartbeat_at"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 260
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "last_pass"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "ok": {
+                        "text": "ok",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "failed": {
+                        "text": "failed",
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "version"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 7,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 4
+      },
+      "type": "stat",
+      "title": "Sample rate",
+      "description": "The run of the newest file that starts in the time range: its most common sample rate (view run_reference, over all files of the run), and how many files of that run have another rate. Those files carry the flag FS!=.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH newest AS (\n    SELECT run\n    FROM files\n    WHERE $__timeFilter(t_start)\n      AND run IN (${run:sqlstring})\n    ORDER BY t_start DESC\n    LIMIT 1\n)\nSELECT\n    r.fs_mode::float8 AS \"sample rate\",\n    (SELECT count(*)\n       FROM files f\n      WHERE f.run = r.run\n        AND f.t_start IS NOT NULL\n        AND round(f.fs_hz) <> r.fs_mode)::float8 AS \"files at another rate\"\nFROM newest\nJOIN run_reference r USING (run)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no file in range"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "sample rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "files at another rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 8,
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "type": "state-timeline",
+      "title": "File verdicts",
+      "description": "One bar per file from its first to its last sample, coloured by verdict. Empty stretches are times without data, or, at the right edge, data that is not processed yet.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t_start AS \"time\",\n    t_end,\n    verdict\nFROM file_timeline\nWHERE t_end >= $__timeFrom()::timestamptz\n  AND t_start <= $__timeTo()::timestamptz\n  AND run IN (${run:sqlstring})\nORDER BY t_start"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "good": {
+                  "text": "good",
+                  "color": "green",
+                  "index": 0
+                },
+                "warn": {
+                  "text": "warn",
+                  "color": "yellow",
+                  "index": 1
+                },
+                "bad": {
+                  "text": "bad",
+                  "color": "red",
+                  "index": 2
+                },
+                "unknown": {
+                  "text": "unknown",
+                  "color": "#808080",
+                  "index": 3
+                }
+              }
+            }
+          ],
+          "custom": {
+            "lineWidth": 0,
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "never",
+        "alignValue": "center",
+        "rowHeight": 0.9,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "type": "state-timeline",
+      "title": "SQUID readout (inferred)",
+      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). A file that ends in zeros (an aborted acquisition) also reads out of lock in its last chunk. When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours also fires the alert 'poldq readout out of lock (inferred)'.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(r.t, $__interval, NULL) AS \"time\",\n    max(CASE r.state\n            WHEN 'in lock' THEN 1\n            WHEN 'unknown' THEN 2\n            WHEN 'no data' THEN 3\n            WHEN 'jump' THEN 4\n            WHEN 'out of lock' THEN 5\n        END) AS state\nFROM readout_state r\nWHERE $__timeFilter(r.t)\n  AND r.path = ANY (ARRAY(\n      SELECT f.path\n      FROM files f\n      WHERE f.t_end >= $__timeFrom()::timestamptz\n        AND f.t_start <= $__timeTo()::timestamptz\n        AND f.run IN (${run:sqlstring})\n  ))\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "in lock (inferred)",
+                  "color": "green",
+                  "index": 0
+                },
+                "2": {
+                  "text": "unknown",
+                  "color": "#808080",
+                  "index": 1
+                },
+                "3": {
+                  "text": "no data",
+                  "color": "#808080",
+                  "index": 2
+                },
+                "4": {
+                  "text": "jump (inferred)",
+                  "color": "yellow",
+                  "index": 3
+                },
+                "5": {
+                  "text": "out of lock (inferred)",
+                  "color": "red",
+                  "index": 4
+                }
+              }
+            }
+          ],
+          "custom": {
+            "lineWidth": 0,
+            "fillOpacity": 80
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "auto",
+        "alignValue": "center",
+        "rowHeight": 0.9,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "interval": "2m",
+      "maxDataPoints": 300
+    },
+    {
+      "id": 10,
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "type": "table",
+      "title": "Latest files",
+      "description": "Newest first, at most 100. gap_before_s is the time since the end of the previous file of the same run. flags compare a file with its run (view file_timeline): DUR!= and FS!= mean that its length or sample rate is not the most common one among the files of the run; RMS_OUTLIER and ADC_STEP that its RMS or ADC step is far from the median of the run's files that are not bad; OVERLAP that it starts more than 1 s before the previous file ended. A file with a flag is warn at best. In a run with two sample rates every file at the less common rate has FS!=, and DUR!= too because its length is counted in samples. ratio is raw size / compressed size. t_start is the start of the data in Central European time.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t.name,\n    to_char(t.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t.t_start AT TIME ZONE 'Europe/Berlin' - (t.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t_start,\n    t.fs_hz,\n    t.duration_s,\n    t.gap_before_s,\n    array_to_string(t.flags, ' ') AS flags,\n    t.verdict,\n    c.ratio\nFROM file_timeline t\nLEFT JOIN compression c USING (path)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nORDER BY t.t_start DESC\nLIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "t_start"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 260
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "fs_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "duration_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dthms"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "gap_before_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "verdict"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "good": {
+                        "text": "good",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "warn": {
+                        "text": "warn",
+                        "color": "yellow",
+                        "index": 1
+                      },
+                      "bad": {
+                        "text": "bad",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "unknown": {
+                        "text": "unknown",
+                        "color": "#808080",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ratio"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 11,
+      "gridPos": {
+        "h": 8,
+        "w": 14,
+        "x": 0,
+        "y": 26
+      },
+      "type": "table",
+      "title": "Failed checks",
+      "description": "Every per-file check that came out warn or bad, for files whose data starts in the time range. Files without a start time are not listed here: see 'Unreadable files', which gives the reason. Newest first, at most 200. t_start is the start of the data in Central European time.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t_start,\n    f.name,\n    f.fs_hz,\n    k.name AS check_name,\n    k.quality,\n    k.value,\n    k.detail\nFROM checks k\nJOIN files f USING (path)\nWHERE k.quality <> 'good'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY f.t_start DESC, k.name\nLIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "t_start"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 260
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "fs_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "quality"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "good": {
+                        "text": "good",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "warn": {
+                        "text": "warn",
+                        "color": "yellow",
+                        "index": 1
+                      },
+                      "bad": {
+                        "text": "bad",
+                        "color": "red",
+                        "index": 2
+                      },
+                      "unknown": {
+                        "text": "unknown",
+                        "color": "#808080",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 12,
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 14,
+        "y": 26
+      },
+      "type": "table",
+      "title": "Unreadable files",
+      "description": "Files without a usable start time (view unreadable_files): the worker could not read them, or their time base is unusable, for example because the DAQ clock was not set. reason is the worker's error message or, without one, the checks that came out bad. The worker tries a file it could not read again every hour. A file of a kind its reader does not take (several channels, NI scaling) is checked once and stays listed. The time range is applied to the file's modification time (mtime, Central European time). Newest first, at most 100. The sample rate of these files is not known.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    to_char(mtime AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN mtime AT TIME ZONE 'Europe/Berlin' - (mtime AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS mtime,\n    run,\n    name,\n    size_bytes,\n    reason\nFROM unreadable_files\nWHERE $__timeFilter(mtime)\n  AND run IN (${run:sqlstring})\nORDER BY unreadable_files.mtime DESC\nLIMIT 100"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mtime"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 260
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "size_bytes"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reason"
+            },
+            "properties": [
+              {
+                "id": "custom.wrapText",
+                "value": true
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    }
+  ]
+}

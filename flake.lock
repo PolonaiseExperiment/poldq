@@ -1,0 +1,44 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796759870,
+        "narHash": "sha256-VOpY2+ZkjM73wWLzA8h/wH6K6oCNd0xkPz/pTEQ4uPE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "4d32be5ef474bfdd57d7074c70e61e1f029b62af",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "polonaise-data-pipeline": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1785243890,
+        "narHash": "sha256-zBwH2nI3YunuQgQHFzO9gAc03MhvFaRzYx1B+kKP1k0=",
+        "owner": "PolonaiseExperiment",
+        "repo": "polonaise_data_pipeline",
+        "rev": "e44e6c07574aa29c302242e012d37e0aad33f08e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PolonaiseExperiment",
+        "repo": "polonaise_data_pipeline",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "polonaise-data-pipeline": "polonaise-data-pipeline"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

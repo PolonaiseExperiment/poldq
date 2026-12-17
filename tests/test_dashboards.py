@@ -1,0 +1,2475 @@
+"""Checks on the generated Grafana files (grafana/dashboards, grafana/alerting).
+
+There is no Grafana and no PostgreSQL where these tests normally run, so they
+check everything that can be checked from the files alone:
+
+* the committed JSON is what grafana/build.py generates,
+* every panel, variable and alert uses the names build.py defines,
+* panel ids are unique and panels do not overlap,
+* every query passes poldq.sqlcheck (syntax, macros, relation names),
+* every COLUMN a query uses exists in schema.sql (a small resolver below;
+  sqlcheck does not look at columns),
+* the datasource's known traps are avoided (see the build.py docstring),
+* every column named by a field override or panel option is in the query,
+* what some queries RETURN, by running them in SQLite on a few rows (see the
+  section "what some queries return" for how far that can be trusted),
+* what the views behind the panels return (run_reference, file_timeline,
+  livetime_daily), in the same way (section "what the views return"),
+* the form panel that edits table mode_settings (section "the mode settings form").
+
+With POLDQ_TEST_DSN set, the queries are also executed against that database.
+"""
+
+from __future__ import annotations
+
+import ast as python_ast
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tomllib
+import uuid
+from datetime import datetime, timedelta, timezone
+from itertools import combinations
+from pathlib import Path
+
+import pytest
+
+pglast = pytest.importorskip("pglast")
+from pglast import ast  # noqa: E402
+from pglast.enums import SetOperation  # noqa: E402
+from pglast.parser import ParseError  # noqa: E402
+from pglast.stream import RawStream  # noqa: E402
+
+from poldq import sqlcheck  # noqa: E402
+
+PROJECT = Path(__file__).resolve().parents[1]
+BUILD = PROJECT / "grafana" / "build.py"
+DASHBOARD_DIR = PROJECT / "grafana" / "dashboards"
+RULES_FILE = PROJECT / "grafana" / "alerting" / "rules.json"
+DASHBOARD_NAMES = ["overview", "signal", "timeline", "storage", "modes"]
+CORE_PANELS = {"stat", "timeseries", "table", "state-timeline", "heatmap", "xychart", "barchart"}
+
+_spec = importlib.util.spec_from_file_location("grafana_build", BUILD)
+build = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(build)
+
+# Panels that show the current state and therefore ignore the time range.
+# Every other panel must use the dashboard time range. Adding a panel here is
+# a decision: say why in its description.
+NOT_TIME_RANGED = {("overview", "Worker"), ("overview", "Worker status"),
+                   ("overview", "Newest data"), ("signal", "Mode settings"),
+                   ("modes", "Worker"), ("modes", "Newest data")}
+# Panels that do not use the Run variable: those about the worker and the
+# newest data cover all runs (the wall display, dashboard modes, shows the
+# overview's tiles), the mode settings hold for every run, and the spectrum
+# is that of one file, which the File variable picks among the chosen runs.
+# Every other panel must filter by run.
+NOT_RUN_FILTERED = {("overview", "Worker"), ("overview", "Worker status"),
+                    ("overview", "Newest data"), ("signal", "Amplitude spectrum of one file"),
+                    ("signal", "Low-frequency spectrum of one file"),
+                    ("signal", "Mode settings"), ("modes", "Worker"), ("modes", "Newest data")}
+# Template variables: name -> multi-value.
+VARIABLES_WANTED = {"run": True, "mode": True, "file": False}
+# Grafana reads at most this many rows from one SQL query (row_limit in the
+# [dataproxy] section of its configuration; 1,000,000 unless someone changed it).
+GRAFANA_ROW_LIMIT = 1_000_000
+
+
+# --- reading the files ---------------------------------------------------------
+
+
+def load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+SCHEMA_SQL = (PROJECT / "src" / "poldq" / "schema.sql").read_text()
+
+DASHBOARDS = {name: load(DASHBOARD_DIR / f"{name}.json") for name in DASHBOARD_NAMES}
+RULES = load(RULES_FILE)
+ALERT_RULES = [rule for group in RULES["groups"] for rule in group["rules"]]
+# The core panels; the two form panels are tested on their own at the end.
+PANELS = [(name, panel) for name, dash in DASHBOARDS.items() for panel in dash["panels"]
+          if panel["type"] != build.FORM_PANEL]
+FORM_PANELS = [(name, panel) for name, dash in DASHBOARDS.items() for panel in dash["panels"]
+               if panel["type"] == build.FORM_PANEL]
+PANEL_IDS = [f"{name}/{panel['title']}" for name, panel in PANELS]
+ALL_FILES = [DASHBOARD_DIR / f"{name}.json" for name in DASHBOARD_NAMES] + [RULES_FILE]
+# Every SELECT in every file, as sqlcheck finds them (panels, variables,
+# alerts), without the requests of the form panel.
+QUERIES = [q for path in ALL_FILES for q in sqlcheck.find_queries(path) if q.kind == sqlcheck.SELECT]
+QUERY_IDS = [q.source.replace(str(PROJECT) + "/", "") for q in QUERIES]
+
+
+def parsed(raw_sql: str) -> ast.SelectStmt:
+    """A query with Grafana's macros replaced, as a PostgreSQL syntax tree."""
+    return pglast.parse_sql(sqlcheck.substitute(raw_sql))[0].stmt
+
+
+# --- a small column resolver -----------------------------------------------------
+# Enough SQL to follow schema.sql and our queries: tables, views, CTEs, joins,
+# sub-selects, "alias.*" and functions in FROM. Not a general SQL analyser.
+
+
+def from_sources(items, scope: dict[str, list[str]]) -> dict[str, list[str]]:
+    """FROM clause -> {name usable as qualifier: its columns}."""
+    found: dict[str, list[str]] = {}
+    for item in items or ():
+        if isinstance(item, ast.JoinExpr):
+            found.update(from_sources([item.larg, item.rarg], scope))
+        elif isinstance(item, ast.RangeVar):
+            assert item.relname in scope, f"unknown relation {item.relname}"
+            found[item.alias.aliasname if item.alias else item.relname] = scope[item.relname]
+        elif isinstance(item, ast.RangeSubselect):
+            found[item.alias.aliasname] = output_columns(item.subquery, scope)
+        elif isinstance(item, ast.RangeFunction):
+            # unnest(...) AS u (a, b)  or  ... AS u
+            names = [c.sval for c in item.alias.colnames or ()] or [item.alias.aliasname]
+            found[item.alias.aliasname] = names
+        else:
+            raise AssertionError(f"FROM item not understood: {type(item).__name__}")
+    return found
+
+
+def with_ctes(select: ast.SelectStmt, scope: dict[str, list[str]]) -> dict[str, list[str]]:
+    scope = dict(scope)
+    for cte in select.withClause.ctes if select.withClause else ():
+        scope[cte.ctename] = output_columns(cte.ctequery, scope)
+    return scope
+
+
+def output_columns(select: ast.SelectStmt, scope: dict[str, list[str]]) -> list[str]:
+    """Names of the columns a SELECT returns, in order."""
+    if select.op != SetOperation.SETOP_NONE:  # UNION: names come from the left arm
+        return output_columns(select.larg, with_ctes(select, scope))
+    scope = with_ctes(select, scope)
+    sources = from_sources(select.fromClause, scope)
+    names: list[str] = []
+    for res in select.targetList:
+        val = res.val
+        if isinstance(val, ast.ColumnRef) and isinstance(val.fields[-1], ast.A_Star):
+            qualifiers = [val.fields[0].sval] if len(val.fields) == 2 else list(sources)
+            for q in qualifiers:
+                names.extend(sources[q])
+        elif res.name:
+            names.append(res.name)
+        else:
+            while isinstance(val, ast.TypeCast):  # a::text is still called a
+                val = val.arg
+            if isinstance(val, ast.ColumnRef):
+                names.append(val.fields[-1].sval)
+            elif isinstance(val, ast.FuncCall):
+                names.append(val.funcname[-1].sval)
+            else:
+                names.append("?column?")
+    return names
+
+
+def schema_columns() -> dict[str, list[str]]:
+    """{table or view name: column names}, from src/poldq/schema.sql."""
+    relations: dict[str, list[str]] = {}
+    for raw in pglast.parse_sql((PROJECT / "src" / "poldq" / "schema.sql").read_text()):
+        stmt = raw.stmt
+        if isinstance(stmt, ast.CreateStmt):
+            relations[stmt.relation.relname] = [
+                e.colname for e in stmt.tableElts if isinstance(e, ast.ColumnDef)]
+        elif isinstance(stmt, ast.ViewStmt):
+            relations[stmt.view.relname] = output_columns(stmt.query, relations)
+    return relations
+
+
+SCHEMA = schema_columns()
+
+
+def walk(node):
+    """Every syntax node below `node`. A nested SELECT is yielded but not entered."""
+    if isinstance(node, tuple):
+        for item in node:
+            yield from walk(item)
+    elif isinstance(node, ast.Node):
+        yield node
+        if not isinstance(node, ast.SelectStmt):
+            for attribute in node.__slots__:
+                yield from walk(getattr(node, attribute))
+
+
+def every_node(node):
+    """Every syntax node below `node`, nested SELECTs included."""
+    if isinstance(node, tuple):
+        for item in node:
+            yield from every_node(item)
+    elif isinstance(node, ast.Node):
+        yield node
+        for attribute in node.__slots__:
+            yield from every_node(getattr(node, attribute))
+
+
+def is_text(node, *texts: str) -> bool:
+    """Is `node` a quoted string constant (one of `texts`, if any are given)?"""
+    return (isinstance(node, ast.A_Const) and isinstance(node.val, ast.String)
+            and (not texts or node.val.sval in texts))
+
+
+def column_problems(select: ast.SelectStmt, scope: dict[str, list[str]],
+                    outer: dict[str, list[str]] | None = None) -> list[str]:
+    """Column references in `select` that match no column in reach."""
+    if select.op != SetOperation.SETOP_NONE:
+        scope = with_ctes(select, scope)
+        return column_problems(select.larg, scope, outer) + column_problems(select.rarg, scope, outer)
+    problems: list[str] = []
+    for cte in select.withClause.ctes if select.withClause else ():
+        problems += column_problems(cte.ctequery, scope)
+        scope = {**scope, cte.ctename: output_columns(cte.ctequery, scope)}
+    sources = {**(outer or {}), **from_sources(select.fromClause, scope)}
+    reachable = {c for columns in sources.values() for c in columns}
+    reachable |= {res.name for res in select.targetList if res.name}  # ORDER BY an alias
+
+    for attribute in select.__slots__:
+        if attribute == "withClause":
+            continue
+        for node in walk(getattr(select, attribute)):
+            if isinstance(node, ast.SelectStmt):
+                problems += column_problems(node, scope, sources)
+            elif isinstance(node, ast.JoinExpr):
+                for side in (node.larg, node.rarg):  # a USING column must be on both sides
+                    there = {c for columns in from_sources([side], scope).values() for c in columns}
+                    problems += [f"USING ({c.sval})" for c in node.usingClause or ()
+                                 if c.sval not in there]
+            elif isinstance(node, ast.ColumnRef):
+                parts = [f.sval for f in node.fields if isinstance(f, ast.String)]
+                star = isinstance(node.fields[-1], ast.A_Star)
+                if len(node.fields) == 2:
+                    qualifier = parts[0]
+                    if qualifier not in sources:
+                        problems.append(f"{qualifier}.? (no such table alias)")
+                    elif not star and parts[1] not in sources[qualifier]:
+                        problems.append(".".join(parts))
+                elif not star and parts[0] not in reachable:
+                    problems.append(parts[0])
+    return problems
+
+
+# --- the generator ---------------------------------------------------------------
+
+
+def test_check_notices_stale_and_stray_files(tmp_path):
+    """--check must fail when a file differs; a rebuild must restore every byte."""
+    copy = tmp_path / "grafana"
+    shutil.copytree(PROJECT / "grafana", copy, ignore=shutil.ignore_patterns("__pycache__"))
+
+    def run(*arguments: str) -> int:
+        return subprocess.run([sys.executable, str(copy / "build.py"), *arguments],
+                              capture_output=True).returncode
+
+    assert run("--check") == 0
+    with open(copy / "dashboards" / "signal.json", "a") as f:
+        f.write(" ")
+    assert run("--check") == 1
+    assert run() == 0 and run("--check") == 0
+    for path in ALL_FILES:
+        assert (copy / path.relative_to(PROJECT / "grafana")).read_bytes() == path.read_bytes()
+
+    (copy / "dashboards" / "forgotten.json").write_text("{}")  # would be provisioned too
+    assert run("--check") == 1
+
+
+def test_generator_uses_only_the_standard_library():
+    tree = python_ast.parse(BUILD.read_text())
+    modules = set()
+    for node in python_ast.walk(tree):
+        if isinstance(node, python_ast.Import):
+            modules |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, python_ast.ImportFrom):
+            modules.add((node.module or "").split(".")[0])
+    assert modules <= set(sys.stdlib_module_names), modules - set(sys.stdlib_module_names)
+
+
+def test_generated_files_are_ascii():
+    # The alert file is read by a YAML parser; plain ASCII JSON cannot surprise it.
+    for path in ALL_FILES:
+        assert path.read_text(encoding="utf-8").isascii(), path
+
+
+# --- shared names ------------------------------------------------------------------
+
+
+def test_dashboard_uids_follow_the_file_names():
+    assert [DASHBOARDS[name]["uid"] for name in DASHBOARD_NAMES] == [
+        f"poldq-{name}" for name in DASHBOARD_NAMES]
+    titles = [dash["title"] for dash in DASHBOARDS.values()]
+    assert len(set(titles)) == len(titles)
+
+
+def test_everything_but_the_form_reads_through_the_read_only_datasource():
+    wanted = build.DATASOURCE
+    uid = wanted["uid"]
+    assert wanted == {"type": "grafana-postgresql-datasource", "uid": "poldq-pg"}
+    for name, panel in PANELS:
+        assert panel["datasource"] == wanted, f"{name}/{panel['title']}"
+        assert panel["targets"], f"{name}/{panel['title']} has no query"
+        for query in panel["targets"]:
+            assert query["datasource"] == wanted, f"{name}/{panel['title']}"
+    for name, dash in DASHBOARDS.items():
+        for variable in dash["templating"]["list"]:
+            assert variable["datasource"] == wanted, f"{name}/${variable['name']}"
+    for rule in ALERT_RULES:
+        assert rule["data"][0]["datasourceUid"] == uid, rule["uid"]
+        assert rule["data"][0]["model"]["datasource"] == wanted, rule["uid"]
+
+
+def test_variables():
+    multi = VARIABLES_WANTED
+    used = set()
+    for name, dash in DASHBOARDS.items():
+        variables = {v["name"]: v for v in dash["templating"]["list"]}
+        assert "run" in variables, f"{name} has no run variable"
+        for var_name, variable in variables.items():
+            assert var_name in multi, f"{name}: variable {var_name} is not in VARIABLES_WANTED"
+            assert variable["multi"] is multi[var_name], f"{name}/${var_name}"
+            assert variable["type"] == "query" and variable["query"]["rawSql"]
+        used |= set(variables)
+        # A query may only use variables its own dashboard defines.
+        for query in sqlcheck.find_queries(DASHBOARD_DIR / f"{name}.json"):
+            for ref in re.findall(r"\$\{(\w+):sqlstring\}", query.raw):
+                assert ref in variables, f"{query.source} uses ${ref}"
+    assert used == set(multi)
+
+
+def test_dashboards_link_to_each_other():
+    uids = {dash["uid"] for dash in DASHBOARDS.values()}
+    for name, dash in DASHBOARDS.items():
+        linked = {link["url"].removeprefix("/d/") for link in dash["links"]}
+        assert linked == uids - {dash["uid"]}, name
+
+
+# --- panels ----------------------------------------------------------------------
+
+
+def test_panel_ids_are_unique_and_panels_do_not_overlap():
+    for name, dash in DASHBOARDS.items():
+        ids = [panel["id"] for panel in dash["panels"]]
+        assert len(ids) == len(set(ids)), f"{name}: duplicate panel id"
+        for panel in dash["panels"]:
+            g = panel["gridPos"]
+            assert g["w"] > 0 and g["h"] > 0 and g["x"] >= 0 and g["y"] >= 0
+            assert g["x"] + g["w"] <= 24, f"{name}/{panel['title']} leaves the 24-column grid"
+        for a, b in combinations(dash["panels"], 2):
+            ga, gb = a["gridPos"], b["gridPos"]
+            apart = (ga["x"] + ga["w"] <= gb["x"] or gb["x"] + gb["w"] <= ga["x"]
+                     or ga["y"] + ga["h"] <= gb["y"] or gb["y"] + gb["h"] <= ga["y"])
+            assert apart, f"{name}: {a['title']!r} overlaps {b['title']!r}"
+
+
+@pytest.mark.parametrize(("name", "panel"), PANELS, ids=PANEL_IDS)
+def test_panel_basics(name, panel):
+    assert panel["type"] in CORE_PANELS, "core Grafana panels only, no plugins"
+    assert panel["title"] and panel["description"]
+    # Without a version Grafana may "migrate" the options as if they were old.
+    assert panel["pluginVersion"]
+    for query in panel["targets"]:
+        assert query["rawSql"].strip()
+        assert query["rawQuery"] is True
+        # The datasource's default is time_series; never rely on it.
+        assert query["format"] in ("table", "time_series")
+
+
+@pytest.mark.parametrize(("name", "panel"), PANELS, ids=PANEL_IDS)
+def test_panel_uses_the_time_range(name, panel):
+    raw = panel["targets"][0]["rawSql"]
+    ranged = "$__timeFilter(" in raw or "$__timeFrom()" in raw
+    if (name, panel["title"]) in NOT_TIME_RANGED:
+        assert not ranged, "remove this panel from NOT_TIME_RANGED"
+    else:
+        assert ranged, "query ignores the dashboard time range (see NOT_TIME_RANGED)"
+
+
+@pytest.mark.parametrize(("name", "panel"), PANELS, ids=PANEL_IDS)
+def test_columns_named_in_the_panel_exist_in_its_query(name, panel):
+    query = panel["targets"][0]
+    select = parsed(query["rawSql"])
+    columns = output_columns(select, SCHEMA)
+
+    if query["format"] == "time_series":
+        assert columns[0] == "time", "time_series needs a first column called \"time\""
+        assert select.sortClause, "time_series rows must be ordered by time"
+        if "metric" in columns:
+            # (time, metric, value): Grafana names each field by a metric VALUE,
+            # so nothing can be matched by column name here.
+            assert len(columns) == 3, "the metric form needs exactly three columns"
+            columns = []
+
+    named = [o["matcher"]["options"] for o in panel["fieldConfig"]["overrides"]
+             if o["matcher"]["id"] == "byName"]
+    options = panel["options"]
+    if "xField" in options:  # barchart
+        named.append(options["xField"])
+    for series in options.get("series", []):  # xychart
+        named += [series[axis]["matcher"]["options"] for axis in ("x", "y") if axis in series]
+    for name_ in named:
+        assert name_ in columns, f"{name_!r} is not a column of the query: {columns}"
+
+    # A stat that shows chosen fields (reduceOptions.fields "/^name$/") names a column.
+    fields = options.get("reduceOptions", {}).get("fields", "")
+    if fields:
+        match = re.fullmatch(r"/\^(\w+)\$/", fields)
+        assert match and match.group(1) in columns, f"{fields!r} names no column of {columns}"
+
+    if panel["type"] == "state-timeline":
+        if query["format"] == "table":
+            assert columns[0] == "time" and len(columns) == 3, "expect start, end, state"
+        else:
+            # Time buckets: "time" and one number per bucket, which the value
+            # mappings turn into a state.
+            assert columns[0] == "time" and len(columns) == 2, "expect time, state"
+            assert "$__timeGroup(" in query["rawSql"] and panel["fieldConfig"]["defaults"]["mappings"]
+    if panel["type"] == "heatmap":
+        # The heatmap takes no long rows: one field per band, which is what
+        # the time_series format makes of a "metric" column.
+        assert query["format"] == "time_series"
+        assert options["calculate"] is False
+        assert output_columns(select, SCHEMA)[1] == "metric"
+        # The default hides cells <= 1e-9, which is every decibel value.
+        assert options["filterValues"]["le"] < -1000
+    if panel["type"] == "xychart":
+        # The XY chart needs the table format. The panel names its x column;
+        # it is also the first numeric column, which is x when none is named.
+        assert query["format"] == "table"
+        (series,) = options["series"]
+        assert columns[0] == series["x"]["matcher"]["options"]
+
+
+@pytest.mark.parametrize(("name", "panel"), PANELS, ids=PANEL_IDS)
+def test_panel_follows_the_run_variable(name, panel):
+    filtered = "IN (${run:sqlstring})" in panel["targets"][0]["rawSql"]
+    if (name, panel["title"]) in NOT_RUN_FILTERED:
+        assert not filtered, "remove this panel from NOT_RUN_FILTERED"
+    else:
+        assert filtered, "query ignores the Run variable (see NOT_RUN_FILTERED)"
+
+
+def test_dashboards_are_shown_in_central_european_time():
+    """Every viewer sees the same times, whatever the browser's zone."""
+    assert build.DISPLAY_TIMEZONE == "Europe/Berlin"
+    for name, dash in DASHBOARDS.items():
+        assert dash["timezone"] == build.DISPLAY_TIMEZONE, name
+        # A panel could override the dashboard's time zone for itself.
+        for panel in dash["panels"]:
+            assert "timezone" not in panel["options"], f"{name}/{panel['title']}"
+
+
+# --- SQL -------------------------------------------------------------------------
+
+
+def test_every_file_has_queries():
+    for path in ALL_FILES:
+        assert sqlcheck.find_queries(path), path
+
+
+@pytest.mark.parametrize("query", QUERIES, ids=QUERY_IDS)
+def test_query_passes_sqlcheck(query):
+    sqlcheck.check_query(query, sqlcheck.schema_relations())
+
+
+@pytest.mark.parametrize("query", QUERIES, ids=QUERY_IDS)
+def test_query_columns_exist_in_schema(query):
+    assert column_problems(parsed(query.raw), SCHEMA) == []
+
+
+@pytest.mark.parametrize("query", QUERIES, ids=QUERY_IDS)
+def test_query_avoids_datasource_traps(query):
+    raw = query.raw
+    # The datasource strips comments before macros; keep comments in build.py.
+    assert "--" not in raw and "/*" not in raw, "no SQL comments inside queries"
+    # $__timeGroup(...) followed by a comma is rewritten to "... AS time".
+    assert not re.search(r"\$__timeGroup\([^)]*\)\s*,", raw), "use GROUP BY 1, not the macro"
+    assert raw.count("$__timeGroup(") <= 1
+    # A macro argument ends at the first ")": it must be a plain column.
+    for macro, argument in re.findall(r"\$(__\w+)\(([^)]*)\)", raw):
+        assert "(" not in argument, f"${macro}: argument must not contain a function call"
+
+
+# --- the time macros are strings without a type ----------------------------------
+# Grafana writes $__timeFrom() and $__timeTo() as quoted strings, and
+# $__timeFilter(col) as  col BETWEEN '...' AND '...'. PostgreSQL has to work
+# out what the string is. Next to a timestamp column it can. In
+# extract(epoch FROM $__timeTo()), date_trunc('day', $__timeFrom()) or
+# $__timeTo() - $__timeFrom() it cannot, and the panel shows an error.
+
+TIME_MACROS = {"$__timeFrom()": "poldq time from", "$__timeTo()": "poldq time to"}
+
+
+def uncast_time_bounds(raw_sql: str) -> list[str]:
+    """The $__timeFrom() / $__timeTo() in a query that are not cast to timestamptz."""
+    for macro, marker in TIME_MACROS.items():
+        raw_sql = raw_sql.replace(macro, f"'{marker}'")
+    nodes = list(every_node(parsed(raw_sql)))
+    cast = {id(node.arg) for node in nodes
+            if isinstance(node, ast.TypeCast) and node.typeName.names[-1].sval == "timestamptz"}
+    return [macro for node in nodes for macro, marker in TIME_MACROS.items()
+            if is_text(node, marker) and id(node) not in cast]
+
+
+def test_an_uncast_time_bound_is_noticed():
+    """The check below is only worth something if it fails on these."""
+    assert uncast_time_bounds("SELECT extract(epoch FROM $__timeTo()) FROM files") == ["$__timeTo()"]
+    assert uncast_time_bounds(
+        "SELECT 1 FROM livetime_daily WHERE day >= date_trunc('day', $__timeFrom(), 'UTC')") == ["$__timeFrom()"]
+    assert uncast_time_bounds(
+        "SELECT $__timeTo()::timestamptz - $__timeFrom() FROM files") == ["$__timeFrom()"]
+    assert uncast_time_bounds(  # also inside a subquery, and a cast to another type does not count
+        "SELECT (SELECT max(t_end) FROM files WHERE t_end < $__timeTo()::text)") == ["$__timeTo()"]
+    assert uncast_time_bounds(
+        "SELECT least($__timeTo()::timestamptz, max(t_end)), CAST($__timeFrom() AS timestamptz) FROM files") == []
+
+
+@pytest.mark.parametrize("query", QUERIES, ids=QUERY_IDS)
+def test_time_bounds_are_cast(query):
+    """Every $__timeFrom() and $__timeTo() carries its own ::timestamptz, also
+    where PostgreSQL could infer the type (t_end >= $__timeFrom()): one rule
+    is easier to keep than a list of the places that happen to be safe."""
+    assert uncast_time_bounds(query.raw) == []
+
+
+def timestamp_columns() -> set[str]:
+    """Names of the timestamptz columns of the tables in schema.sql.
+
+    The views pass these columns on under the same names; `day` of view
+    livetime_daily is a date_trunc of one of them.
+    """
+    by_type: dict[bool, set[str]] = {True: set(), False: set()}
+    for raw in pglast.parse_sql((PROJECT / "src" / "poldq" / "schema.sql").read_text()):
+        if isinstance(raw.stmt, ast.CreateStmt):
+            for column in raw.stmt.tableElts:
+                if isinstance(column, ast.ColumnDef):
+                    by_type[column.typeName.names[-1].sval == "timestamptz"].add(column.colname)
+    assert not by_type[True] & by_type[False], "a name is a time in one table and not in another"
+    return by_type[True] | {"day"}
+
+
+TIMESTAMP_COLUMNS = timestamp_columns()
+
+
+@pytest.mark.parametrize("query", QUERIES, ids=QUERY_IDS)
+def test_time_filter_is_applied_to_a_time_column(query):
+    """In  col BETWEEN '...' AND '...'  the type of the strings comes from col."""
+    for column in re.findall(r"\$__timeFilter\(([^)]*)\)", query.raw):
+        assert column.split(".")[-1].strip() in TIMESTAMP_COLUMNS, f"$__timeFilter({column})"
+
+
+# --- time buckets ------------------------------------------------------------------
+
+BUCKETED = [(name, panel) for name, panel in PANELS if "$__timeGroup(" in panel["targets"][0]["rawSql"]]
+BUCKETED_IDS = [f"{name}/{panel['title']}" for name, panel in BUCKETED]
+EXAMPLE_CONFIG = tomllib.loads((PROJECT / "config" / "poldq.example.toml").read_text())
+# Grafana's roundInterval (packages/grafana-data/src/datetime/rangeutil.ts, the
+# same in 13.0.13 and 13.3.1), in milliseconds: an interval below the first
+# number becomes the second. From the last entry on it becomes one year.
+ROUND_INTERVAL = [
+    (10, 1), (15, 10), (35, 20), (75, 50), (150, 100), (350, 200), (750, 500), (1500, 1000),
+    (3500, 2000), (7500, 5000), (12500, 10000), (17500, 15000), (25000, 20000), (45000, 30000),
+    (90000, 60000), (210000, 120000), (450000, 300000), (750000, 600000), (1050000, 900000),
+    (1500000, 1200000), (2700000, 1800000), (5400000, 3600000), (9000000, 7200000),
+    (16200000, 10800000), (32400000, 21600000), (86400000, 43200000), (604800000, 86400000),
+    (1814400000, 604800000), (3628800000, 2592000000)]
+DAY_MS = 86400 * 1000
+YEAR_MS = 365 * DAY_MS
+
+
+def interval_ms(interval: str) -> int:
+    """A panel's "interval", for example '2m' -> 120000."""
+    number, unit = re.fullmatch(r"(\d+)([smhd])", interval).groups()
+    return int(number) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit] * 1000
+
+
+def grafana_interval_ms(range_ms: float, max_data_points: int, min_interval_ms: int) -> int:
+    """$__interval_ms for a time range (rangeutil.ts, calculateInterval)."""
+    wanted = range_ms / max_data_points
+    rounded = next((to for below, to in ROUND_INTERVAL if wanted < below), YEAR_MS)
+    return max(rounded, min_interval_ms)
+
+
+def most_buckets(max_data_points: int, min_interval_ms: int) -> tuple[int, float]:
+    """The largest number of time buckets a query grouped by
+    $__timeGroup(col, $__interval) can return, and the length in days of the
+    time range that comes closest to it.
+
+    Each line of ROUND_INTERVAL is one bucket length; the longest range that
+    still gets it has the most buckets. A range touches up to
+    range / interval + 2 buckets, because it need not start or end on one.
+    Ranges that get one year per bucket are left out: they have one bucket
+    per year of data, however long they are.
+    """
+    worst = (0, 0.0)
+    for below, rounded in ROUND_INTERVAL:
+        interval = max(rounded, min_interval_ms)
+        longest_range = below * max_data_points  # the range is shorter than this
+        worst = max(worst, (math.ceil(longest_range / interval) + 1, longest_range / DAY_MS))
+    return worst
+
+
+def test_most_buckets_agrees_with_grafanas_rounding():
+    points, shortest = 300, interval_ms("2m")
+    # A day in 300 points is 288 s per point, which becomes 5 minutes; an hour
+    # would be 12 s and gets the min interval.
+    assert grafana_interval_ms(DAY_MS, points, shortest) == 5 * 60 * 1000
+    assert grafana_interval_ms(DAY_MS / 24, points, shortest) == shortest
+    # The rounding also goes DOWN: just under 7 days per point becomes 1 day.
+    assert grafana_interval_ms(2100 * DAY_MS - 1, points, shortest) == DAY_MS
+    assert grafana_interval_ms(2100 * DAY_MS, points, shortest) == 7 * DAY_MS
+    most, days = most_buckets(points, shortest)
+    assert (most, days) == (2101, 2100.0)
+    for range_days in (1 / 24, 1, 7, 30, 365, 2099.999, 2100, 5000, 12000):
+        range_ms = range_days * DAY_MS
+        interval = grafana_interval_ms(range_ms, points, shortest)
+        if interval < YEAR_MS:
+            assert math.floor(range_ms / interval) + 2 <= most, range_days
+    # A long min interval takes over from the rounding.
+    assert most_buckets(points, 7 * DAY_MS)[0] < 1000
+
+
+@pytest.mark.parametrize(("name", "panel"), BUCKETED, ids=BUCKETED_IDS)
+def test_time_buckets_are_filled_with_null(name, panel):
+    """Without the third argument Grafana returns rows only for buckets that
+    hold data. Then a line runs straight across a pause, and a heatmap cell
+    or a bar takes its width from whatever two rows happen to be next to
+    each other."""
+    raw = panel["targets"][0]["rawSql"]
+    (arguments,) = re.findall(r"\$__timeGroup\(([^)]*)\)", raw)
+    assert [a.strip() for a in arguments.split(",")][2:] == ["NULL"]
+    # Grafana fills only in the time_series format, and needs the rows in time order.
+    assert panel["targets"][0]["format"] == "time_series"
+    assert re.search(r"ORDER BY 1\b", raw)
+    custom = panel["fieldConfig"]["defaults"].get("custom", {})
+    if custom.get("drawStyle") == "line":
+        assert custom["spanNulls"] is False, "the line must stop at a NULL"
+
+
+@pytest.mark.parametrize(("name", "panel"), BUCKETED, ids=BUCKETED_IDS)
+def test_time_buckets_are_never_shorter_than_two_chunks(name, panel):
+    """A bucket shorter than the distance between two chunks is empty most of
+    the time, and every empty bucket is drawn as a pause."""
+    raw = panel["targets"][0]["rawSql"]
+    if "$__interval" not in raw:
+        return  # a fixed bucket, like the days of "Daily live time"
+    assert "interval" in panel, "the panel sets no min interval"
+    assert interval_ms(panel["interval"]) >= 2 * 1000 * EXAMPLE_CONFIG["metrics"]["chunk_s"]
+
+
+def test_lines_and_bars_are_only_drawn_from_filled_buckets():
+    """Without the NULL fill a line joins the points on both sides of a
+    pause, and a bar is as wide as the distance to the nearest other bar."""
+    for name, panel in PANELS:
+        if panel["fieldConfig"]["defaults"].get("custom", {}).get("drawStyle") in ("line", "bars"):
+            assert (name, panel) in BUCKETED, f"{name}/{panel['title']}"
+
+
+def test_spectrogram_time_is_the_end_of_the_bucket():
+    """The heatmap draws a cell to the LEFT of its time (heatmap/fields.ts names
+    the field xMax), so the query must return the end of each bucket."""
+    raw = panel_sql("signal", "Spectrogram")
+    assert re.search(r'\$__timeGroup\([^)]*\) \+ \$__interval_ms / 1000\.0 AS "time"', raw)
+
+
+def test_spectrogram_stays_under_grafanas_row_limit():
+    """Grafana reads 1,000,000 rows of a query and drops the rest. The
+    spectrogram has a row per time bucket and band, so the number of buckets
+    must have a ceiling for every time range, also one of many years."""
+    (panel,) = [p for p in DASHBOARDS["signal"]["panels"] if p["type"] == "heatmap"]
+    bands = EXAMPLE_CONFIG["metrics"]["spectrogram_bands"]
+    buckets, _days = most_buckets(panel["maxDataPoints"], interval_ms(panel["interval"]))
+    assert buckets * bands < GRAFANA_ROW_LIMIT
+    # Grafana leaves the NULL fill out when it would add more rows than this
+    # (sqleng/sql_engine.go, maxFillPoints; the frame has time + one column per band).
+    assert buckets + 1 <= GRAFANA_ROW_LIMIT // (bands + 1) * 10
+
+
+def test_days_are_utc_days_in_the_view_and_in_the_panels():
+    """date_trunc('day', x) cuts days in the time zone of the database session,
+    which is the server's zone unless somebody sets it. The view and every
+    query that compares with its `day` must name UTC themselves."""
+    calls = []
+    for raw in pglast.parse_sql((PROJECT / "src" / "poldq" / "schema.sql").read_text()):
+        if isinstance(raw.stmt, ast.ViewStmt) and raw.stmt.view.relname == "livetime_daily":
+            calls += [("view livetime_daily", n) for n in every_node(raw.stmt.query)]
+    for query in QUERIES:
+        calls += [(query.source, n) for n in every_node(parsed(query.raw))]
+    calls = [(where, n) for where, n in calls
+             if isinstance(n, ast.FuncCall) and n.funcname[-1].sval == "date_trunc"]
+    assert {where for where, _ in calls} >= {"view livetime_daily"}
+    assert any("Daily live time" in where for where, _ in calls)
+    for where, call in calls:
+        assert len(call.args) == 3 and is_text(call.args[2], "UTC"), where
+    # The view also steps from one midnight to the next. "+ interval '1 day'"
+    # is taken in the session's time zone as well: where the clocks change, it
+    # is 23 or 25 hours and lands beside the next UTC midnight. Hours are exact.
+    steps = re.findall(r"interval '([^']*)'", view_select("livetime_daily"))
+    assert steps and set(steps) == {"24 hours"}
+
+
+def test_resolver_understands_the_views():
+    """The column resolver above is only useful if it reads schema.sql correctly."""
+    assert SCHEMA["spectrogram_long"] == ["path", "run", "t", "band", "f_lo", "f_hi", "psd_db"]
+    assert SCHEMA["spectra_long"] == ["path", "run", "t_start", "freq_hz", "psd"]
+    assert SCHEMA["livetime_daily"] == ["run", "day", "n_files", "live_s", "good_live_s"]
+    assert SCHEMA["unreadable_files"] == ["path", "run", "name", "size_bytes", "mtime", "error",
+                                          "processed_at", "reason"]
+    assert "ok" in SCHEMA["heartbeat"]
+    assert SCHEMA["file_timeline"] == SCHEMA["files"] + ["gap_before_s", "segment", "flags", "verdict"]
+    bad = pglast.parse_sql("SELECT t.nope, verdict FROM file_timeline t JOIN chunks c USING (path)"
+                           " WHERE c.rms > 0 AND oops = 1")[0].stmt
+    assert column_problems(bad, SCHEMA) == ["t.nope", "oops"]
+
+
+# --- alert rules -------------------------------------------------------------------
+
+
+def test_alert_file_names():
+    assert RULES["apiVersion"] == 1
+    (group,) = RULES["groups"]
+    assert [group["name"], group["folder"]] == ["poldq", "POLONAISE"]
+    assert [rule["uid"] for rule in ALERT_RULES] == ["poldq-heartbeat", "poldq-bad-file",
+                                                     "poldq-no-new-file", "poldq-readout"]
+    for rule in ALERT_RULES:
+        # Routing belongs to the notification policy (NixOS module). A rule that
+        # names a contact point which is not provisioned stops Grafana from
+        # starting, so adding one here must be a decision made with that module.
+        assert "notification_settings" not in rule, rule["uid"]
+        assert rule["labels"]["service"] == "poldq"
+
+
+@pytest.mark.parametrize("rule", ALERT_RULES, ids=[r["uid"] for r in ALERT_RULES])
+def test_alert_rule_is_well_formed(rule):
+    assert rule["noDataState"] in ("Alerting", "NoData", "OK", "KeepLast")
+    assert rule["execErrState"] in ("Alerting", "Error", "OK", "KeepLast")
+    assert re.fullmatch(r"\d+[smh]", rule["for"])
+    # Grafana expands $NAME as an environment variable in these strings.
+    for text in [rule["title"], *rule["labels"].values()]:
+        assert "$" not in text
+
+    by_ref = {node["refId"]: node for node in rule["data"]}
+    assert len(by_ref) == len(rule["data"]) and rule["condition"] in by_ref
+
+    query = by_ref["A"]
+    window = query["relativeTimeRange"]
+    # Grafana's YAML reader accepts whole seconds only, and needs from > to.
+    assert type(window["from"]) is int and type(window["to"]) is int
+    assert window["from"] > window["to"] >= 0
+    model = query["model"]
+    # Alert queries use the time-series format. One row, "time" and one
+    # number, is a series with a single point.
+    assert model["format"] == "time_series"
+    select = parsed(model["rawSql"])
+    columns = output_columns(select, SCHEMA)
+    assert len(columns) == 2 and columns[0] == "time"
+    assert not select.groupClause, "an aggregate without GROUP BY always returns one row"
+
+    # A condition takes single numbers, not series: reduce first, then compare.
+    reduce = by_ref["B"]
+    assert reduce["datasourceUid"] == "__expr__"
+    assert (reduce["model"]["type"], reduce["model"]["expression"], reduce["model"]["reducer"]) == (
+        "reduce", "A", "last")
+    condition = by_ref[rule["condition"]]
+    assert condition["datasourceUid"] == "__expr__"
+    assert condition["model"]["type"] == "threshold"
+    assert condition["model"]["expression"] == "B"
+    (cond,) = condition["model"]["conditions"]
+    assert cond["evaluator"]["type"] == "gt" and len(cond["evaluator"]["params"]) == 1
+    for node in rule["data"]:
+        assert node["model"]["refId"] == node["refId"]
+
+
+def test_alert_rules_say_what_they_do():
+    """Query, threshold, window and the text of each rule agree."""
+    def parts(uid: str) -> tuple[str, float, int, str]:
+        rule = alert_rule(uid)
+        by_ref = {node["refId"]: node for node in rule["data"]}
+        return (by_ref["A"]["model"]["rawSql"],
+                by_ref["C"]["model"]["conditions"][0]["evaluator"]["params"][0],
+                by_ref["A"]["relativeTimeRange"]["from"],
+                rule["annotations"]["description"])
+
+    sql, above, _window, description = parts("poldq-heartbeat")
+    assert above == 30 * 60
+    assert "coalesce" in sql and re.search(r"\bok\b", sql)
+    assert "failed" in description
+
+    sql, above, window, description = parts("poldq-bad-file")
+    # Both counts use the time the worker checked the file: the second for every
+    # unreadable file, the first for bad files only (see below).
+    assert window == 2 * 3600
+    assert re.findall(r"\$__timeFilter\(([\w.]+)\)", sql) == ["f.processed_at", "processed_at"]
+    assert "quality = 'bad'" in sql and "unreadable_files" in sql
+    assert sql.count("interval '7 days'") == 2 and above == 0
+    # The window is on the check of a bad file only; a failed copy counts without it.
+    assert re.search(r"c\.status = 'failed'\s+OR \(f\.quality = 'bad' AND \$__timeFilter\(f\.processed_at\)\)", sql)
+    assert "until the copy is made" in description and "copies paused" in description
+    assert "again every hour" in description and "keeps firing" in description and "7 days" in description
+    # A copy that failed counts too, and the text sends the reader to the table that lists them.
+    assert "status = 'failed'" in sql
+    assert "FLAC copy" in description and "'Skipped and failed compressions'" in description
+    assert any(p["title"] == "Skipped and failed compressions" for p in DASHBOARDS["storage"]["panels"])
+    assert "FLAC copy" in alert_rule("poldq-bad-file")["annotations"]["summary"]
+
+    sql, above, _window, description = parts("poldq-no-new-file")
+    assert "max(t_end)" in sql and above == 3 * 3600
+    # The causes on the worker's side: it is behind, or the new run folder is
+    # not in scope (which the worker passes over without a word).
+    assert "'files pending'" in description
+    assert "archive.runs" in description and "archive.ignore_file" in description
+    assert {"runs", "ignore_file"} <= set(EXAMPLE_CONFIG["archive"])
+    assert '"files pending"' in panel_sql("overview", "Worker")
+
+
+def test_alert_texts_give_the_durations_the_rules_use(monkeypatch):
+    """The summary and description of each rule give its threshold or window
+    in words made from the same constant, so they change with it."""
+    monkeypatch.setattr(build, "HEARTBEAT_MAX_AGE_S", 45 * 60)
+    monkeypatch.setattr(build, "BAD_FILE_WINDOW_S", 5 * 3600)
+    monkeypatch.setattr(build, "NO_NEW_FILE_MAX_AGE_S", 4 * 3600)
+    wanted = {"poldq-heartbeat": ("45 minutes", "30 minutes"),
+              "poldq-bad-file": ("5 hours", "2 hours"),
+              "poldq-no-new-file": ("4 hours", "3 hours"),
+              "poldq-readout": ("5 hours", "2 hours")}
+    (group,) = build.alert_rules()["groups"]
+    for rule in group["rules"]:
+        now, before = wanted[rule["uid"]]
+        for text in rule["annotations"].values():
+            assert now in text and before not in text, rule["uid"]
+
+
+def test_bad_file_alert_window_outlasts_the_workers_retry():
+    """The worker tries an unreadable file again after RETRY_FAILED_AFTER and
+    stores a new processed_at. If the alert's window were not clearly longer,
+    the file would drop out of it between two tries and the alert would end
+    and start again every hour."""
+    from poldq.worker import RETRY_FAILED_AFTER
+
+    assert RETRY_FAILED_AFTER == timedelta(hours=1), "the alert text says 'every hour'"
+    window_s = alert_rule("poldq-bad-file")["data"][0]["relativeTimeRange"]["from"]
+    assert window_s >= 2 * RETRY_FAILED_AFTER.total_seconds()
+
+
+# --- what some queries return --------------------------------------------------------
+# There is no PostgreSQL where these tests normally run, so SQLite stands in
+# for it. Its tables get the column names of schema.sql (no types) and times
+# are ISO strings, which sort like times. That shows the LOGIC of a query
+# (which rows it picks), not that PostgreSQL accepts it or computes the same.
+# Each test pins down one thing a query must get right. If a query is later
+# rewritten with syntax SQLite does not have, its test skips itself: check
+# that query on a real database then.
+
+# (dashboard, variable name, is multi-value, SQL)
+VARIABLES = [(name, v["name"], v["multi"], v["query"]["rawSql"])
+             for name, dash in DASHBOARDS.items() for v in dash["templating"]["list"]]
+NOW = datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc)
+DAY = ("2026-11-25T15:00:00Z", "2026-11-26T15:00:00Z")  # "last 24 hours" at NOW
+HOUR = 3600.0
+
+
+def ago(**duration: float) -> str:
+    """The time that long before NOW, as the tests write times: ago(hours=2)."""
+    return (NOW - timedelta(**duration)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def at_now(sql: str) -> str:
+    """Put NOW where PostgreSQL would use now(), in words SQLite understands."""
+    sql = re.sub(r"now\(\) - interval '(\d+) days'", lambda m: f"'{ago(days=int(m.group(1)))}'", sql)
+    sql = re.sub(r"extract\(epoch FROM now\(\) - ([\w()]+)\)",
+                 rf"(strftime('%s', '{ago()}') - strftime('%s', \1))", sql)
+    return sql.replace("now()", f"'{ago()}'")
+
+
+def find_panel(dashboard: str, title: str) -> dict:
+    (panel,) = [p for p in DASHBOARDS[dashboard]["panels"] if p["title"] == title]
+    return panel
+
+
+def panel_sql(dashboard: str, title: str) -> str:
+    return find_panel(dashboard, title)["targets"][0]["rawSql"]
+
+
+def variable_sql(dashboard: str, name: str) -> str:
+    (raw,) = [sql for d, v, _multi, sql in VARIABLES if (d, v) == (dashboard, name)]
+    return raw
+
+
+def alert_rule(uid: str) -> dict:
+    (rule,) = [r for r in ALERT_RULES if r["uid"] == uid]
+    return rule
+
+
+def as_grafana_sends_it(raw: str, time_from: str, time_to: str, **variables: list[str]) -> str:
+    """Replace the variables and time macros the way Grafana does.
+
+    ${name:sqlstring} becomes 'a','b' (an EMPTY string for no values); the
+    time macros become quoted RFC 3339 strings (macros.go of the data source).
+    $__timeGroup is replaced only where its interval is written out ('1d');
+    its fill argument is not part of the SQL.
+    """
+    def time_group(m: re.Match) -> str:
+        seconds = interval_ms(m.group(2)) // 1000
+        return f"floor(extract(epoch from {m.group(1)})/{seconds})*{seconds}"
+
+    sql = re.sub(r"\$\{(\w+):sqlstring\}",
+                 lambda m: ",".join(f"'{value}'" for value in variables[m.group(1)]), raw)
+    sql = re.sub(r"\$__timeFilter\(([^)]*)\)", rf"\1 BETWEEN '{time_from}' AND '{time_to}'", sql)
+    sql = re.sub(r"\$__timeGroup\(([\w.]+), '(\w+)'(?:, [\w.-]+)?\)", time_group, sql)
+    return sql.replace("$__timeFrom()", f"'{time_from}'").replace("$__timeTo()", f"'{time_to}'")
+
+
+class Median:
+    """SQLite aggregate in place of percentile_cont(0.5): NULLs are left out,
+    and no value at all gives NULL."""
+
+    def __init__(self):
+        self.values = []
+
+    def step(self, value):
+        if value is not None:
+            self.values.append(value)
+
+    def finalize(self):
+        return statistics.median(self.values) if self.values else None
+
+
+class MostCommon(Median):
+    """SQLite aggregate in place of mode(): of several values that are equally
+    common, the smallest."""
+
+    def finalize(self):
+        return min(self.values, key=lambda v: (-self.values.count(v), v)) if self.values else None
+
+
+def utc_midnight(_unit, time, *_zone):
+    """date_trunc('day', time, 'UTC') for the two ways the tests write a time:
+    an ISO string, or seconds as a number."""
+    return time[:10] + "T00:00:00Z" if isinstance(time, str) else time // 86400 * 86400
+
+
+def lpad(text, length, fill):
+    """PostgreSQL's lpad: `fill` on the left up to `length`; a longer text is CUT."""
+    text = str(text)
+    return text[:length] if len(text) >= length else (fill * length)[:length - len(text)] + text
+
+
+# What turns the text of a view of schema.sql into SQL that SQLite takes, when
+# times are seconds. Each line replaces one thing SQLite does not have by a
+# function or table of the same meaning that stand_in() provides.
+SQLITE_PORT = [
+    (r"mode\(\) WITHIN GROUP \(ORDER BY ((?:[^()]|\([^()]*\))+)\)", r"most_common(\1)"),
+    (r"percentile_cont\(0\.5\) WITHIN GROUP \(ORDER BY ([\w.]+)\)", r"median(\1)"),
+    # A text[] becomes one string with the flags separated by blanks.
+    (r"array_remove\(ARRAY\[(.*?)\], NULL\)", r"flags_of(\1)"),
+    # One row per midnight from the first argument to the second: table
+    # utc_days holds the midnights, a test fills it.
+    (r"CROSS JOIN LATERAL generate_series\((date_trunc\([^()]*\)),\s*([\w.]+),\s*interval '24 hours'\)"
+     r" AS d \(day\)", r"JOIN utc_days d ON d.day >= \1 AND d.day <= \2"),
+    (r"interval '24 hours'", "86400"),
+    (r"extract\(epoch FROM", "("),
+    (r"::\w+", ""),
+]
+
+
+def view_select(name: str) -> str:
+    """The SELECT of a view, as it is written in schema.sql."""
+    text = SCHEMA_SQL.encode()
+    for raw in pglast.parse_sql(SCHEMA_SQL):
+        if isinstance(raw.stmt, ast.ViewStmt) and raw.stmt.view.relname == name:
+            statement = text[raw.stmt_location: raw.stmt_location + raw.stmt_len].decode()
+            return statement.split(f"CREATE VIEW {name} AS", 1)[1]
+    raise AssertionError(f"no view {name} in schema.sql")
+
+
+def stand_in(real_views: tuple[str, ...] = ()) -> sqlite3.Connection:
+    """An empty SQLite database with the tables and views of schema.sql.
+
+    Every view is a plain table that a test fills by hand, with two
+    exceptions. unreadable_files is simple enough for SQLite to take as it
+    is. The views named in `real_views` are made from their text in
+    schema.sql (SQLITE_PORT); they need times written as seconds.
+    """
+    con = sqlite3.connect(":memory:")
+    for raw in pglast.parse_sql(SCHEMA_SQL):
+        stmt = raw.stmt
+        if not isinstance(stmt, (ast.CreateStmt, ast.ViewStmt)):
+            continue
+        name = stmt.relation.relname if isinstance(stmt, ast.CreateStmt) else stmt.view.relname
+        try:
+            if name == "unreadable_files":
+                con.execute("CREATE VIEW unreadable_files AS " + RawStream()(stmt.query))
+            elif name in real_views:
+                select = view_select(name)
+                for pattern, replacement in SQLITE_PORT:
+                    select = re.sub(pattern, replacement, select, flags=re.DOTALL)
+                con.execute(f"CREATE VIEW {name} AS {select}")
+            else:
+                con.execute(f"CREATE TABLE {name} ({', '.join(SCHEMA[name])})")
+        except sqlite3.Error as exc:  # string_agg(... ORDER BY ...) needs SQLite 3.44
+            pytest.skip(f"SQLite {sqlite3.sqlite_version} cannot take view {name} ({exc})")
+    con.execute("CREATE TABLE utc_days (day)")
+    # PostgreSQL functions the queries and views use. least() and greatest()
+    # get PostgreSQL's rule that a NULL argument is ignored.
+    con.create_function("split_part", 3, lambda text, sep, n: (text.split(sep) + [""] * n)[n - 1])
+    con.create_function("date_trunc", -1, utc_midnight)
+    con.create_function("least", -1, lambda *a: min((x for x in a if x is not None), default=None))
+    con.create_function("greatest", -1, lambda *a: max((x for x in a if x is not None), default=None))
+    con.create_function("flags_of", -1, lambda *flags: " ".join(f for f in flags if f is not None))
+    con.create_function("cardinality", 1, lambda flags: len(flags.split()))
+    con.create_function("lpad", 3, lpad)
+    con.create_aggregate("median", 1, Median)
+    con.create_aggregate("most_common", 1, MostCommon)
+    return con
+
+
+# build.local_time(column) -> the column itself, as the tests write times.
+LOCAL_TIME = re.compile(r"to_char\(([\w.]+) AT TIME ZONE '[^']*', .*? END", re.DOTALL)
+
+
+def rows(con: sqlite3.Connection, sql: str) -> list[tuple]:
+    sql = LOCAL_TIME.sub(r"\1", sql)
+    try:
+        return con.execute(re.sub(r"::\w+", "", sql)).fetchall()  # SQLite has no ::casts
+    except sqlite3.Error as exc:
+        pytest.skip(f"SQLite cannot stand in for PostgreSQL for this query any more ({exc})")
+
+
+@pytest.mark.parametrize(("dashboard", "variable", "raw"),
+                         [(d, v, sql) for d, v, _multi, sql in VARIABLES],
+                         ids=[f"{d}/{v}" for d, v, _multi, _sql in VARIABLES])
+def test_variable_query_returns_a_row_from_an_empty_database(dashboard, variable, raw):
+    """A variable query without rows puts the variable into an error state.
+
+    The data source returns no fields when there are no rows
+    (sqleng/sql_engine.go, processFrame) and Grafana's SQL variable code then
+    throws 'at least one field expected for variable'
+    (packages/grafana-sql/src/SQLVariableUtils.ts, 13.0.13 and 13.3.1). That
+    would be every variable on a new database, and `file` whenever the time
+    range holds no file. So each query adds a placeholder row.
+    """
+    values = {name: ["x"] for _d, name, _m, _s in VARIABLES}
+    assert len(rows(stand_in(), as_grafana_sends_it(raw, *DAY, **values))) == 1
+
+
+def test_an_empty_multi_value_variable_does_not_break_the_panels():
+    """With 'All' selected and no options, ${run:sqlstring} expands to nothing
+    (@grafana/scenes, MultiValueVariable.getValue and sqlStringFormatter), so a
+    panel would send 'run IN ()', a PostgreSQL syntax error. Either no
+    multi-value variable can be empty (the test above) or the panels' SQL must
+    accept an empty list."""
+    con = stand_in()
+    values = {name: ["x"] for _d, name, _m, _s in VARIABLES}
+    can_be_empty = {var for dash, var, multi, raw in VARIABLES
+                    if multi and not rows(con, as_grafana_sends_it(raw, *DAY, **values))}
+    broken = []
+    for name, panel in PANELS:
+        raw = panel["targets"][0]["rawSql"]
+        emptied = re.sub(r"\$\{(%s):sqlstring\}" % "|".join(sorted(can_be_empty) or ["-"]), "", raw)
+        if emptied == raw:
+            continue
+        try:
+            pglast.parse_sql(sqlcheck.substitute(emptied))
+        except ParseError:
+            broken.append(f"{name}/{panel['title']}")
+    assert not broken, f"{len(broken)} panels send invalid SQL while {sorted(can_be_empty)} are empty"
+
+
+def test_variables_are_queried_again_on_every_refresh():
+    """ "All" is the list of options from the last run of the variable query.
+    With refresh 1 (on dashboard load) the placeholder row of a new database
+    would stay, and a new run would not be shown, until someone reloads the page."""
+    for name, dash in DASHBOARDS.items():
+        for variable in dash["templating"]["list"]:
+            assert variable["refresh"] == 2, f"{name}/${variable['name']}"
+
+
+def test_variables_offer_the_data_and_no_placeholder_once_there_is_data():
+    con = stand_in()
+    con.execute(
+        "INSERT INTO files (path, run, name, mtime, t_start, t_end) VALUES"
+        " ('Run00/old.tdms', 'Run00', 'old.tdms',"
+        "  '2026-11-20T09:45:00Z', '2026-11-20T08:00:00Z', '2026-11-20T09:40:00Z'),"
+        " ('Run01/early.tdms', 'Run01', 'early.tdms',"
+        "  '2026-11-25T15:35:00Z', '2026-11-25T13:50:00Z', '2026-11-25T15:30:00Z'),"
+        " ('Run01/late.tdms', 'Run01', 'late.tdms',"
+        "  '2026-11-26T13:45:00Z', '2026-11-26T12:00:00Z', '2026-11-26T13:40:00Z')")
+    con.execute("INSERT INTO mode_settings (name, f0_hz) VALUES ('mode2', 64.1875), ('mode1', NULL)")
+
+    def options(name: str, **variables: list[str]) -> list[tuple]:
+        return rows(con, as_grafana_sends_it(variable_sql("signal", name), *DAY, **variables))
+
+    assert options("run") == [("Run01",), ("Run00",)]  # the run with the newest file first
+    assert options("mode") == [("mode1",), ("mode2",)]  # also a mode whose f0 is not known yet
+    # early.tdms started before the time range (15:00) and ends inside it: it is
+    # offered too, or "Last 1 hour" would rarely have a file to offer.
+    assert options("file", run=["Run00", "Run01"]) == [
+        ("late.tdms", "Run01/late.tdms"), ("early.tdms", "Run01/early.tdms")]
+
+
+def override_value(dashboard: str, title: str, column: str, property_id: str):
+    """One property of the field override of `column` in a panel."""
+    (panel,) = [p for p in DASHBOARDS[dashboard]["panels"] if p["title"] == title]
+    (override,) = [o for o in panel["fieldConfig"]["overrides"] if o["matcher"]["options"] == column]
+    (value,) = [p["value"] for p in override["properties"] if p["id"] == property_id]
+    return value
+
+
+def fires_above(uid: str) -> float:
+    """The number an alert rule's value must exceed for the rule to fire."""
+    (condition,) = [node["model"]["conditions"][0] for node in alert_rule(uid)["data"]
+                    if node["refId"] == "C"]
+    return condition["evaluator"]["params"][0]
+
+
+def test_worker_tile_turns_red_when_the_last_pass_failed():
+    """heartbeat.ok is false after a pass that failed as a whole. The tile
+    must show that in red and in words, next to a heartbeat age that is green."""
+    con = stand_in()
+    con.execute("INSERT INTO heartbeat (worker, at, n_pending, ok) VALUES ('poldq', ?, NULL, 0)",
+                (ago(minutes=2),))
+    ((age, last_pass, pending),) = rows(con, at_now(panel_sql("overview", "Worker")))
+    assert (age, last_pass, pending) == (120, 0, None)
+
+    (mapping,) = override_value("overview", "Worker", "last pass", "mappings")
+    assert mapping["type"] == "value"
+    assert mapping["options"][str(last_pass)] == {"text": "failed", "color": "red", "index": 1}
+    assert mapping["options"]["1"]["text"] == "ok" and mapping["options"]["1"]["color"] == "green"
+    # The table below the tiles says it in words too.
+    con.execute("UPDATE heartbeat SET message = 'pass failed: OSError: archive not mounted'")
+    ((_at, word, message, _path, _version),) = rows(con, panel_sql("overview", "Worker status"))
+    assert (word, message) == ("failed", "pass failed: OSError: archive not mounted")
+
+
+def test_an_unknown_number_of_pending_files_is_not_shown_as_a_fault():
+    """heartbeat.n_pending is NULL whenever the worker does not know the
+    number, also after a clean stop. heartbeat.ok says whether a pass failed;
+    the NULL must not be coloured as if it did. It still needs a text of its
+    own, or the tile prints the panel's 'no heartbeat' beside a heartbeat age."""
+    (mapping,) = override_value("overview", "Worker", "files pending", "mappings")
+    assert (mapping["type"], mapping["options"]["match"]) == ("special", "null")
+    assert mapping["options"]["result"]["text"] == "unknown"
+    assert mapping["options"]["result"]["color"] not in ("red", "yellow", "orange", "green")
+
+
+def test_heartbeat_alert_fires_for_an_old_a_missing_and_a_failed_heartbeat():
+    """The rule's number is the heartbeat age in seconds. A missing heartbeat
+    and one with ok = false must give a number above the threshold too."""
+    limit = fires_above("poldq-heartbeat")
+    assert limit == 30 * 60
+
+    def number(*heartbeats: tuple[str, bool]) -> float:
+        con = stand_in()
+        for i, (at, ok) in enumerate(heartbeats):
+            con.execute("INSERT INTO heartbeat (worker, at, ok) VALUES (?, ?, ?)", (f"worker {i}", at, ok))
+        ((_time, value),) = rows(con, at_now(alert_rule("poldq-heartbeat")["data"][0]["model"]["rawSql"]))
+        return value
+
+    assert number((ago(minutes=2), True)) == 120
+    assert number((ago(minutes=31), True)) > limit
+    assert number() > limit  # no heartbeat at all
+    assert number((ago(minutes=2), False)) > limit  # alive, but the pass failed
+    assert number((ago(minutes=2), True), (ago(hours=5), False)) == 120  # the newest row decides
+    assert number((ago(minutes=2), False), (ago(hours=5), True)) > limit
+
+
+@pytest.mark.parametrize("dashboard", ["overview", "modes"])
+def test_overview_tiles_turn_red_where_the_alerts_fire(dashboard):
+    def red_from(title: str, column: str) -> float:
+        steps = override_value(dashboard, title, column, "thresholds")["steps"]
+        (red,) = [step["value"] for step in steps if step["color"] == "red"]
+        return red
+
+    assert red_from("Worker", "heartbeat age") == fires_above("poldq-heartbeat")
+    assert red_from("Newest data", "age of newest data") == fires_above("poldq-no-new-file")
+
+
+@pytest.mark.parametrize("title", ["Worker", "Newest data"])
+def test_the_wall_shows_the_overview_tiles(title):
+    """The wall display (dashboard modes) shows the overview's tiles: the same
+    query, the same colours and texts. Only the layout of the tile differs."""
+    overview, wall = find_panel("overview", title), find_panel("modes", title)
+    assert wall["targets"] == overview["targets"]
+    assert wall["fieldConfig"] == overview["fieldConfig"]
+    assert wall["description"] == overview["description"]
+    assert wall["options"]["wideLayout"] is False  # the name above the value, in a short wide tile
+
+
+def live_time_fraction(files: list[tuple], t_from: float, t_to: float) -> tuple:
+    """The two numbers of 'Live-time fraction' for run 'R', computed by SQLite.
+
+    `files` are (run, t_start, t_end, verdict). Unlike everywhere else in this
+    section, times are plain seconds here, so that SQLite can subtract them;
+    extract(epoch FROM x) is then just (x).
+    """
+    con = stand_in()
+    for file in files:
+        con.execute("INSERT INTO files (run, t_start, t_end) VALUES (?, ?, ?)", file[:3])
+        con.execute("INSERT INTO file_timeline (run, t_start, t_end, verdict) VALUES (?, ?, ?, ?)", file)
+    sql = panel_sql("overview", "Live-time fraction")
+    sql = sql.replace("$__timeFrom()", str(t_from)).replace("$__timeTo()", str(t_to))
+    sql = sql.replace("extract(epoch FROM", "(").replace("${run:sqlstring}", "'R'")
+    (row,) = rows(con, sql)
+    return row
+
+
+def test_live_time_fraction_of_a_gap_free_run_is_100_percent():
+    """The newest processed data always ended 20 to 125 minutes ago (a 5 kHz
+    file is 100 minutes long). Divided by the whole time range, a gap-free run
+    read 91 to 99 % over 24 hours and 0 to 67 % over one hour. The fraction is
+    therefore taken up to the end of the newest data."""
+    day = (0.0, 24 * HOUR)
+    # One-hour files from 2 hours before the range to 2 hours before its end.
+    gap_free = [("R", h * HOUR, (h + 1) * HOUR, "good") for h in range(-2, 22)]
+    assert live_time_fraction(gap_free, *day) == pytest.approx((1.0, 1.0))
+
+    with_pause = [f for f in gap_free if f[1] not in (10 * HOUR, 11 * HOUR)]
+    assert live_time_fraction(with_pause, *day) == pytest.approx((20 / 22, 20 / 22))
+
+    one_warn = [("R", start, end, "warn" if start == 5 * HOUR else "good")
+                for _run, start, end, _verdict in gap_free]
+    assert live_time_fraction(one_warn, *day) == pytest.approx((1.0, 21 / 22))
+
+    # A range that lies before the newest data is divided by its whole length,
+    # and another run's files only move the end of the span.
+    past = [("R", 0.0, 6 * HOUR, "bad"), ("other", 30 * HOUR, 31 * HOUR, "good")]
+    assert live_time_fraction(past, *day) == pytest.approx((0.25, 0.0))
+
+    # The worker accepts a file stamped up to an hour after its own clock, so
+    # the newest data can end after "now". The span then ends with the range.
+    ahead = [("R", 20 * HOUR, 25 * HOUR, "good")]
+    assert live_time_fraction(ahead, *day) == pytest.approx((4 / 24, 4 / 24))
+
+
+def test_live_time_fraction_without_data_is_empty_not_zero():
+    day = (0.0, 24 * HOUR)
+    assert live_time_fraction([], *day) == (None, None)
+    # The whole range lies after the newest data: nothing is known about it yet.
+    assert live_time_fraction([("R", -5 * HOUR, -3 * HOUR, "good")], *day) == (None, None)
+
+
+# The state timelines of file_timeline; that of readout_state is checked on
+# PostgreSQL (test_readout_and_band_panels_on_postgresql).
+STATE_TIMELINES = [(name, panel) for name, panel in PANELS if panel["type"] == "state-timeline"
+                   and "FROM file_timeline" in panel["targets"][0]["rawSql"]]
+
+
+@pytest.mark.parametrize(("name", "panel"), STATE_TIMELINES,
+                         ids=[f"{name}/{panel['title']}" for name, panel in STATE_TIMELINES])
+def test_state_timeline_draws_the_file_that_is_running_when_the_range_starts(name, panel):
+    """Picked by $__timeFilter(t_start), the file that straddles the start of
+    the time range was left out and up to 100 minutes of data were drawn as a
+    stretch without data."""
+    con = stand_in()
+    con.execute(
+        "INSERT INTO file_timeline (path, run, t_start, t_end, segment, verdict) VALUES"
+        " ('R/over.tdms', 'R', '2026-11-25T10:00:00Z', '2026-11-25T11:40:00Z', 1, 'good'),"
+        " ('R/running.tdms', 'R', '2026-11-25T13:30:00Z', '2026-11-25T15:10:00Z', 2, 'good'),"
+        " ('R/inside.tdms', 'R', '2026-11-25T15:10:01Z', '2026-11-25T16:50:00Z', 2, 'warn')")
+    bars = rows(con, as_grafana_sends_it(panel["targets"][0]["rawSql"], *DAY, run=["R"]))
+    assert bars[0][0] == "2026-11-25T13:30:00Z", "the first bar starts with running.tdms"
+    assert all(end >= DAY[0] for _start, end, _state in bars), "over.tdms ended before the range"
+
+
+def test_unreadable_files_says_why_each_file_is_there():
+    """A file without a start time is in no timeline and in no other table.
+    Two kinds exist. One could not be read: files.error says why. The other
+    has an unusable time base (the DAQ clock was not set, so wf_start_time is
+    1904): error is NULL and the reason is only in its bad 'time_base' check.
+    Column `reason` of view unreadable_files covers both, and the table must
+    show it, not `error`."""
+    con = stand_in()
+    # The rows 'poldq file' writes for such files (only the columns that matter here).
+    con.execute("INSERT INTO files (path, run, name, size_bytes, mtime, quality, error) VALUES"
+                " ('RunX/a.tdms', 'RunX', 'a.tdms', 1200162, '2026-11-26T12:00:00Z', 'bad', NULL),"
+                " ('RunX/b.tdms', 'RunX', 'b.tdms', 77, '2026-11-26T13:00:00Z', 'bad',"
+                "  'PermissionError: [Errno 13] Permission denied')")
+    con.execute("INSERT INTO checks (path, name, quality, value, detail) VALUES"
+                " ('RunX/a.tdms', 'time_base', 'bad', 5000.0,"
+                "  'wf_start_time=1904-01-01T00:00:00+00:00 is before 2000 (clock not set)'),"
+                " ('RunX/a.tdms', 'readable', 'good', NULL, NULL),"
+                " ('RunX/b.tdms', 'readable', 'bad', NULL, 'PermissionError: [Errno 13] Permission denied')")
+    shown = rows(con, as_grafana_sends_it(panel_sql("overview", "Unreadable files"), *DAY, run=["RunX"]))
+    assert [(name, reason) for _mtime, _run, name, _size, reason in shown] == [
+        ("b.tdms", "PermissionError: [Errno 13] Permission denied"),
+        ("a.tdms", "time_base: wf_start_time=1904-01-01T00:00:00+00:00 is before 2000 (clock not set)")]
+    # 'Failed checks' is for files that have a place in time.
+    assert rows(con, as_grafana_sends_it(panel_sql("overview", "Failed checks"), *DAY, run=["RunX"])) == []
+
+
+def test_daily_live_time_has_a_bar_for_each_day_the_range_touches():
+    """livetime_daily.day is the midnight that STARTS a day, so
+    $__timeFilter(day) dropped the day in which the time range begins: with
+    'last 24 hours' only today's partial bar was left, and a range without a
+    midnight in it showed nothing."""
+    con = stand_in()
+    for day in ("2026-11-24", "2026-11-25", "2026-11-26"):
+        con.execute("INSERT INTO livetime_daily VALUES ('Run01', ?, 14, 84000, 84000)", (day + "T00:00:00Z",))
+
+    def days(time_from: str, time_to: str) -> list[str]:
+        raw = panel_sql("timeline", "Daily live time")
+        # `day` already is the start of its one-day bucket, so for SQLite the
+        # macro is simply the column.
+        raw, n = re.subn(r"\$__timeGroup\(day, '1d', NULL\)", "day", raw)
+        assert n == 1
+        sql = as_grafana_sends_it(raw, time_from, time_to, run=["Run01"])
+        return [row[0][:10] for row in rows(con, sql)]
+
+    assert days(*DAY) == ["2026-11-25", "2026-11-26"]
+    assert days("2026-11-26T09:00:00Z", "2026-11-26T15:00:00Z") == ["2026-11-26"]
+
+
+def test_run_median_spectrum_is_taken_over_one_sample_rate():
+    """5 kHz and 50 kHz files have different frequency grids, but the lowest
+    bins are the same numbers on both (0.1 Hz, 0.2 Hz, ...). A median per
+    frequency over all files of the run would mix the two rates there."""
+    con = stand_in()
+    files = [  # path, run, sample rate, PSD at 0.1 Hz
+        ("R/chosen.tdms", "R", 5000.0, 1.0),
+        ("R/same_rate.tdms", "R", 5000.0, 3.0),
+        ("R/other_rate.tdms", "R", 50000.0, 100.0),
+        ("S/other_run.tdms", "S", 5000.0, 1000.0),
+    ]
+    for path, run, fs_hz, psd in files:
+        con.execute("INSERT INTO files (path, run, fs_hz, t_start) VALUES (?, ?, ?, ?)",
+                    (path, run, fs_hz, ago(hours=3)))
+        con.execute("INSERT INTO spectra_long (path, run, t_start, freq_hz, psd) VALUES (?, ?, ?, 0.1, ?)",
+                    (path, run, ago(hours=3), psd))
+    # frequency, this file, median of 1 and 3
+    assert spectrum_rows(con, "R/chosen.tdms") == [(0.1, 1.0, pytest.approx(math.sqrt(2.0)))]
+
+
+def spectrum_rows(con: sqlite3.Connection, file: str) -> list[tuple]:
+    """What 'Amplitude spectrum of one file' returns for `file` over the last 24 hours."""
+    raw = panel_sql("signal", "Amplitude spectrum of one file")
+    # SQLite has no percentile_cont; the aggregate `median` of stand_in() takes its place.
+    raw, n = re.subn(r"percentile_cont\(0\.5\) WITHIN GROUP \(ORDER BY ([\w.]+)\)", r"median(\1)", raw)
+    assert n == 1
+    return rows(con, as_grafana_sends_it(raw, *DAY, file=[file]))
+
+
+def test_run_median_spectrum_reads_a_limited_number_of_files():
+    """Every point of every spectrum that goes into the median is read and
+    sorted: 1343 per file at 50 kHz, 144 files a day. Over all files of a
+    time range that is 6 million values for 30 days and 70 million for a
+    year, on every refresh. So the median is taken over the newest files
+    only, and the panel says how many."""
+    raw = panel_sql("signal", "Amplitude spectrum of one file")
+    (limit,) = [int(n) for n in re.findall(r"\bLIMIT (\d+)", raw)]
+    assert limit * 1343 < 300_000
+    assert f"newest {limit}" in find_panel("signal", "Amplitude spectrum of one file")["description"]
+
+    con = stand_in()
+    # Twice as many files as the limit, all in the time range: the older half
+    # at level 9, the newer half at level 1.
+    for i in range(2 * limit):
+        path, started = f"R/{i:04d}.tdms", ago(minutes=3 * (2 * limit - i))
+        assert started > DAY[0]
+        con.execute("INSERT INTO files (path, run, fs_hz, t_start) VALUES (?, 'R', 5000.0, ?)", (path, started))
+        con.execute("INSERT INTO spectra_long (path, run, t_start, freq_hz, psd) VALUES (?, 'R', ?, 0.1, ?)",
+                    (path, started, 9.0 if i < limit else 1.0))
+    newest = f"R/{2 * limit - 1:04d}.tdms"
+    ((_freq, _this_file, median),) = spectrum_rows(con, newest)
+    assert median == 1.0  # the root of the median; over all files in the range it would be 2.2
+    # The limit counts files with the run and sample rate of the chosen file.
+    # With more than half of the newer files at another rate, the newest
+    # `limit` files at the chosen rate are mostly older ones.
+    con.execute("UPDATE files SET fs_hz = 50000.0 WHERE path >= ? AND path < ?",
+                (f"R/{limit:04d}.tdms", f"R/{limit + limit // 2 + 1:04d}.tdms"))
+    ((_freq, _this_file, median),) = spectrum_rows(con, newest)
+    assert median == 3.0
+
+
+def test_bad_file_alert_counts_files_by_the_time_they_were_checked():
+    """Counted by the time of the DATA, a bad file was never reported if the
+    worker got to it more than 2 hours late, which is exactly what happens
+    after an outage. Counted by processed_at alone, re-processing an old run
+    would report all its bad files again; hence the limit on the age of the data.
+
+    A file the worker could not read is tried again every hour. Each try
+    stores a new processed_at, so the file stays in the 2 hour window and the
+    alert keeps firing until the file can be read or is 7 days old."""
+    con = stand_in()
+    files = [
+        # name, quality, data ended, file modified, checked by the worker
+        ("late.tdms", "bad", ago(hours=8), ago(hours=8), ago(minutes=5)),  # counts
+        ("known.tdms", "bad", ago(hours=8), ago(hours=8), ago(hours=6)),  # reported 6 hours ago
+        ("old_run.tdms", "bad", ago(days=30), ago(days=30), ago(minutes=5)),  # re-processed
+        ("fine.tdms", "good", ago(hours=1), ago(hours=1), ago(minutes=5)),
+        ("garbage.tdms", "bad", None, ago(hours=5), ago(minutes=5)),  # unreadable: counts
+        ("retried.tdms", "bad", None, ago(days=6), ago(minutes=65)),  # last try an hour ago: counts
+        ("old_garbage.tdms", "bad", None, ago(days=8), ago(minutes=5)),  # still tried, too old to count
+    ]
+    for name, quality, t_end, mtime, processed_at in files:
+        # A readable file gets a start time; which one does not matter here.
+        con.execute("INSERT INTO files (path, run, name, quality, t_start, t_end, mtime, processed_at)"
+                    " VALUES (?, 'R', ?, ?, ?, ?, ?, ?)",
+                    (f"R/{name}", name, quality, t_end, t_end, mtime, processed_at))
+    assert bad_file_alert_rows(con) == [(ago(), 3)]  # "time", number of files
+
+
+def bad_file_alert_rows(con: sqlite3.Connection) -> list[tuple]:
+    """What the query of rule poldq-bad-file returns at NOW."""
+    query = alert_rule("poldq-bad-file")["data"][0]
+    window_s = query["relativeTimeRange"]["from"]
+    sql = as_grafana_sends_it(query["model"]["rawSql"], ago(seconds=window_s), ago())
+    return rows(con, at_now(sql))
+
+
+# run, name, quality, hours since the data started, minutes since the worker
+# checked the file, state of its FLAC copy
+COPIES = [
+    ("R", "copied.tdms", "good", 3, 5, "done"),
+    ("R", "small.tdms", "good", 3, 5, "skipped"),
+    ("R", "disk_full.tdms", "good", 3, 5, "failed"),
+    ("R", "bad_and_not_copied.tdms", "bad", 4, 50, "failed"),
+    ("R", "old_run.tdms", "good", 30 * 24, 5, "failed"),
+    ("S", "other_run.tdms", "good", 3, 5, "failed"),
+    ("R", "no_compression_row.tdms", "good", 3, 5, None),
+]
+
+
+def with_copies() -> sqlite3.Connection:
+    """The stand-in database holding the files of COPIES; each is 10 minutes long."""
+    con = stand_in()
+    for run, name, quality, started, checked, status in COPIES:
+        t_start, t_end, processed_at = ago(hours=started), ago(hours=started, minutes=-10), ago(minutes=checked)
+        con.execute("INSERT INTO files (path, run, name, quality, t_start, t_end, mtime, processed_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"{run}/{name}", run, name, quality, t_start, t_end, t_end, processed_at))
+        if status:
+            con.execute("INSERT INTO compression (path, status, at) VALUES (?, ?, ?)",
+                        (f"{run}/{name}", status, processed_at))
+    return con
+
+
+def test_bad_file_alert_fires_when_flac_copies_fail():
+    """With the output disk full or not writable every copy fails, while each
+    file is stored as good and every pass of the worker succeeds. The
+    heartbeat rule and the no-new-file rule stay quiet then, so this rule has
+    to count the files that were not copied."""
+    con = with_copies()
+    # disk_full, bad_and_not_copied (one file, not two) and other_run. The
+    # copy of old_run failed as well, but its data are a month old.
+    assert bad_file_alert_rows(con) == [(ago(), 3)]
+    # While the output disk is nearly full the worker does not read a file
+    # again only to copy it, so the time it was checked gets old. The copy
+    # is still missing, and the rule must not go quiet.
+    con.execute("INSERT INTO files (path, run, name, quality, t_start, t_end, mtime, processed_at)"
+                " VALUES ('R/waiting_for_room.tdms', 'R', 'waiting_for_room.tdms', 'good', ?, ?, ?, ?)",
+                (ago(hours=30), ago(hours=29), ago(hours=29), ago(hours=28)))
+    con.execute("INSERT INTO compression (path, status, at) VALUES ('R/waiting_for_room.tdms', 'failed', ?)",
+                (ago(hours=28),))
+    assert bad_file_alert_rows(con) == [(ago(), 4)]
+    # The worker tries a failed copy again after an hour, or once there is
+    # room. When it works, the row is replaced.
+    con.execute("UPDATE compression SET status = 'done' WHERE status = 'failed'")
+    # bad_and_not_copied is still bad, and was checked 50 minutes ago.
+    assert bad_file_alert_rows(con) == [(ago(), 1)]
+    # A bad file leaves the count two hours after it was checked.
+    con.execute("UPDATE files SET processed_at = ? WHERE name = 'bad_and_not_copied.tdms'", (ago(hours=3),))
+    assert bad_file_alert_rows(con) == [(ago(), 0)]
+
+
+def test_overview_shows_that_flac_copies_failed():
+    """Without this tile the shifter page gives no sign of it: 'Latest files'
+    has the ratio of each file that was copied and an empty cell for the rest."""
+    con = with_copies()
+    sql = as_grafana_sends_it(panel_sql("overview", "FLAC copies"), *DAY, run=["R"])
+    assert rows(con, sql) == [(2,)]  # disk_full and bad_and_not_copied; old_run is outside the range
+    steps = override_value("overview", "FLAC copies", "failed", "thresholds")["steps"]
+    assert [(step["color"], step["value"]) for step in steps] == [("text", None), ("red", 1)]
+    assert override_value("overview", "FLAC copies", "failed", "color") == {"mode": "thresholds"}
+    # The tile gives a number; the table it names gives the files and the reasons.
+    description = find_panel("overview", "FLAC copies")["description"]
+    assert "'Skipped and failed compressions'" in description and DASHBOARDS["storage"]["title"] in description
+    listed = rows(con, as_grafana_sends_it(panel_sql("storage", "Skipped and failed compressions"), *DAY, run=["R"]))
+    assert sorted((name, status) for _t_start, name, _fs, status, _verified, _reason, _size in listed) == [
+        ("bad_and_not_copied.tdms", "failed"), ("disk_full.tdms", "failed"), ("small.tdms", "skipped")]
+
+
+def test_flac_tiles_count_the_copies_that_were_read_back():
+    """From 0.3.0 on every file makes the round trip through FLAC, and
+    compression.verified is true for each file whose copy was read back equal
+    to the raw data: the file's numbers come from that copy. A copy that is
+    not kept (status skipped: copies off, a small file) or could not be kept
+    (status failed: a full disk) made the trip in a scratch folder and counts
+    as verified too. verified false: no copy read back equal, and the file
+    has no numbers. NULL: stored by a worker older than 0.3.0. So the tiles
+    count verified, not status 'done'; and failed is status 'failed', not
+    every status but 'done'. The wall counts the verified files beside the
+    failed copies; dashboard storage tells the three values apart."""
+    con = with_copies()
+    for path, status, verified in [("R/copied.tdms", "done", 1), ("R/small.tdms", "skipped", 1),
+                                   ("R/disk_full.tdms", "failed", 1),
+                                   ("R/bad_and_not_copied.tdms", "failed", 0)]:
+        con.execute("UPDATE compression SET status = ?, verified = ? WHERE path = ?", (status, verified, path))
+    add_copy(con, "no_copy_possible.tdms", "skipped", 0, hours=3)
+    add_copy(con, "before_0_3.tdms", "done", None, hours=3)
+    wall = as_grafana_sends_it(panel_sql("modes", "FLAC copies"), *DAY, run=["R"])
+    # copied, small and disk_full; disk_full and bad_and_not_copied (old_run is outside the range)
+    assert rows(con, wall) == [(3, 2)]
+    storage = as_grafana_sends_it(panel_sql("storage", "FLAC copies read back"), *DAY, run=["R"])
+    # the same three; bad_and_not_copied and no_copy_possible; before_0_3
+    assert rows(con, storage) == [(3, 2, 1)]
+    # Failed copies, and files left without numbers, turn red where failed
+    # copies do on the overview.
+    assert (override_value("modes", "FLAC copies", "failed", "thresholds")
+            == override_value("overview", "FLAC copies", "failed", "thresholds")
+            == override_value("storage", "FLAC copies read back", "not verified", "thresholds"))
+    assert "'Skipped and failed compressions'" in find_panel("modes", "FLAC copies")["description"]
+
+
+def add_copy(con: sqlite3.Connection, name: str, status: str, verified: int | None, *, hours: int) -> None:
+    """A file of run R whose data started `hours` ago, with its compression row."""
+    t_start, t_end = ago(hours=hours), ago(hours=hours, minutes=-10)
+    con.execute("INSERT INTO files (path, run, name, quality, t_start, t_end, mtime, processed_at)"
+                " VALUES (?, 'R', ?, 'good', ?, ?, ?, ?)",
+                (f"R/{name}", name, t_start, t_end, t_end, ago(minutes=5)))
+    con.execute("INSERT INTO compression (path, status, at, verified) VALUES (?, ?, ?, ?)",
+                (f"R/{name}", status, ago(minutes=5), verified))
+
+
+def test_the_table_of_copies_not_kept_shows_first_what_needs_a_look():
+    """With copies off every file has a row 'skipped' in it, verified in a
+    scratch folder. The tiles of failed copies name this table, so the
+    failed copies and the files without numbers come first, newest first."""
+    con = with_copies()
+    for path, verified in [("R/small.tdms", 1), ("R/disk_full.tdms", 1), ("R/bad_and_not_copied.tdms", 0)]:
+        con.execute("UPDATE compression SET verified = ? WHERE path = ?", (verified, path))
+    add_copy(con, "copies_off.tdms", "skipped", 1, hours=1)
+    add_copy(con, "no_copy_possible.tdms", "skipped", 0, hours=2)
+    listed = rows(con, as_grafana_sends_it(panel_sql("storage", "Skipped and failed compressions"), *DAY,
+                                           run=["R"]))
+    assert [(name, status, verified) for _t_start, name, _fs, status, verified, _reason, _size in listed] == [
+        ("no_copy_possible.tdms", "skipped", 0), ("disk_full.tdms", "failed", 1),
+        ("bad_and_not_copied.tdms", "failed", 0),
+        ("copies_off.tdms", "skipped", 1), ("small.tdms", "skipped", 1)]
+    assert "flac_copy" in find_panel("storage", "Skipped and failed compressions")["description"]
+
+
+def test_the_wall_names_the_runs_it_shows():
+    """The wall display has no room for a table of runs: one tile names the
+    runs with data in the time range, newest first. A file that runs into
+    the range counts; a run whose files all ended before it does not."""
+    con = stand_in()
+    for path, run, t_start, t_end in [
+        ("A/new.tdms", "A", ago(hours=3), ago(hours=1)),
+        ("B/runs_into_the_range.tdms", "B", ago(hours=25), ago(hours=23)),
+        ("C/ended_before.tdms", "C", ago(hours=30), ago(hours=28)),
+        ("D/not_chosen.tdms", "D", ago(hours=2), ago(minutes=30)),
+    ]:
+        con.execute("INSERT INTO files (path, run, t_start, t_end) VALUES (?, ?, ?, ?)",
+                    (path, run, t_start, t_end))
+    tile = find_panel("modes", "Runs shown")
+    raw = tile["targets"][0]["rawSql"]
+    assert rows(con, as_grafana_sends_it(raw, *DAY, run=["A", "B", "C"])) == [("A, B",)]
+    # Without data the tile says so, instead of an empty text.
+    assert rows(con, as_grafana_sends_it(raw, *DAY, run=["C"])) == [(None,)]
+    assert tile["fieldConfig"]["defaults"]["noValue"] == "no data in range"
+    assert tile["options"]["reduceOptions"]["fields"] == "/^runs$/"
+
+
+# --- the SQUID readout and the wall display -------------------------------------------
+# Nothing records whether the SQUID is locked. View readout_state infers a
+# state per chunk from the signal; dashboards overview and modes draw it, the
+# Signal dashboard shows the numbers behind it, and rule poldq-readout fires
+# on 'out of lock'.
+
+
+def readout_cases() -> str:
+    """The text of view readout_state up to the end of its column state."""
+    return view_select("readout_state").split("END AS state", 1)[0]
+
+
+def texts_of(node, key: str | None = None) -> list[str]:
+    """Every title, description, summary and value text in a panel or rule."""
+    if isinstance(node, dict):
+        return [text for k, v in node.items() for text in texts_of(v, k)]
+    if isinstance(node, list):
+        return [text for v in node for text in texts_of(v, key)]
+    return [node] if isinstance(node, str) and key in ("title", "description", "summary", "text") else []
+
+
+def test_readout_states_are_those_of_the_view():
+    """The panels number the states of the view from best to worst and show
+    the worst of each time bucket; a state they did not know would be drawn
+    without its colour."""
+    states = re.findall(r"(?:THEN|ELSE) '([^']*)'", readout_cases().split("CASE", 1)[1])
+    assert sorted(states) == sorted(state for state, _text, _color in build.READOUT_STATES)
+    order = [state for state, _text, _color in build.READOUT_STATES]
+    assert order[0] == "in lock" and order[-2:] == ["jump", "out of lock"]
+    shown = {state: (text, color) for state, text, color in build.READOUT_STATES}
+    assert [shown[s] for s in ("in lock", "jump", "out of lock")] == [
+        ("in lock (inferred)", "green"), ("jump (inferred)", "yellow"), ("out of lock (inferred)", "red")]
+    assert shown["no data"][1] == shown["unknown"][1] == build.VERDICT_COLORS["unknown"]
+    for dashboard in ("overview", "modes"):
+        panel = find_panel(dashboard, "SQUID readout (inferred)")
+        (mapping,) = panel["fieldConfig"]["defaults"]["mappings"]
+        assert {number: (m["text"], m["color"]) for number, m in mapping["options"].items()} == {
+            str(n): (text, color) for n, (_state, text, color) in enumerate(build.READOUT_STATES, 1)}
+        for n, (state, _text, _color) in enumerate(build.READOUT_STATES, 1):
+            assert f"WHEN '{state}' THEN {n}\n" in panel["targets"][0]["rawSql"]
+    assert panel_sql("overview", "SQUID readout (inferred)") == panel_sql("modes", "SQUID readout (inferred)")
+
+
+def test_readout_thresholds_are_those_of_the_view_and_the_worker():
+    """The Signal dashboard draws the limits of view readout_state as dashed
+    lines, and the texts quote them: the numbers must be the view's."""
+    flat_s, jumps, share = re.search(
+        r"WHEN c\.flat_s >= ([\d.]+) OR c\.n_jumps >= (\d+) OR lf\.share < ([\d.]+)\s+THEN 'out of lock'",
+        readout_cases()).groups()
+    assert float(flat_s) == build.OUT_OF_LOCK_FLAT_S and int(jumps) == build.OUT_OF_LOCK_JUMPS
+    assert float(share) == build.OUT_OF_LOCK_LF_SHARE
+    assert re.search(r"WHEN c\.n_jumps >= 1\s+THEN 'jump'", readout_cases())
+
+    from poldq import metrics
+    from poldq.config import Metrics
+
+    assert build.JUMP_MIN_V == Metrics.jump_min_v == EXAMPLE_CONFIG["metrics"]["jump_min_v"]
+    assert build.JUMP_LAG_MS == pytest.approx(metrics.JUMP_LAG_S * 1e3)
+
+    def dashed_line(title: str) -> float:
+        defaults = find_panel("signal", title)["fieldConfig"]["defaults"]
+        assert defaults["custom"]["thresholdsStyle"]["mode"] == "dashed"
+        return defaults["thresholds"]["steps"][-1]["value"]
+
+    step = f"Readout: largest step in {build.JUMP_LAG_MS:g} ms"
+    assert dashed_line(step) == build.JUMP_MIN_V
+    assert dashed_line("Readout: jumps per chunk") == build.OUT_OF_LOCK_JUMPS
+    assert dashed_line("Readout: longest flat run") == build.OUT_OF_LOCK_FLAT_S
+    assert f"{build.JUMP_MIN_V:g} V" in find_panel("signal", step)["description"]
+    assert f"The dashed line is {build.OUT_OF_LOCK_JUMPS}:" in find_panel(
+        "signal", "Readout: jumps per chunk")["description"]
+    assert f"The dashed line is {build.OUT_OF_LOCK_FLAT_S:g} s" in find_panel(
+        "signal", "Readout: longest flat run")["description"]
+
+
+def test_the_lock_is_always_said_to_be_inferred():
+    """Wherever a title, description, value text or alert speaks of the lock,
+    it says that the state is inferred."""
+    texts = [text for dash in DASHBOARDS.values() for panel in dash["panels"] for text in texts_of(panel)]
+    texts += [text for rule in ALERT_RULES for text in texts_of(rule)]
+    speaking = [text for text in texts if re.search(r"\b(?:lock|locked|unlocked)\b", text, re.IGNORECASE)]
+    assert len(speaking) > 10
+    for text in speaking:
+        assert "inferred" in text.lower(), text
+
+
+def test_the_wall_fits_its_screen():
+    """Dashboard modes is the wall display: a monitor of 1920 x 1200 in kiosk
+    mode, read from a few metres, without scrolling. The rows add up to 30
+    grid units (see modes() in build.py), each as wide as the screen."""
+    panels = DASHBOARDS["modes"]["panels"]
+    rows_ = {}
+    for panel in panels:
+        grid = panel["gridPos"]
+        rows_.setdefault((grid["y"], grid["h"]), []).append(grid["w"])
+    assert [h for _y, h in sorted(rows_)] == [3, 11, 8, 8]
+    assert max(p["gridPos"]["y"] + p["gridPos"]["h"] for p in panels) == 30
+    assert all(sum(widths) == 24 for widths in rows_.values())
+    # The plots it is for keep their titles (the VM test reads them on the
+    # screen), and the run shown is on the screen.
+    titles = {panel["title"] for panel in panels}
+    assert {"Mode amplitude (rms of the line, volts)", "Mode temperature (equipartition, kelvin)",
+            "Force noise on each mode (aN/\u221aHz)", "Runs shown", "SQUID readout (inferred)",
+            "Worker", "Newest data"} <= titles
+    # Every panel of the wall tells how to read it.
+    assert all(len(panel["description"]) > 150 for panel in panels)
+
+
+def test_the_wall_and_the_readout_alert_hold_no_lab_details():
+    """The code repository is public. The texts of the wall display and of
+    rule poldq-readout are generic: no address, path, run name or person."""
+    texts = [text for panel in DASHBOARDS["modes"]["panels"] for text in texts_of(panel)]
+    texts += texts_of(alert_rule("poldq-readout"))
+    for text in texts:
+        assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text), text  # an IP address
+        assert not re.search(r"(?<![\w.])/\w", text), text  # a path
+        assert not re.search(r"\bRun\d", text), text  # a run
+        assert "@" not in text, text  # a mail address or a login
+
+
+def test_the_wall_table_gives_units_and_both_temperatures():
+    """In thermal equilibrium the energy of a mode is spread like an
+    exponential distribution, whose median is ln 2 = 0.69 of its mean: the
+    table gives both. Each column names its unit."""
+    panel = find_panel("modes", "Modes over the time range")
+    columns = output_columns(parsed(panel["targets"][0]["rawSql"]), SCHEMA)
+    assert columns == ["mode", "f (Hz)", "rms (V)", "rms (pm)", "T mean (K)", "T median (K)", "T force (K)",
+                       "Force (aN/\u221aHz)", "Detection (pm/\u221aHz)", "SNR (dB)", "set by"]
+    assert "ln 2 = 0.69" in panel["description"] and f"{math.log(2):.2f}" == "0.69"
+    # A number beside its unit is never shortened: 3700 is not "3.7 K" in a column of kelvin.
+    units = {o["matcher"]["options"]: {p["id"]: p["value"] for p in o["properties"]}.get("unit", "none")
+             for o in panel["fieldConfig"]["overrides"]}
+    assert set(columns) - {"mode"} <= set(units) and set(units.values()) == {"none", "sci"}
+
+
+def readout_alert_rows(con: sqlite3.Connection) -> list[tuple]:
+    """What the query of rule poldq-readout returns at NOW."""
+    query = alert_rule("poldq-readout")["data"][0]
+    window_s = query["relativeTimeRange"]["from"]
+    sql = as_grafana_sends_it(query["model"]["rawSql"], ago(seconds=window_s), ago())
+    # PostgreSQL's "= ANY (ARRAY(subquery))" is "IN (subquery)" in SQLite.
+    sql = re.sub(r"= ANY \(ARRAY\((.*)\)\)", r"IN (\1)", sql, flags=re.DOTALL)
+    return rows(con, at_now(sql))
+
+
+def test_readout_alert_counts_files_out_of_lock_by_the_time_they_were_checked():
+    """As the bad-file rule: a file counts for 2 hours after the worker
+    checked it, if its data are less than 7 days old."""
+    assert alert_rule("poldq-readout")["title"] == build.READOUT_ALERT_TITLE
+    assert fires_above("poldq-readout") == 0
+    assert alert_rule("poldq-readout")["data"][0]["relativeTimeRange"]["from"] == build.BAD_FILE_WINDOW_S
+    con = stand_in()
+    files = [
+        # name, data ended, checked by the worker, the states of its chunks
+        ("lost.tdms", ago(hours=3), ago(minutes=5), ["in lock", "out of lock", "out of lock"]),  # one file
+        ("jumpy.tdms", ago(hours=3), ago(minutes=5), ["jump", "in lock"]),
+        ("known.tdms", ago(hours=8), ago(hours=6), ["out of lock"]),  # reported 6 hours ago
+        ("old_run.tdms", ago(days=30), ago(minutes=5), ["out of lock"]),  # processed again
+        ("no_numbers.tdms", ago(hours=2), ago(minutes=5), ["unknown", "no data"]),
+    ]
+    for name, t_end, processed_at, states in files:
+        con.execute("INSERT INTO files (path, run, name, t_end, processed_at) VALUES (?, 'R', ?, ?, ?)",
+                    (f"R/{name}", name, t_end, processed_at))
+        for minute, state in enumerate(states):
+            con.execute("INSERT INTO readout_state (path, run, t, state) VALUES (?, 'R', ?, ?)",
+                        (f"R/{name}", ago(hours=4, minutes=-minute), state))
+    assert readout_alert_rows(con) == [(ago(), 1)]
+    con.execute("UPDATE readout_state SET state = 'out of lock' WHERE path = 'R/jumpy.tdms'")
+    assert readout_alert_rows(con) == [(ago(), 2)]
+    con.execute("UPDATE files SET processed_at = ?", (ago(hours=3),))
+    assert readout_alert_rows(con) == [(ago(), 0)]
+
+
+# --- what the views return -------------------------------------------------------------
+# The panels show what the views of schema.sql compute, so the rules of the
+# views are checked here as well. SQLite stands in once more: stand_in() makes
+# the views from their text in schema.sql. Times are plain seconds, so that
+# SQLite can subtract them. As above, this shows the LOGIC of a view, not that
+# PostgreSQL accepts it.
+
+FILE_S = {5000.0: 6000.1, 50000.0: 600.1}  # length of an ordinary file at each sample rate
+DAY_S = 86400.0
+
+
+def file_rows(gaps: list[float], *, fs_hz: float = 50000.0, start: float = 0.0, run: str = "R",
+              **columns) -> list[dict]:
+    """Ordinary files of one run that follow each other with the given gaps in
+    seconds: one file, then one more per gap. `columns` are set on all of them."""
+    files, t = [], start
+    for gap in [None, *gaps]:
+        t += gap or 0.0
+        files.append({"run": run, "t_start": t, "t_end": t + FILE_S[fs_hz], "fs_hz": fs_hz,
+                      "n_samples": round(FILE_S[fs_hz] * fs_hz), "quality": "good",
+                      "rms": 0.16, "adc_step": 20 / 65536, **columns})
+        t += FILE_S[fs_hz]
+    return files
+
+
+def timeline_db(files: list[dict], days: int = 0) -> sqlite3.Connection:
+    """The stand-in database with these rows in table files and the views
+    run_reference, file_timeline and livetime_daily as schema.sql defines them.
+    `days`: how many midnights, from time 0 on, livetime_daily can use."""
+    con = stand_in(real_views=("run_reference", "file_timeline", "livetime_daily"))
+    for i, file in enumerate(files):
+        row = {"path": f"{file['run']}/{i:04d}.tdms", "name": f"{i:04d}.tdms", **file}
+        con.execute(f"INSERT INTO files ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                    list(row.values()))
+    con.executemany("INSERT INTO utc_days VALUES (?)", [(day * DAY_S,) for day in range(days)])
+    return con
+
+
+def timeline_rows(con: sqlite3.Connection) -> list[tuple]:
+    """(segment, flags, verdict) of every file, in time order."""
+    return rows(con, "SELECT segment, flags, verdict FROM file_timeline ORDER BY run, t_start")
+
+
+def test_an_ordinary_file_change_does_not_end_a_segment():
+    """A file change usually takes about a second, and some seconds when the
+    recording computer is busy."""
+    gaps = [0.6, 0.5, 1.0, 4.0, 1.5, 300.0, 1.0, 5.25, 1.0, -30.0, 1.0, -0.5]
+    found = timeline_rows(timeline_db(file_rows(gaps)))
+    assert [segment for segment, _flags, _verdict in found] == [1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+    # A file that starts well before the previous one ended is flagged and
+    # starts a segment; half a second of overlap is neither.
+    assert [flags for _segment, flags, _verdict in found] == [""] * 10 + ["OVERLAP", "", ""]
+    assert [verdict for _segment, _flags, verdict in found] == ["good"] * 10 + ["warn", "good", "good"]
+    # Segments are counted per run.
+    two_runs = file_rows([0.6, 300.0]) + file_rows([0.6], run="S", start=5.0)
+    assert [segment for segment, _flags, _verdict in timeline_rows(timeline_db(two_runs))] == [1, 1, 2, 1, 1]
+
+
+def test_a_short_file_inside_a_long_one_makes_no_gap():
+    """The gap is counted from the latest end of all files before."""
+    long_, inside, after = file_rows([-3000.0, 2400.0 + 0.6], fs_hz=5000.0)
+    inside.update(t_end=inside["t_start"] + 600.0)
+    found = rows(timeline_db([long_, inside, after]),
+                 "SELECT round(gap_before_s, 3), flags FROM file_timeline ORDER BY t_start")
+    assert found[1][1] == "OVERLAP" and found[1][0] == -3000.0
+    assert found[2][0] == pytest.approx(after["t_start"] - long_["t_end"], abs=1e-3)
+
+
+def test_gap_panels_quote_the_tolerance_of_the_view():
+    """The number is in view file_timeline. The dashed line of 'Gap before
+    each file' and two descriptions repeat it."""
+    (tolerance,) = [float(n) for n in re.findall(r"gap_before_s > ([\d.]+)", view_select("file_timeline"))]
+    assert 3.0 < tolerance  # longer than an ordinary file change; see the test above
+    gaps = find_panel("timeline", "Gap before each file")
+    defaults = gaps["fieldConfig"]["defaults"]
+    assert defaults["thresholds"]["steps"][-1]["value"] == tolerance
+    assert defaults["custom"]["thresholdsStyle"]["mode"] == "dashed"
+    assert f"The dashed line is {tolerance:g} s" in gaps["description"]
+    assert "usually takes about a second" in gaps["description"]
+    assert f"gaps of at most {tolerance:g} s" in find_panel("timeline", "Continuous segments")["description"]
+    # OVERLAP has a limit of its own, which three descriptions quote.
+    (overlap,) = set(re.findall(r"gap_before_s < -([\d.]+)", view_select("file_timeline")))
+    for dashboard, title in (("overview", "Latest files"), ("timeline", "Files per flag"),
+                             ("timeline", "Continuous segments")):
+        assert f"more than {float(overlap):g} s" in find_panel(dashboard, title)["description"], title
+
+
+def test_usual_length_and_rate_are_those_of_all_files_of_the_run():
+    """A file is warn as soon as one tracked line is weak, and that limit is
+    provisional, so a run can have few good files or none. Taken from the
+    good files only, the reference is then missing and no file gets a flag,
+    or, with only an odd file good, the odd one is the norm."""
+    normal = file_rows([1.0] * 4, quality="warn")
+    (odd,) = file_rows([], fs_hz=5000.0, start=normal[-1]["t_end"] + 1.0, quality="warn", n_samples=327_500)
+    expected = [(1, "", "warn")] * 5 + [(1, "DUR!= FS!=", "warn")]
+
+    con = timeline_db(normal + [odd])
+    assert rows(con, "SELECT n_samples_mode, fs_mode FROM run_reference") == [(30_005_000, 50000.0)]
+    assert timeline_rows(con) == expected
+
+    con = timeline_db(normal + [{**odd, "quality": "good"}])
+    assert rows(con, "SELECT n_samples_mode, fs_mode FROM run_reference") == [(30_005_000, 50000.0)]
+    assert timeline_rows(con) == expected
+
+
+def test_rms_and_adc_step_are_compared_with_the_files_that_are_not_bad():
+    """Over good files only, a run of warn files would never get RMS_OUTLIER
+    or ADC_STEP. A bad file must stay out: a constant signal has an RMS and
+    no ADC step, and neither says anything about the run."""
+    files = (file_rows([1.0] * 3, quality="warn")
+             + file_rows([], start=3000.0, quality="warn", rms=1.0)             # six times the usual RMS
+             + file_rows([], start=4000.0, quality="warn", adc_step=40 / 65536)  # another ADC range
+             + file_rows([1.0] * 3, start=5000.0, quality="bad", rms=1.25, adc_step=None))
+    con = timeline_db(files)
+    ((n_files, rms_ref, adc_step_ref),) = rows(con, "SELECT n_files, rms_ref, adc_step_ref FROM run_reference")
+    assert (n_files, rms_ref, adc_step_ref) == (6, 0.16, 20 / 65536)
+    # With the four bad files the median RMS would be 0.58, and 1.0 no outlier.
+    assert [(flags, verdict) for _segment, flags, verdict in timeline_rows(con)] == (
+        [("", "warn")] * 4 + [("RMS_OUTLIER", "warn"), ("ADC_STEP", "warn")] + [("RMS_OUTLIER", "bad")] * 4)
+
+    # A run with nothing but bad files has no reference; its files are bad anyway.
+    con = timeline_db(file_rows([1.0] * 2, quality="bad", rms=1.25, adc_step=None))
+    assert rows(con, "SELECT n_files, rms_ref, adc_step_ref FROM run_reference") == [(0, None, None)]
+    assert [(flags, verdict) for _segment, flags, verdict in timeline_rows(con)] == [("", "bad")] * 3
+
+
+def test_flag_descriptions_say_what_a_file_is_compared_with():
+    """A flag turns a good file into warn, so the two panels that show flags
+    must say what a file was compared with: all files of its run for length
+    and rate, those that are not bad for RMS and ADC step."""
+    reference = view_select("run_reference")
+    assert "WHERE t_start IS NOT NULL" in reference and reference.count("quality IN ('good', 'warn')") == 5
+    for dashboard, title in (("overview", "Latest files"), ("timeline", "Files per flag")):
+        description = find_panel(dashboard, title)["description"]
+        for flag in ("DUR!=", "FS!=", "OVERLAP", "RMS_OUTLIER", "ADC_STEP"):
+            assert flag in description, (title, flag)
+        assert "most common" in description and "median" in description and "not bad" in description, title
+    # What follows from "most common" in a run that changed its sample rate.
+    assert "two sample rates" in find_panel("overview", "Latest files")["description"]
+
+
+def daily(con: sqlite3.Connection, run: str = "R") -> dict[int, tuple]:
+    """View livetime_daily for one run: {day number: (n_files, live_s, good_live_s)}."""
+    return {int(day // DAY_S): (n_files, live_s, good_live_s) for day, n_files, live_s, good_live_s in rows(
+        con, f"SELECT day, n_files, live_s, good_live_s FROM livetime_daily WHERE run = '{run}' ORDER BY day")}
+
+
+def test_daily_live_time_of_a_run_without_pauses_is_just_under_24_hours():
+    """A 5 kHz file is 6000.1 s long and the next starts 0.6 s later, so 14 or
+    15 files start in a UTC day. With every file counted whole for the day it
+    starts in, the days of such a run read 23.3 and 25.0 hours in turn: 40
+    minutes of dead time that did not happen on one day, and more than a day
+    on the next. The view therefore splits a file at midnight."""
+    files = file_rows([0.6] * 60, fs_hz=5000.0, start=2.5 * HOUR)  # 02:30 on day 0 to 08:11 on day 4
+    for file in files:
+        if file["t_start"] < 2 * DAY_S < file["t_end"]:
+            file["quality"] = "warn"  # the file that runs over the second midnight
+            (before, after) = (2 * DAY_S - file["t_start"], file["t_end"] - 2 * DAY_S)
+    days = daily(timeline_db(files, days=6))
+    assert sorted(days) == [0, 1, 2, 3, 4]
+
+    for day in (1, 2, 3):  # the days the run covers from midnight to midnight
+        n_files, live_s, _good = days[day]
+        assert n_files in (14, 15)
+        assert DAY_S - 10 < live_s <= DAY_S, day  # all but 14 or 15 file changes of 0.6 s
+    assert days[0][1] == pytest.approx(21.5 * HOUR, abs=10)  # from 02:30 on
+    # Nothing is lost and nothing counted twice.
+    assert sum(n_files for n_files, _live, _good in days.values()) == len(files)
+    assert sum(live for _n, live, _good in days.values()) == pytest.approx(len(files) * FILE_S[5000.0])
+    # The file that is not good is missing from both days it lies in, each with its part.
+    assert before > 60 and after > 60
+    assert days[1][1] - days[1][2] == pytest.approx(before)
+    assert days[2][1] - days[2][2] == pytest.approx(after)
+    assert days[3][1] == days[3][2]
+
+    # The y axis of the panel ends at 24 hours; no day can be above it.
+    assert find_panel("timeline", "Daily live time")["fieldConfig"]["defaults"]["max"] == 24
+
+
+def test_daily_live_time_at_the_edges_of_a_day():
+    """A file that ends exactly at midnight must not leave an empty row for
+    the next day, and one that starts at midnight belongs to the new day."""
+    one_file = {"quality": "good", "fs_hz": 5000.0, "n_samples": 1}
+    files = [
+        {**one_file, "run": "ends_at_midnight", "t_start": DAY_S - 600.0, "t_end": DAY_S},
+        {**one_file, "run": "starts_at_midnight", "t_start": DAY_S, "t_end": DAY_S + 600.0},
+        {**one_file, "run": "three_days", "t_start": DAY_S - 600.0, "t_end": 3 * DAY_S + 600.0},
+    ]
+    con = timeline_db(files, days=6)
+    assert daily(con, "ends_at_midnight") == {0: (1, 600.0, 600.0)}  # and no empty row for day 1
+    assert daily(con, "starts_at_midnight") == {1: (1, 600.0, 600.0)}
+    # No file of this experiment is that long; the view still gives each day its own seconds.
+    assert daily(con, "three_days") == {0: (1, 600.0, 600.0), 1: (0, DAY_S, DAY_S), 2: (0, DAY_S, DAY_S),
+                                        3: (0, 600.0, 600.0)}
+
+
+
+# --- times, sample rates, settings ----------------------------------------------------
+
+
+TABLES = [(name, panel) for name, panel in PANELS if panel["type"] == "table"]
+TABLE_IDS = [f"{name}/{panel['title']}" for name, panel in TABLES]
+
+
+def plain_time_columns(raw_sql: str) -> list[str]:
+    """Output columns of a query that are a timestamptz column as it is."""
+    found = []
+    for res in parsed(raw_sql).targetList:
+        val = res.val
+        while isinstance(val, ast.TypeCast):
+            val = val.arg
+        if isinstance(val, ast.ColumnRef) and val.fields[-1].sval in TIMESTAMP_COLUMNS:
+            found.append(res.name or val.fields[-1].sval)
+    return found
+
+
+@pytest.mark.parametrize(("name", "panel"), TABLES, ids=TABLE_IDS)
+def test_tables_show_times_as_central_european_text(name, panel):
+    """A timestamptz in a table cell is shown in the browser's zone, without
+    saying which. Tables show times as text with zone and offset instead."""
+    raw = panel["targets"][0]["rawSql"]
+    assert plain_time_columns(raw) == []
+    for match in LOCAL_TIME.finditer(raw):
+        assert match.group(0) == build.local_time(match.group(1))
+        assert "Central European time" in panel["description"]
+
+
+def test_local_time_names_zone_and_offset():
+    text = build.local_time("t")
+    assert f"t AT TIME ZONE '{build.DISPLAY_TIMEZONE}'" in text
+    assert "'YYYY-MM-DD HH24:MI:SS'" in text
+    assert "' CET (UTC+01:00)'" in text and "' CEST (UTC+02:00)'" in text
+    assert LOCAL_TIME.fullmatch(text)
+    sqlcheck.check_query(sqlcheck.Query("test", f"SELECT {text} FROM heartbeat"), sqlcheck.schema_relations())
+
+
+def test_daily_live_time_says_its_days_are_utc_days():
+    description = find_panel("timeline", "Daily live time")["description"]
+    assert "UTC midnight" in description and "Central European time" in description
+
+
+@pytest.mark.parametrize(("dashboard", "title"), [
+    ("overview", "Latest files"), ("overview", "Failed checks"),
+    ("storage", "Skipped and failed compressions")])
+def test_per_file_tables_show_the_sample_rate(dashboard, title):
+    assert "fs_hz" in output_columns(parsed(panel_sql(dashboard, title)), SCHEMA)
+    assert override_value(dashboard, title, "fs_hz", "unit") == "hertz"  # 5 kHz, 50 kHz
+
+
+def test_sample_rate_tile_shows_the_usual_rate_of_the_newest_run():
+    con = stand_in()
+    files = [("R/a.tdms", "R", 5000.0, ago(hours=5)), ("R/b.tdms", "R", 50000.0, ago(hours=4)),
+             ("R/c.tdms", "R", 5000.0, ago(hours=3)), ("S/d.tdms", "S", 50000.0, ago(hours=30))]
+    con.executemany("INSERT INTO files (path, run, fs_hz, t_start) VALUES (?, ?, ?, ?)", files)
+    con.execute("INSERT INTO run_reference (run, fs_mode) VALUES ('R', 5000.0), ('S', 50000.0)")
+    sql = as_grafana_sends_it(panel_sql("overview", "Sample rate"), *DAY, run=["R", "S"])
+    sql = sql.replace("round(", "(")  # SQLite rounds to an integer as well, but returns a float
+    assert rows(con, sql) == [(5000.0, 1)]
+    assert override_value("overview", "Sample rate", "sample rate", "unit") == "hertz"
+    # S has no file in the time range.
+    assert rows(con, as_grafana_sends_it(panel_sql("overview", "Sample rate"), *DAY, run=["S"])) == []
+
+
+def test_detected_lines_panel():
+    panel = find_panel("signal", "Detected lines")
+    raw = panel["targets"][0]["rawSql"]
+    assert "detected_lines" in raw and output_columns(parsed(raw), SCHEMA) == ["time", "metric", "f_hz"]
+    assert panel["fieldConfig"]["defaults"]["unit"] == "hertz"
+    # One series per rank, also when metrics.detect_lines is 100 or more.
+    con = stand_in()
+    con.execute("INSERT INTO files (path, run, t_start) VALUES ('R/a.tdms', 'R', ?)", (ago(hours=2),))
+    ranks = [1, 2, 10, 99, 100, 101, 1000]
+    con.executemany("INSERT INTO detected_lines (path, rank, f_hz) VALUES ('R/a.tdms', ?, ?)",
+                    [(rank, float(rank)) for rank in ranks])
+    found = rows(con, as_grafana_sends_it(raw, *DAY, run=["R"]))
+    assert {f_hz: metric for _time, metric, f_hz in found} == {
+        1.0: "rank 01", 2.0: "rank 02", 10.0: "rank 10", 99.0: "rank 99",
+        100.0: "rank 100", 101.0: "rank 101", 1000.0: "rank 1000"}
+
+
+# --- the forms -----------------------------------------------------------------------
+# Two Business Forms panels write to the database. Their requests are SQL on
+# the datasource poldq-settings (role poldq_settings: it may change
+# mode_settings and add or move a levitation); sqlcheck checks the writes
+# separately.
+
+FORM_QUERIES = [q for path in ALL_FILES for q in sqlcheck.find_queries(path) if q.kind != sqlcheck.SELECT]
+
+
+def the_form(title: str = "Edit mode settings") -> dict:
+    assert [(name, panel["title"]) for name, panel in FORM_PANELS] == [
+        ("signal", "Edit mode settings"), ("signal", "Begin a levitation")]
+    return next(panel for _, panel in FORM_PANELS if panel["title"] == title)
+
+
+def payload_keys(code: str) -> set[str]:
+    """The keys of the object a getPayload function returns."""
+    (body,) = re.findall(r"return \{(.*?)\};?\s*$", code, re.DOTALL)
+    return (set(re.findall(r"^\s*(\w+)[:,]", body, re.MULTILINE))
+            | {key.strip() for key in body.split(",") if re.fullmatch(r"\s*\w+\s*", key)})
+
+
+@pytest.mark.parametrize("title", ["Edit mode settings", "Begin a levitation"])
+def test_form_panel_names(title):
+    form = the_form(title)
+    assert form["type"] == "volkovlabs-form-panel" and form["pluginVersion"] == build.FORM_PANEL_VERSION
+    settings = {"type": "grafana-postgresql-datasource", "uid": "poldq-settings"}
+    assert build.SETTINGS_DATASOURCE == settings
+    assert form["datasource"] == settings
+    assert [t["datasource"] for t in form["targets"]] == [settings]
+    for request in ("initial", "update"):
+        options = form["options"][request]
+        assert options["method"] == "datasource" and options["datasource"] == "poldq-settings"
+        assert options["payload"]["datasource"] == settings and options["payload"]["format"] == "table"
+    assert form["options"]["sync"] is False  # a refresh must not overwrite what is typed
+
+
+def test_form_queries_pass_sqlcheck():
+    kinds = sorted(q.kind for q in FORM_QUERIES)
+    assert kinds == [sqlcheck.FORM_READ] * 2 + [sqlcheck.FORM_UPDATE] * 2
+    for query in FORM_QUERIES:
+        sqlcheck.check_query(query, sqlcheck.schema_relations())
+    # The panel's own query (the choices of the mode) is an ordinary SELECT.
+    (own,) = [q for q in sqlcheck.find_queries(DASHBOARD_DIR / "signal.json")
+              if q.source.endswith("/Edit mode settings/A") and q.kind == sqlcheck.SELECT]
+    assert "mode_settings" in own.raw
+
+
+def test_form_update_sets_what_the_spec_says():
+    form = the_form()
+    raw = form["options"]["update"]["payload"]["rawSql"]
+    update = pglast.parse_sql(sqlcheck.substitute(
+        sqlcheck._PAYLOAD.sub("NULL", raw).replace(sqlcheck.USER_LOGIN, "'u'")))[0].stmt
+    assert update.relation.relname == "mode_settings"
+    assert {t.name for t in update.targetList} == set(sqlcheck.FORM_UPDATE_COLUMNS)
+    assert sqlcheck.FORM_UPDATE_COLUMNS < set(SCHEMA["mode_settings"])
+    assert "updated_at = now()" in raw
+    assert f"updated_by = {sqlcheck.USER_LOGIN}" in raw
+    # Empty f0 gives NULL and hands the mode back to the worker.
+    assert "source = CASE WHEN ${payload.f0_hz} IS NULL THEN 'auto' ELSE 'manual' END" in raw
+    assert "WHERE levitation = ${payload.levitation} AND name = ${payload.name}" in raw
+    description = form["description"]
+    assert "empty the f0 field" in description
+    # Every ${payload.x} of both requests is a key the request's getPayload returns.
+    for request in ("initial", "update"):
+        options = form["options"][request]
+        used = set(re.findall(r"\$\{payload\.(\w+)\}", options["payload"]["rawSql"]))
+        assert used and used <= payload_keys(options["getPayload"]), request
+
+
+def test_form_elements_match_the_columns():
+    form = the_form()
+    elements = form["options"]["elements"]
+    ids = [e["id"] for e in elements]
+    assert ids == ["key", "f0_hz", "half_width_hz", "check_snr", "conv_per_v", "modal_mass", "q"]
+    assert len({e["uid"] for e in elements}) == len(elements)
+    read = form["options"]["initial"]["payload"]["rawSql"]
+    columns = output_columns(parsed(sqlcheck._PAYLOAD.sub("NULL", read)), SCHEMA)
+    for element in elements:
+        if "fieldName" in element:
+            assert element["fieldName"] == element["id"] and element["id"] in columns
+    # A number element turns an empty input into 0; these must be able to be empty.
+    kinds = {e["id"]: e["type"] for e in elements}
+    assert kinds["f0_hz"] == kinds["conv_per_v"] == kinds["modal_mass"] == kinds["q"] == "string"
+    (name,) = [e for e in elements if e["id"] == "key"]
+    assert name["optionsSource"] == "Query" and name["queryOptions"]["source"] == form["targets"][0]["refId"]
+    # The form code goes through Grafana's variable interpolation: no $name in it.
+    for code in (form["options"]["initial"]["getPayload"], form["options"]["update"]["getPayload"],
+                 form["options"]["update"]["code"], form["options"]["elementValueChanged"]):
+        assert not re.search(r"\$\w|\$\{|\[\[", code), code
+
+
+def run_payload(code: str, **values) -> dict:
+    """What a getPayload function returns for these form values, run by node."""
+    script = (f"const elements = {json.dumps([{'id': k, 'value': v} for k, v in values.items()])};\n"
+              "const context = { panel: { elements } };\n"
+              f"console.log(JSON.stringify((function () {{\n{code}\n}})()));")
+    done = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def node_is_new_enough() -> bool:
+    """The forms use "??", which a browser has had since 2020 and node since version 14."""
+    return shutil.which("node") is not None and subprocess.run(
+        ["node", "-e", "null ?? 1"], capture_output=True, timeout=60).returncode == 0
+
+
+@pytest.mark.skipif(not node_is_new_enough(), reason="no node 14 or later")
+def test_the_forms_turn_what_is_typed_into_sql_literals():
+    """The values are pasted into the SQL as they are: whatever is typed must
+    come out as a literal of ours, NULL, or a text PostgreSQL refuses."""
+    mode = the_form()["options"]["update"]["getPayload"]
+    typed = {"key": "L-2/mode1", "f0_hz": " 41.3125 ", "half_width_hz": 0.5, "check_snr": True,
+             "conv_per_v": "1e-7", "modal_mass": "", "q": "1e6"}
+    assert run_payload(mode, **typed) == {
+        "levitation": "'L-2'", "name": "'mode1'", "f0_hz": "41.3125", "half_width_hz": "0.5",
+        "check_snr": "true", "conv_per_v": "1e-7", "modal_mass": "NULL", "q": "1000000"}
+    for bad in ("mode1", "a/b/c", "x'/y", "", None):
+        got = run_payload(mode, **{**typed, "key": bad})
+        assert got["levitation"] == got["name"] == "NULL"
+    for bad in ("1; DROP TABLE files", "-3", "NaN", "'"):
+        got = run_payload(mode, **{**typed, "f0_hz": bad, "conv_per_v": bad, "q": bad})
+        assert got["f0_hz"] == "'f0 must be empty or a positive number'"
+        assert got["conv_per_v"] == "'calibration must be empty or a positive number'"
+        assert got["q"] == "'Q must be empty or a positive number'"
+    begin = the_form("Begin a levitation")["options"]["update"]["getPayload"]
+    assert run_payload(begin, name=" L-3 ", since="2030-03-10 14:00") == {
+        "name": "'L-3'", "since": f"'2030-03-10 14:00 {build.DISPLAY_TIMEZONE}'"}
+    got = run_payload(begin, name="L'3", since="tomorrow'")
+    assert got == {"name": "''", "since": "'the time must look like 2030-03-10 14:00'"}
+    assert run_payload(begin, name="default", since="2030-03-10 14:00")["name"] == "''"     # cannot move
+
+
+def test_mode_settings_table():
+    raw = panel_sql("signal", "Mode settings")
+    assert output_columns(parsed(raw), SCHEMA) == [
+        "levitation", "since", "name", "f0_hz", "half_width_hz", "check_snr", "conv_per_v", "modal_mass", "q",
+        "source", "updated_by"]
+    assert find_panel("signal", "Mode settings")["datasource"] == build.DATASOURCE
+
+
+# --- with a real database ------------------------------------------------------------
+
+
+@pytest.mark.skipif(not os.environ.get("POLDQ_TEST_DSN"), reason="POLDQ_TEST_DSN is not set")
+def test_queries_give_the_right_numbers_on_postgresql():
+    """The queries SQLite can only imitate above, on PostgreSQL with a few rows.
+
+    Everything happens in a schema of its own and in one transaction that is
+    rolled back, so nothing is left behind, also in a database that is in use.
+    The role needs the right to create a schema.
+    """
+    import psycopg
+
+    def add_file(conn, name: str, t_start: str, t_end: str, quality: str, checked: str) -> None:
+        """One row of table files. The three times are SQL expressions."""
+        conn.execute(
+            "INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, duration_s,"
+            " quality, processed_at, worker_version)"
+            f" VALUES ('RunT/{name}', 'RunT', '{name}', 1, now(), {t_start}, {t_end},"
+            f" extract(epoch FROM ({t_end})::timestamptz - ({t_start})::timestamptz),"
+            f" '{quality}', {checked}, 'test')")
+
+    def live_time(conn, time_from: str, time_to: str) -> tuple:
+        raw = panel_sql("overview", "Live-time fraction")
+        return conn.execute(as_grafana_sends_it(raw, time_from, time_to, run=["RunT"])).fetchone()
+
+    def number(conn, sql: str) -> float:
+        """The value an alert query gives: its second column, after "time"."""
+        return conn.execute(sql).fetchone()[1]
+
+    schema = f"poldq_test_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(os.environ["POLDQ_TEST_DSN"]) as conn:  # not autocommit: one transaction
+        try:
+            conn.execute(f"CREATE SCHEMA {schema}")
+            conn.execute(f"SET LOCAL search_path TO {schema}")
+            conn.execute((PROJECT / "src" / "poldq" / "schema.sql").read_text())
+
+            # Times as text in Central European time, whatever the session's zone.
+            conn.execute("SET LOCAL TimeZone = 'America/New_York'")
+            for utc, shown in (("2026-12-15T12:05:00Z", "2026-12-15 13:05:00 CET (UTC+01:00)"),
+                               ("2026-07-01T12:00:00Z", "2026-07-01 14:00:00 CEST (UTC+02:00)")):
+                text = build.local_time(f"'{utc}'::timestamptz")
+                assert conn.execute(f"SELECT {text}").fetchone()[0] == shown
+            conn.execute("SET LOCAL TimeZone = 'UTC'")
+
+            # The form's update, on a row of mode_settings.
+            conn.execute("INSERT INTO mode_settings (name, f0_hz, source) VALUES ('mode9', 41.3125, 'auto')")
+            update = the_form()["options"]["update"]["payload"]["rawSql"]
+            for key, value in {"levitation": "'default'", "name": "'mode9'", "f0_hz": "52.5",
+                               "half_width_hz": "0.25", "check_snr": "true", "conv_per_v": "1e-7",
+                               "modal_mass": "NULL", "q": "1000000"}.items():
+                update = update.replace("${payload.%s}" % key, value)
+            update = update.replace(sqlcheck.USER_LOGIN, "'alice'")
+            assert conn.execute(update).fetchall() == [("mode9",)]
+            assert conn.execute("SELECT f0_hz, half_width_hz, check_snr, q, source, updated_by"
+                                " FROM mode_settings WHERE name = 'mode9'").fetchone() == (
+                52.5, 0.25, True, 1e6, "manual", "alice")
+            cleared = update.replace("52.5", "NULL")
+            conn.execute(cleared)
+            assert conn.execute("SELECT f0_hz, source FROM mode_settings WHERE name = 'mode9'").fetchone() == (
+                None, "auto")
+
+            # The other form: the time is read in the zone the dashboards show.
+            begin = the_form("Begin a levitation")["options"]["update"]["payload"]["rawSql"]
+            for key, value in {"name": "'L2'", "since": f"'2030-03-10 14:00 {build.DISPLAY_TIMEZONE}'"}.items():
+                begin = begin.replace("${payload.%s}" % key, value)
+            begin = begin.replace(sqlcheck.USER_LOGIN, "'alice'")
+            assert conn.execute(begin).fetchall() == [("L2",)]
+            assert conn.execute(begin.replace("14:00", "15:00")).fetchall() == [("L2",)]      # moved, not doubled
+            assert conn.execute("SELECT name FROM levitations WHERE since = '2030-03-10T14:00:00Z'").fetchall() == [
+                ("L2",)]
+
+            # 25 Nov: data from 23:00 the evening before to 12:00, a 2 hour pause,
+            # data from 14:00 to 20:00. Nothing later has been processed.
+            add_file(conn, "a.tdms", "'2026-11-24T23:00:00Z'", "'2026-11-25T06:00:00Z'", "good", "now()")
+            add_file(conn, "b.tdms", "'2026-11-25T06:00:00Z'", "'2026-11-25T12:00:00Z'", "good", "now()")
+            add_file(conn, "c.tdms", "'2026-11-25T14:00:00Z'", "'2026-11-25T20:00:00Z'", "good", "now()")
+            # 18 hours of data in the 20 hours from the range start to the newest data.
+            assert live_time(conn, "2026-11-25T00:00:00Z", "2026-11-26T00:00:00Z") == pytest.approx((0.9, 0.9))
+            # The newest data ends exactly where the range starts: no number, and
+            # above all no "division by zero".
+            assert live_time(conn, "2026-11-25T20:00:00Z", "2026-11-26T20:00:00Z") == (None, None)
+
+            # Daily live time: days are UTC days whatever the session's time
+            # zone is. In Tokyo's days all three files would fall into one.
+            conn.execute("SET LOCAL TimeZone = 'Asia/Tokyo'")
+            raw = panel_sql("timeline", "Daily live time")
+            bars = conn.execute(as_grafana_sends_it(
+                raw, "2026-11-25T03:00:00Z", "2026-11-26T03:00:00Z", run=["RunT"])).fetchall()
+            midnight = datetime(2026, 11, 25, tzinfo=timezone.utc).timestamp()
+            # The 6 hours of a after midnight, then b and c. The hour of a
+            # before midnight belongs to the 24th, outside the time range.
+            assert [tuple(float(x) for x in bar) for bar in bars] == [(midnight, 18.0, 0.0)]
+            conn.execute("SET LOCAL TimeZone = 'UTC'")
+
+            # The heartbeat alert and the Worker tiles: no heartbeat, a fresh
+            # one, and a fresh one after a failed pass.
+            heartbeat_sql = alert_rule("poldq-heartbeat")["data"][0]["model"]["rawSql"]
+            limit = fires_above("poldq-heartbeat")
+            assert number(conn, heartbeat_sql) > limit
+            conn.execute("INSERT INTO heartbeat (worker, at, version)"
+                         " VALUES ('poldq', now() - interval '2 minutes', 'test')")
+            assert number(conn, heartbeat_sql) == pytest.approx(120)
+            conn.execute("UPDATE heartbeat SET ok = false")
+            assert number(conn, heartbeat_sql) > limit
+            assert conn.execute(panel_sql("overview", "Worker")).fetchone() == (pytest.approx(120), 0.0, None)
+
+            # The bad-file alert. Times are relative to now() of this transaction.
+            add_file(conn, "late.tdms", "now() - interval '10 hours'", "now() - interval '8 hours'",
+                     "bad", "now() - interval '5 minutes'")  # counts
+            add_file(conn, "known.tdms", "now() - interval '12 hours'", "now() - interval '10 hours'",
+                     "bad", "now() - interval '6 hours'")  # reported 6 hours ago
+            add_file(conn, "old_run.tdms", "now() - interval '31 days'", "now() - interval '30 days'",
+                     "bad", "now() - interval '5 minutes'")  # re-processed
+            add_file(conn, "garbage.tdms", "NULL", "NULL", "bad", "now() - interval '5 minutes'")  # counts
+            raw = alert_rule("poldq-bad-file")["data"][0]["model"]["rawSql"]
+            sql = re.sub(r"\$__timeFilter\(([\w.]+)\)", r"\1 BETWEEN now() - interval '2 hours' AND now()", raw)
+            assert "$" not in sql
+            assert number(conn, sql) == 2
+            # A good file whose FLAC copy failed counts as well. late.tdms is
+            # bad and not copied: still one file.
+            add_file(conn, "not_copied.tdms", "now() - interval '3 hours'", "now() - interval '2 hours'",
+                     "good", "now() - interval '5 minutes'")
+            conn.execute("INSERT INTO compression (path, status, reason) VALUES"
+                         " ('RunT/not_copied.tdms', 'failed', 'OSError: [Errno 28] No space left on device'),"
+                         " ('RunT/late.tdms', 'failed', 'OSError: [Errno 28] No space left on device')")
+            assert number(conn, sql) == 3
+            # A copy refused 20 hours ago and not tried since (output disk
+            # nearly full) still counts; a bad file checked that long ago does not.
+            add_file(conn, "waiting.tdms", "now() - interval '22 hours'", "now() - interval '21 hours'",
+                     "good", "now() - interval '20 hours'")
+            conn.execute("INSERT INTO compression (path, status, reason) VALUES"
+                         " ('RunT/waiting.tdms', 'failed', 'output disk nearly full: 1 bytes free,"
+                         " compression.min_free_bytes is 2')")
+            assert number(conn, sql) == 4
+        finally:
+            conn.rollback()
+
+
+@pytest.mark.skipif(not os.environ.get("POLDQ_TEST_DSN"), reason="POLDQ_TEST_DSN is not set")
+def test_readout_and_band_panels_on_postgresql():
+    """The readout timeline (worst state per time bucket), the band plots
+    (one series per band, named so that the text order is the frequency
+    order), the wall's table (mean and median temperature) and rule
+    poldq-readout, on PostgreSQL, in a schema of its own that is rolled back.
+
+    Only run RunB has band_power rows, so the rule of view readout_state on
+    the low bands decides nothing for the other runs."""
+    import psycopg
+
+    def at(minute: float, hour: int = 12) -> datetime:
+        return datetime(2026, 11, 25, hour, 0, tzinfo=timezone.utc) + timedelta(minutes=minute)
+
+    def bucketed(raw: str, interval: str, time_from: datetime, time_to: datetime, **variables) -> str:
+        """$__timeGroup(x, $__interval, ...) with the interval Grafana would choose."""
+        raw = raw.replace("$__interval", f"'{interval}'")
+        return as_grafana_sends_it(raw, time_from.isoformat(), time_to.isoformat(), **variables)
+
+    schema = f"poldq_test_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(os.environ["POLDQ_TEST_DSN"]) as conn:  # not autocommit: one transaction
+        try:
+            conn.execute(f"CREATE SCHEMA {schema}")
+            conn.execute(f"SET LOCAL search_path TO {schema}")
+            conn.execute((PROJECT / "src" / "poldq" / "schema.sql").read_text())
+            conn.execute("SET LOCAL TimeZone = 'UTC'")
+
+            def add_file(path: str, t_start, t_end, checked: str = "now()") -> None:
+                conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end,"
+                             f" processed_at, worker_version) VALUES (%s, %s, %s, 1, now(), %s, %s, {checked}, 'test')",
+                             (path, path.split("/")[0], path.split("/")[1], t_start, t_end))
+
+            def add_chunk(path: str, t, *, rms=1.0, n_jumps=0, flat_s=0.001, pt_power_v2=None) -> None:
+                conn.execute("INSERT INTO chunks (path, t, rms, n_jumps, flat_s, pt_power_v2)"
+                             " VALUES (%s, %s, %s, %s, %s, %s)", (path, t, rms, n_jumps, flat_s, pt_power_v2))
+
+            # The readout timeline over 12:00 to 13:00, in buckets of 5 minutes.
+            jump, flat, many = {"n_jumps": 2}, {"flat_s": 0.2}, {"n_jumps": build.OUT_OF_LOCK_JUMPS + 2}
+            add_file("RunT/a.tdms", at(-10), at(30))  # runs into the range
+            for minute, state in [(-2, flat),  # before the range
+                                  (0, {}), (1, {}), (2, jump), (3, {}),  # one jump: the bucket is 'jump'
+                                  (5, {}), (6, flat),
+                                  (10, {"n_jumps": None}), (11, {}),  # stored before 0.3.0
+                                  (15, {"rms": None}), (16, jump),  # NaN in the chunk
+                                  (20, {}),
+                                  (25, many)]:
+                add_chunk("RunT/a.tdms", at(minute), **state)
+            add_file("RunT/b.tdms", at(40), at(50))
+            add_chunk("RunT/b.tdms", at(40))
+            add_file("RunU/other_run.tdms", at(20), at(25))
+            add_chunk("RunU/other_run.tdms", at(20), **flat)
+            add_file("RunT/later.tdms", at(30, hour=13), at(40, hour=13))
+            add_chunk("RunT/later.tdms", at(30, hour=13), **flat)
+
+            raw = panel_sql("modes", "SQUID readout (inferred)")
+            number = {state: n for n, (state, _text, _color) in enumerate(build.READOUT_STATES, 1)}
+            bars = conn.execute(bucketed(raw, "5m", at(0), at(60), run=["RunT"])).fetchall()
+            assert [(float(t), state) for t, state in bars] == [
+                (at(minute).timestamp(), number[state]) for minute, state in [
+                    (0, "jump"), (5, "out of lock"), (10, "unknown"), (15, "jump"), (20, "in lock"),
+                    (25, "out of lock"), (40, "in lock")]]
+            # The bucket over a day: about 2 px of the wall's strip.
+            panel = find_panel("modes", "SQUID readout (inferred)")
+            assert grafana_interval_ms(86400e3, panel["maxDataPoints"], interval_ms(panel["interval"])) == 300e3
+
+            # The bands, and the lines of the pulse-tube cooler, of run RunB.
+            add_file("RunB/bands.tdms", at(0), at(10))
+            bands = [(8.0, 15.0), (0.5, 1.0), (1.0, 2.0)]
+            for minute, pt_power_v2, scale in [(0, 4e-6, 1.0), (1, None, 9.0), (5, 1e-6, 1.0)]:
+                add_chunk("RunB/bands.tdms", at(minute), rms=0.01, pt_power_v2=pt_power_v2)
+                for f_lo, f_hi in bands:
+                    conn.execute("INSERT INTO band_power (path, t, f_lo, f_hi, power_v2) VALUES (%s, %s, %s, %s, %s)",
+                                 ("RunB/bands.tdms", at(minute), f_lo, f_hi, scale * f_lo * 1e-6))
+            for dashboard, title, root in [("modes", "Mass-spring bands (rms in each band, volts)", True),
+                                           ("signal", "Band power", False)]:
+                raw = panel_sql(dashboard, title)
+                got = conn.execute(bucketed(raw, "5m", at(0), at(60), run=["RunB"])).fetchall()
+                series = {(float(t), name): value for t, name, value in got}
+                names = sorted({name for _t, name in series})
+                # Grafana orders the series by name: the bands by frequency, then the cooler.
+                assert names == ["   0.50 to 1.00 Hz", "   1.00 to 2.00 Hz", "   8.00 to 15.00 Hz",
+                                 build.PULSE_TUBE_SERIES]
+                first, second = at(0).timestamp(), at(5).timestamp()
+                power = {(first, "   0.50 to 1.00 Hz"): (0.5e-6 + 4.5e-6) / 2,
+                         (first, build.PULSE_TUBE_SERIES): 4e-6,  # the chunk without a value adds none
+                         (second, "   8.00 to 15.00 Hz"): 8e-6,
+                         (second, build.PULSE_TUBE_SERIES): 1e-6}
+                for key, value in power.items():
+                    assert series[key] == pytest.approx(math.sqrt(value) if root else value), (title, key)
+
+            # The table of the wall: mean and median temperature per mode.
+            conn.execute("INSERT INTO mode_settings (name, f0_hz, conv_per_v, modal_mass, q) VALUES"
+                         " ('mA', 50.0, 1e-6, 1e-3, 1e6), ('mB', 80.0, NULL, NULL, NULL)")
+            add_file("RunM/m.tdms", at(0), at(10))
+            powers = [1e-12, 2e-12, 30e-12]  # one excursion makes most of the mean
+            for minute, line_power_v2 in enumerate(powers):
+                for mode, freq_hz in (("mA", 50.0), ("mB", 80.0)):
+                    conn.execute("INSERT INTO modes (path, t, mode, freq_hz, noise_v2_hz, snr_db, line_power_v2,"
+                                 " drive_v2_per_s, step_noise_v2_per_s)"
+                                 " VALUES (%s, %s, %s, %s, 1e-10, 20.0, %s, %s, %s)",
+                                 ("RunM/m.tdms", at(minute), mode, freq_hz, line_power_v2,
+                                  *((None, None) if minute == 0 else (4e-16, 1e-16))))
+            conn.execute("UPDATE files SET levitation = 'default' WHERE path = 'RunM/m.tdms'")
+            raw = panel_sql("modes", "Modes over the time range")
+            table_ = conn.execute(as_grafana_sends_it(raw, at(0).isoformat(), at(60).isoformat(),
+                                                      run=["RunM"], mode=["mA", "mB"])).fetchall()
+            t_k = [1e-3 * (2 * math.pi * 50.0) ** 2 * 1e-12 * p / 1.380649e-23 for p in powers]
+            (label_a, f_a, rms_a, pm_a, mean_a, median_a, t_force_a, force_a, noise_a, snr_a, by_a), row_b = table_
+            assert (label_a, f_a, snr_a, by_a) == ("50.00 Hz (mA)", 50.0, 20.0, "auto")
+            assert rms_a == pytest.approx(math.sqrt(sum(powers) / 3)) and pm_a == pytest.approx(1e12 * 1e-6 * rms_a)
+            # S_F = 4 M x power into the mode: the median of the steps with their
+            # noise part over ln 2, less the mean noise part
+            power_in = 1e-3 * (2 * math.pi * 50.0) ** 2 * 1e-12 * ((4e-16 + 1e-16) / math.log(2) - 1e-16)
+            assert force_a == pytest.approx(1e18 * math.sqrt(4 * 1e-3 * power_in))
+            # The temperature this force keeps the mode at: S_F Q / (4 k_B M w)
+            # = Q x power in / (k_B w); 14.14 K worked out by hand.
+            assert t_force_a == pytest.approx(1e6 * power_in / (1.380649e-23 * 2 * math.pi * 50.0))
+            assert t_force_a == pytest.approx(14.14, abs=0.01)
+            assert noise_a == pytest.approx(1e12 * 1e-6 * math.sqrt(1e-10))
+            assert (mean_a, median_a) == (pytest.approx(statistics.mean(t_k)), pytest.approx(statistics.median(t_k)))
+            assert median_a < math.log(2) * mean_a  # not thermal: one excursion
+            assert row_b[0] == "80.00 Hz (mB)" and row_b[2] == rms_a
+            assert row_b[3:9] == (None,) * 6                  # no calibration
+
+            # Rule poldq-readout. Times are relative to now() of this transaction.
+            raw = alert_rule("poldq-readout")["data"][0]["model"]["rawSql"]
+            sql = re.sub(r"\$__timeFilter\(([\w.]+)\)", r"\1 BETWEEN now() - interval '2 hours' AND now()", raw)
+            assert "$" not in sql
+
+            def n_files() -> float:
+                return conn.execute(sql).fetchone()[1]
+
+            assert n_files() == 0  # every file above has data older than 7 days
+            for name, data_ended, checked, chunk in [
+                ("lost.tdms", "2 hours", "5 minutes", flat),
+                ("jumpy.tdms", "2 hours", "5 minutes", jump),
+                ("known.tdms", "8 hours", "6 hours", flat),
+                ("old_run.tdms", "30 days", "5 minutes", flat),
+            ]:
+                path = f"RunA/{name}"
+                conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end,"
+                             " processed_at, worker_version)"
+                             f" VALUES (%s, 'RunA', %s, 1, now(), now() - interval '{data_ended}' - interval '1 hour',"
+                             f" now() - interval '{data_ended}', now() - interval '{checked}', 'test')", (path, name))
+                start = conn.execute("SELECT t_start FROM files WHERE path = %s", (path,)).fetchone()[0]
+                add_chunk(path, start, **chunk)
+                add_chunk(path, start + timedelta(minutes=1))
+            assert n_files() == 1
+            conn.execute("UPDATE chunks SET n_jumps = %s WHERE path = 'RunA/jumpy.tdms'", (build.OUT_OF_LOCK_JUMPS,))
+            assert n_files() == 2
+        finally:
+            conn.rollback()
+
+
+@pytest.mark.skipif(not os.environ.get("POLDQ_TEST_DSN"), reason="POLDQ_TEST_DSN is not set")
+def test_queries_execute_against_database():
+    """Apply schema.sql (it is idempotent) and run every query read-only."""
+    import psycopg
+
+    dsn = os.environ["POLDQ_TEST_DSN"]
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute((PROJECT / "src" / "poldq" / "schema.sql").read_text())
+    arguments = ["--dsn", dsn, "--var", "run=Run01_2026_April", "--var", "mode=mode1,mode2",
+                 "--var", "file=Run01_2026_April/TDMS_20260401_100000.tdms"]
+    assert sqlcheck.main(arguments + [str(p) for p in ALL_FILES]) == 0

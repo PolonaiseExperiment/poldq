@@ -1,0 +1,1138 @@
+# End-to-end test of the whole system in one NixOS virtual machine.
+#
+#   nix flake check                              runs it with everything else
+#   nix build .#checks.x86_64-linux.vm -L        runs only this, with the log
+#
+# What it does: boots a machine with nix/module.nix enabled and an archive
+# that is still empty, and checks that the worker and Grafana say so. Then it
+# writes a synthetic archive (with deliberately bad files, and one folder
+# that the transfer pipeline's ignore list names), lets the real worker
+# process it into the real PostgreSQL, and checks that the ignored folder is
+# passed over, the views, the FLAC copies, the sandbox, the database roles,
+# every dashboard query, the unit that processes everything again, and
+# Grafana itself: data sources, plugins, dashboards, and the alert rules
+# actually being evaluated. At the end it switches the machine to mock mode
+# (a specialisation) and checks that the mock timer writes files that the
+# worker processes, while the worker still cannot write there, and that old
+# synthetic files and their copies are deleted. Before the machine boots it
+# checks the module's warning about anonymous viewers.
+#
+# A second server, "wall", is a computer beside an experiment: first
+# installed with NixOS 26.05 (so PostgreSQL 17, where "machine" has 18),
+# Grafana for anonymous viewers and reachable only through a WireGuard VPN,
+# and the wall display on its monitor (services.poldq.kiosk). Two small
+# machines look at it: "hub", the VPN's hub, and "lab", a neighbour on the
+# local network. The test checks
+# the worker's resource limits there, that only the VPN reaches Grafana, and
+# that the wall display shows the dashboard and writes its picture of the
+# screen; it keeps that picture (kiosk-screen.png) and one taken by the test
+# driver (wall.png) in its output, for a person to look at.
+#
+# This is the first place where the three parts of the project (worker,
+# Grafana files, NixOS module) run together. Read a failure here as "one of
+# the two is wrong, the system or this test".
+#
+# The test script is Python. The NixOS test driver type-checks it (ty) and
+# lints it (ruff) before the machine boots.
+{
+  pkgs,
+  poldqModule, # the flake's nixosModules.default
+}:
+
+let
+  run = "Run99_synthetic";
+  archive = "/srv/polonaise-archive";
+  compressed = "/var/lib/poldq/compressed"; # the module's default compressedRoot
+  mockArchive = "/srv/data/mock";
+  mockCompressed = "/srv/data/flac";
+  dsn = "postgresql:///poldq?host=/run/postgresql";
+  adminPassword = "vm-test-only";
+
+  # The modes of the synthetic data, the first with a calibration, so that
+  # the wall display has a temperature to show, and three whose frequency the
+  # worker looks for. In chunks of 10 s a window of 1.5 Hz has enough bins
+  # beside the line for the noise there.
+  mode = name: f0_hz: {
+    inherit name f0_hz;
+    half_width_hz = 1.5;
+    check_snr = true;
+  };
+  modes = [
+    (
+      mode "mode1" 41.3125
+      // {
+        conv_per_v = 1.0e-7;
+        modal_mass = 1.0e-6;
+        q = 1.0e6;
+      }
+    )
+    (mode "mode2" 64.1875)
+    (mode "mode3" 89.5625)
+    { name = "mode4"; }
+    { name = "mode5"; }
+    { name = "mode6"; }
+  ];
+
+  # What "machine" and "wall" have in common: the worker on a synthetic
+  # archive, with PostgreSQL and Grafana.
+  poldqNode =
+    { pkgs, ... }:
+    {
+      imports = [ poldqModule ];
+
+      virtualisation.cores = 2;
+
+      services.poldq = {
+        enable = true;
+        archiveRoot = archive;
+        settings = {
+          # Synthetic files carry modification times from April 2026, and
+          # are far smaller than real ones.
+          archive.skip_recent_minutes = 0;
+          worker.scan_interval_s = 5;
+          metrics = {
+            inherit modes;
+            chunk_s = 10.0;
+          };
+          compression.min_bytes = 0;
+          # The VM's disk is smaller than the module's 10 GiB reserve.
+          compression.min_free_bytes = 0;
+        };
+        # Files in the Nix store are readable by everybody. That is fine
+        # for a test and wrong for a real machine.
+        grafana.adminPasswordFile = "${pkgs.writeText "grafana-admin-password" adminPassword}";
+      };
+
+      # The archive belongs to user poldq here ON PURPOSE: file permissions
+      # would then let the worker write to it, so the test shows that the
+      # sandbox alone keeps it read-only.
+      systemd.tmpfiles.rules = [ "d ${archive} 0755 poldq poldq -" ];
+    };
+
+  # Keys of nixpkgs' own WireGuard tests: published, for tests only.
+  wgKeys = import "${pkgs.path}/nixos/tests/wireguard/snakeoil-keys.nix";
+  hubVpn = "10.100.0.1";
+  wallVpn = "10.100.0.2";
+
+  # The same store copies of the Grafana files that the module provisions.
+  dashboards = builtins.path {
+    path = ../grafana/dashboards;
+    name = "poldq-dashboards";
+  };
+  alertRules = builtins.path {
+    path = ../grafana/alerting/rules.json;
+    name = "poldq-alert-rules.json";
+  };
+
+  # The module's warnings on a machine with anonymous viewers. Only
+  # evaluated, never built or booted.
+  anonymousWarnings =
+    (pkgs.nixos {
+      imports = [ poldqModule ];
+      services.poldq = {
+        enable = true;
+        archiveRoot = archive;
+        grafana.anonymousViewer = true;
+      };
+      system.stateVersion = "26.11";
+    }).config.warnings;
+
+  # example-host.nix on a machine of its own. Only evaluated: that shows its
+  # options exist and the module accepts them.
+  example =
+    (pkgs.nixos {
+      imports = [
+        poldqModule
+        ./example-host.nix
+      ];
+      fileSystems."/" = {
+        device = "/dev/sda1";
+        fsType = "ext4";
+      };
+      boot.loader.grub.device = "/dev/sda";
+      system.stateVersion = "26.11";
+    }).config.system.build.toplevel;
+in
+
+pkgs.testers.runNixOSTest {
+  name = "poldq";
+
+  nodes.machine =
+    { lib, pkgs, ... }:
+    {
+      imports = [ poldqNode ];
+
+      # PostgreSQL, Grafana and two worker processes with numpy and scipy.
+      virtualisation.memorySize = 3072;
+      virtualisation.diskSize = 4096;
+
+      # Nothing listens on port 9; the test only checks that the contact
+      # point and the policy exist.
+      services.poldq.slackWebhookFile = "${pkgs.writeText "slack-webhook" "http://127.0.0.1:9/poldq-vm-test"}";
+
+      # The same machine in mock mode. The test switches to it at the end.
+      # Files of one minute keep the test short.
+      specialisation.mock.configuration.services.poldq = {
+        mock = {
+          enable = true;
+          intervalMinutes = 1;
+          dataDisk = "/srv/data";
+        };
+        archiveRoot = lib.mkForce mockArchive;
+        compressedRoot = mockCompressed;
+      };
+    };
+
+  # A computer beside an experiment (see the top of this file).
+  nodes.wall =
+    { lib, pkgs, ... }:
+    {
+      imports = [ poldqNode ];
+
+      # First installed with NixOS 26.05: PostgreSQL 17.
+      system.stateVersion = "26.05";
+
+      # PostgreSQL, Grafana, the worker and Firefox.
+      virtualisation.memorySize = 4096;
+      # cage needs a graphics device that QEMU's default (-vga std) does not
+      # give it; the same as in nixpkgs' own test of cage.
+      virtualisation.qemu.options = [ "-vga none -device virtio-gpu-pci" ];
+
+      # What programs.firefox.enable makes on a desktop: with this file there,
+      # Firefox ignores the policies of its own package.
+      environment.etc."firefox/policies/policies.json".text = builtins.toJSON { policies = { }; };
+      environment.systemPackages = [ pkgs.netcat ];
+
+      services.poldq = {
+        # The synthetic files of the source, written again with their time
+        # moved back (start before from): all of them are due at once.
+        replay = {
+          enable = true;
+          source = "/srv/replay-source/Run01_test";
+          from = "2026-04-01T08:00:00Z";
+          hours = 1;
+          start = "2026-01-01T08:00:00Z";
+        };
+        grafana = {
+          # Every address; the firewall below lets only the VPN in.
+          addr = "0.0.0.0";
+          anonymousViewer = true;
+        };
+        kiosk.enable = true;
+        kiosk.dashboard = "poldq-modes";
+      };
+      # The same machine with another dashboard on the wall. The test
+      # switches to it at the end.
+      specialisation.overview.configuration.services.poldq.kiosk.dashboard = lib.mkForce "poldq-overview";
+
+      networking.firewall.interfaces.wg0.allowedTCPPorts = [ 3000 ];
+      networking.wireguard.interfaces.wg0 = {
+        ips = [ "${wallVpn}/24" ];
+        inherit (wgKeys.peer1) privateKey;
+        peers = [
+          {
+            inherit (wgKeys.peer0) publicKey;
+            allowedIPs = [ "10.100.0.0/24" ];
+            endpoint = "hub:51820";
+            persistentKeepalive = 25;
+          }
+        ];
+      };
+    };
+
+  # The VPN's hub.
+  nodes.hub = {
+    virtualisation.memorySize = 512;
+    networking.firewall.allowedUDPPorts = [ 51820 ];
+    networking.wireguard.interfaces.wg0 = {
+      ips = [ "${hubVpn}/24" ];
+      listenPort = 51820;
+      inherit (wgKeys.peer0) privateKey;
+      peers = [
+        {
+          inherit (wgKeys.peer1) publicKey;
+          allowedIPs = [ "${wallVpn}/32" ];
+        }
+      ];
+    };
+  };
+
+  # A neighbour on the lab network, outside the VPN.
+  nodes.lab = {
+    virtualisation.memorySize = 512;
+  };
+
+  # For the wall display: the test reads the monitor's text.
+  enableOCR = true;
+
+  testScript =
+    { nodes, ... }:
+    let
+      pluginVersions = builtins.listToAttrs (
+        map (plugin: {
+          name = plugin.pname;
+          value = plugin.version;
+        }) nodes.machine.services.grafana.declarativePlugins
+      );
+    in
+    ''
+    import json
+    import shlex
+    import tomllib
+
+    RUN = "${run}"
+    ARCHIVE = "${archive}"
+    COMPRESSED = "${compressed}"
+    DSN = "${dsn}"
+    DASHBOARDS = "${dashboards}"
+    ALERT_RULES = "${alertRules}"
+    VERSION = "${nodes.machine.services.poldq.package.version}"
+    MOCK_SYSTEM = "${nodes.machine.system.build.toplevel}/specialisation/mock"
+    MOCK_ARCHIVE = "${mockArchive}"
+    # The run folder of the synthetic files, and that of their FLAC copies.
+    MOCK_RUN = f"{MOCK_ARCHIVE}/RunMock"
+    MOCK_COPIES = "${mockCompressed}/RunMock"
+    # The module's warnings, which nixos-rebuild prints: on this machine,
+    # and on one with grafana.anonymousViewer (anonymousWarnings above).
+    WARNINGS = ${builtins.toJSON nodes.machine.warnings}
+    # Evaluated and not built: without the string's context.
+    EXAMPLE = "${builtins.unsafeDiscardStringContext example.drvPath}"
+    ANONYMOUS_WARNINGS = ${builtins.toJSON anonymousWarnings}
+    # Plugin id -> version, as the module hands the plugins to Grafana.
+    PLUGIN_VERSIONS = ${builtins.toJSON pluginVersions}
+    GRAFANA = "http://127.0.0.1:3000"
+    WALL_GRAFANA = "http://${wallVpn}:3000"
+    KIOSK_PICTURE = "/var/lib/poldq-kiosk/screen.png"
+    OVERVIEW_WALL = "${nodes.wall.system.build.toplevel}/specialisation/overview"
+    CURL = "curl --silent --show-error --fail-with-body --user admin:${adminPassword}"
+    # poldq as an operator types it, with the configuration the units use.
+    POLDQ = "cd /tmp && sudo -u poldq poldq --config /etc/poldq/poldq.toml"
+
+    N_FILES = 10
+    # Files 2 to 6 of the archive, in this order; the other five are good.
+    BAD = ["constant", "trailing_zeros", "short", "pause", "spiky"]
+    DASHBOARD_UIDS = ["poldq-overview", "poldq-signal", "poldq-timeline", "poldq-storage", "poldq-modes"]
+    RULE_UIDS = ["poldq-bad-file", "poldq-heartbeat", "poldq-no-new-file", "poldq-readout"]
+
+
+    def psql_command(query: str, user: str, role: str | None = None) -> str:
+        """Shell command that runs one SQL statement as system user `user`.
+
+        Peer authentication makes that the database role of the same name,
+        or `role` if the module's pg_ident map allows it.
+        """
+        return (
+            f"cd /tmp && sudo -u {user} psql --no-psqlrc --tuples-only --no-align"
+            f" --set ON_ERROR_STOP=1 --dbname {shlex.quote(DSN)}"
+            + (f" --username {role}" if role else "")
+            + f" --command {shlex.quote(query)}"
+        )
+
+
+    def sql(query: str, user: str = "grafana", role: str | None = None) -> str:
+        """Result of a query: one line per row, columns separated by '|'."""
+        return machine.succeed(psql_command(query, user, role)).strip()
+
+
+    def refusal(query: str, user: str, role: str | None = None) -> str:
+        """Error message of a statement that must fail."""
+        return machine.fail(psql_command(query, user, role) + " 2>&1")
+
+
+    # A mode of table mode_settings that only this test uses. It is
+    # "manual" so that the worker never fills it in by itself.
+    TEST_MODE = "mode99"
+
+
+    def add_test_mode() -> None:
+        sql(
+            "INSERT INTO mode_settings (name, f0_hz, source, updated_by)"
+            f" VALUES ('{TEST_MODE}', 10.0, 'manual', 'vm-test')",
+            "poldq",
+        )
+
+
+    def remove_test_mode() -> None:
+        sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
+
+
+    def wait_for_heartbeat(condition: str, timeout: int = 120) -> None:
+        """Wait until the worker's heartbeat row fulfils an SQL condition."""
+        query = f"SELECT 1 FROM heartbeat WHERE worker = 'poldq' AND {condition}"
+        try:
+            machine.wait_until_succeeds(psql_command(query, "grafana") + " | grep -q 1", timeout=timeout)
+        except Exception:
+            show_logs("poldq.service")
+            print(machine.execute(psql_command("SELECT * FROM heartbeat", "grafana"))[1])
+            raise
+
+
+    def unit_property(unit: str, name: str) -> str:
+        return machine.succeed(f"systemctl show --property {name} --value {unit}").strip()
+
+
+    def api(path: str):
+        """GET a Grafana API path as admin; returns the decoded JSON."""
+        return json.loads(machine.succeed(f"{CURL} {GRAFANA}{path}"))
+
+
+    def poldq_rules() -> dict[str, dict]:
+        """The alert rules of group poldq as Grafana reports them, by uid."""
+        groups = api("/api/prometheus/grafana/api/v1/rules")["data"]["groups"]
+        return {rule["uid"]: rule for group in groups if group["name"] == "poldq" for rule in group["rules"]}
+
+
+    def view_ids() -> dict[str, str]:
+        """Name and object id of every view. A view that is dropped and
+        created again gets a new id."""
+        rows = sql(
+            "SELECT c.relname, c.oid FROM pg_class c"
+            " WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'v' ORDER BY c.relname"
+        )
+        ids: dict[str, str] = {}
+        for row in rows.splitlines():
+            name, oid = row.split("|")
+            ids[name] = oid
+        return ids
+
+
+    def archive_listing() -> str:
+        """Checksum of every file, then size, modification time, owner and
+        mode of every file and directory. Compared before and after."""
+        return machine.succeed(
+            f"cd {ARCHIVE} && find . -type f -exec sha256sum {{}} + | sort"
+            " && find . -exec stat --format '%n %s %Y %U %a' {} + | sort"
+        )
+
+
+    def show_logs(unit: str) -> None:
+        print(machine.execute(f"journalctl --no-pager --lines 100 --unit {unit}")[1])
+
+
+    with subtest("the module warns that anonymous viewers can change the mode settings"):
+        # Every Grafana user may query every data source, the form's too.
+        about_anonymous = [warning for warning in ANONYMOUS_WARNINGS if "anonymousViewer" in warning]
+        t.assertEqual(len(about_anonymous), 1, ANONYMOUS_WARNINGS)
+        t.assertIn("mode_settings", about_anonymous[0])
+        t.assertEqual([warning for warning in WARNINGS if "anonymousViewer" in warning], [], "anonymousViewer is off here")
+
+    start_all()
+
+    with subtest("database, schema and worker start"):
+        machine.wait_for_unit("postgresql.target")
+        machine.wait_for_unit("poldq-init-db.service")
+        machine.wait_for_unit("poldq.service")
+
+    with subtest("an archive without a run folder: the worker stays up and reports a failed pass"):
+        # The archive directory exists and is empty, which is what a mount
+        # point looks like when the share is not mounted. (The long wait is
+        # for the worker's first start, when Python loads numpy and scipy.)
+        wait_for_heartbeat("NOT ok AND n_pending IS NULL AND message LIKE 'pass failed: %'", timeout=300)
+        # A failed pass is reported and tried again; the worker does not
+        # exit. So the next such heartbeat comes from the same process.
+        pid = unit_property("poldq.service", "MainPID")
+        t.assertNotEqual(pid, "0", "poldq.service has no main process")
+        seen = sql("SELECT at FROM heartbeat WHERE worker = 'poldq'")
+        wait_for_heartbeat(f"NOT ok AND at > '{seen}'")
+        t.assertEqual(unit_property("poldq.service", "MainPID"), pid, "the worker did not survive a failed pass")
+        status = machine.succeed(f"{POLDQ} status")
+        print(status)
+        t.assertIn("heartbeat: poldq version ", status)
+
+    with subtest("the worker's unit: how it is stopped, and what happens when memory runs out"):
+        # A misspelt setting would only be a warning in the journal.
+        t.assertEqual(unit_property("poldq.service", "KillMode"), "control-group")
+        t.assertEqual(unit_property("poldq.service", "OOMPolicy"), "continue")
+
+    with subtest("the timer that starts the worker again is set up"):
+        # What it is for (file server down at boot) cannot be shown here
+        # without a file server, and it fires only every 10 minutes.
+        machine.succeed("systemctl is-active poldq-start.timer")
+        t.assertEqual(unit_property("poldq-start.timer", "Unit"), "poldq.service")
+
+    with subtest("poldq once fails on such an archive, and the worker is started again"):
+        # poldq-reprocess runs "poldq once --all", which must end with an
+        # error here. The unit stopped the worker and the timer; systemd
+        # starts both again although the unit failed.
+        machine.fail("systemctl start poldq-reprocess.service")
+        ended_at = sql("SELECT now()")
+        show_logs("poldq-reprocess.service")
+        t.assertEqual(unit_property("poldq-reprocess.service", "ExecMainStatus"), "1")
+        machine.wait_until_succeeds("systemctl is-active poldq.service", timeout=120)
+        machine.wait_until_succeeds("systemctl is-active poldq-start.timer", timeout=120)
+        # The first heartbeat of the new worker. Later the test stops the
+        # worker and looks at how it ended; a worker that is still loading
+        # Python modules would simply be killed by the signal.
+        wait_for_heartbeat(f"NOT ok AND at > '{ended_at}'", timeout=300)
+
+    with subtest("Grafana is up"):
+        machine.wait_for_unit("grafana.service")
+        machine.wait_for_open_port(3000, "127.0.0.1")
+        machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/health", timeout=300)
+        t.assertEqual(api("/api/health")["database"], "ok")
+        # No anonymous access by default.
+        machine.fail(f"curl --silent --fail {GRAFANA}/api/dashboards/uid/poldq-overview")
+        # The secret key was created on first start, for user grafana only.
+        t.assertEqual(machine.succeed("stat --format '%U %a' /var/lib/grafana/poldq-secret-key").strip(), "grafana 600")
+
+    with subtest("Grafana: rule poldq-heartbeat reacts to a failed pass"):
+        # The heartbeat is fresh here; only its "ok" is false. The rule
+        # waits 5 minutes ("pending") before it fires.
+        wait_for_heartbeat("NOT ok AND at > now() - interval '1 minute'")
+
+        def heartbeat_rule_reacts(last_try: bool) -> bool:
+            # Empty until Grafana has loaded its provisioning files.
+            rule = poldq_rules().get("poldq-heartbeat", {})
+            states = [alert["state"] for alert in rule.get("alerts", [])]
+            fine = (
+                rule.get("state") in ["pending", "firing"]
+                # A query that fails would also make the rule pending, as
+                # "Pending (Error)" with health "error".
+                and rule.get("health") == "ok"
+                and len(states) > 0
+                and all(state in ["Pending", "Alerting"] for state in states)
+            )
+            if last_try and not fine:
+                print(rule)
+            return fine
+
+        # The rules run once a minute.
+        retry(heartbeat_rule_reacts, 420)
+
+    with subtest("the worker's configuration names the transfer pipeline's ignore list"):
+        # Without a list the worker would take every folder of the archive.
+        # The module sets archive.ignore_file; nothing in this test does.
+        settings = tomllib.loads(machine.succeed("cat /etc/poldq/poldq.toml"))
+        ignore_file = settings["archive"].get("ignore_file", "")
+        t.assertTrue(ignore_file.endswith("/archive_ignore.txt"), f"archive.ignore_file is {ignore_file!r}")
+        # One folder name per line; blank lines and # comments do not count.
+        lines = [line.strip() for line in machine.succeed(f"cat {shlex.quote(ignore_file)}").splitlines()]
+        ignored_runs = [line for line in lines if line and not line.startswith("#")]
+        t.assertGreater(len(ignored_runs), 0, f"{ignore_file} names no folder")
+        ignored_run = ignored_runs[0]
+        print(f"{len(ignored_runs)} folders in {ignore_file}; this test uses {ignored_run!r}")
+
+    with subtest("write the synthetic archive"):
+        # The worker is stopped meanwhile so that it never sees a file that
+        # is only half written. The timer is stopped with it, or it could
+        # start the worker again in the middle.
+        machine.succeed("systemctl stop poldq-start.timer poldq.service")
+        # What a worker leaves behind when it is told to stop. "ok" is still
+        # false: "stopped" keeps the result of the last pass, and every pass
+        # so far failed on the empty archive.
+        t.assertEqual(sql("SELECT message, ok, n_pending IS NULL FROM heartbeat WHERE worker = 'poldq'"), "stopped|f|t")
+        t.assertEqual(unit_property("poldq.service", "Result"), "success")
+        t.assertEqual(unit_property("poldq.service", "ExecMainStatus"), "0")
+        listing = machine.succeed(
+            f"cd /tmp && sudo -u poldq poldq synth {ARCHIVE} --run {RUN}"
+            f" --files {N_FILES} --seconds 20 --bad {','.join(BAD)}"
+        )
+        print(listing)
+        # poldq synth prints one line per file: "<kind> <path>".
+        name_of: dict[str, str] = {}  # kind -> file name (for "good": the last one)
+        names: list[str] = []
+        for line in listing.splitlines():
+            kind, path = line.split()
+            name_of[kind] = path.rsplit("/", 1)[-1]
+            names.append(path.rsplit("/", 1)[-1])
+        t.assertEqual(len(names), N_FILES, "poldq synth did not write the expected number of files")
+        t.assertEqual(sorted(name_of), sorted(BAD + ["good"]))
+        # One more file, in a folder that is on the ignore list.
+        machine.succeed(
+            f"cd /tmp && sudo -u poldq poldq synth {ARCHIVE} --run={shlex.quote(ignored_run)}"
+            " --files 1 --seconds 20"
+        )
+        archive_before = archive_listing()
+        machine.succeed("systemctl start poldq-start.timer poldq.service")
+        machine.wait_for_unit("poldq.service")
+
+    with subtest("every file gets a row in table files, and the heartbeat is ok again"):
+        def all_processed(_last_try: bool) -> bool:
+            return sql("SELECT count(*) FROM files") == str(N_FILES)
+
+        try:
+            retry(all_processed, 600)
+        except Exception:
+            show_logs("poldq.service")
+            print(sql("SELECT path, quality, error FROM files ORDER BY path"))
+            raise
+        # A pass that ran: ok, and the worker knows that nothing is left.
+        # (After "stopped" n_pending is NULL.)
+        wait_for_heartbeat("ok AND n_pending = 0")
+
+    with subtest("the folder on the ignore list was passed over"):
+        # The pass is over and nothing is pending: a file in scope would have
+        # its row and its FLAC copy by now.
+        t.assertEqual(sql("SELECT run, count(*) FROM files GROUP BY run ORDER BY run"), f"{RUN}|{N_FILES}")
+        machine.fail(f"test -e {shlex.quote(COMPRESSED + '/' + ignored_run)}")
+
+    with subtest("views: verdicts, flags and segments"):
+        # Queried as role grafana, so this also shows that grafana can read views.
+        rows = sql(
+            "SELECT name, verdict, array_to_string(flags, ','), segment"
+            f" FROM file_timeline WHERE run = '{RUN}' ORDER BY t_start"
+        )
+        print(rows)
+        verdict: dict[str, str] = {}
+        flags: dict[str, list[str]] = {}
+        segment: dict[str, int] = {}
+        for row in rows.splitlines():
+            name, a_verdict, a_flags, a_segment = row.split("|")
+            verdict[name] = a_verdict
+            flags[name] = a_flags.split(",") if a_flags else []
+            segment[name] = int(a_segment)
+        t.assertEqual(sorted(verdict), sorted(names), "file_timeline does not list every file")
+
+        t.assertEqual(verdict[name_of["constant"]], "bad", "constant signal")
+        t.assertEqual(verdict[name_of["trailing_zeros"]], "bad", "zeros at the end")
+        t.assertIn("DUR!=", flags[name_of["short"]], "the short file")
+        # names is in time order: the pause is before the fifth file.
+        t.assertEqual(
+            [segment[name] for name in names],
+            [1, 1, 1, 1, 2, 2, 2, 2, 2, 2],
+            "a new segment must start at the file after the pause",
+        )
+        t.assertEqual(names[4], name_of["pause"])
+        t.assertEqual(verdict[name_of["good"]], "good", "an ordinary file")
+
+    with subtest("compression: exact, and the FLAC copies are on disk"):
+        t.assertEqual(
+            sql("SELECT count(*), count(*) FILTER (WHERE status = 'done' AND exact) FROM compression"),
+            f"{N_FILES}|{N_FILES}",
+            "expected every file compressed with exact = true:\n"
+            + sql("SELECT path, status, exact, reason FROM compression ORDER BY path"),
+        )
+        for suffix in ["flac", "json"]:
+            found = machine.succeed(f"find {COMPRESSED}/{RUN} -name '*.{suffix}' | wc -l").strip()
+            t.assertEqual(found, str(N_FILES), f"number of .{suffix} files under {COMPRESSED}/{RUN}")
+
+    with subtest("poldq status, as an operator would run it"):
+        status = machine.succeed(f"{POLDQ} status")
+        print(status)
+        # The version in nix/package.nix is the one the worker reports.
+        t.assertIn(f"heartbeat: poldq version {VERSION},", status)
+        t.assertIn("files bad: 2", status)
+        # Every synthetic file has a usable start time.
+        t.assertIn("files unreadable: 0", status)
+
+    with subtest("role grafana can read and cannot write"):
+        t.assertEqual(sql("SELECT count(*) FROM file_timeline"), str(N_FILES))
+        refused = machine.fail(
+            psql_command("INSERT INTO heartbeat (worker, at, version) VALUES ('intruder', now(), '0')", "grafana")
+            + " 2>&1"
+        )
+        t.assertIn("permission denied", refused)
+        t.assertEqual(sql("SELECT count(*) FROM heartbeat WHERE worker = 'intruder'"), "0")
+        add_test_mode()
+        t.assertIn("permission denied", refusal(f"UPDATE mode_settings SET f0_hz = 1 WHERE name = '{TEST_MODE}'", "grafana"))
+        remove_test_mode()
+
+    with subtest("role poldq_settings: only system user grafana, only what the two forms change"):
+        add_test_mode()
+        update = (
+            "UPDATE mode_settings SET f0_hz = 12.5, half_width_hz = 0.25, check_snr = true,"
+            " conv_per_v = 1e-7, modal_mass = 1e-6, q = 1e6,"
+            " source = 'manual', updated_at = now(), updated_by = 'vm-test-form'"
+            f" WHERE name = '{TEST_MODE}'"
+        )
+        sql(update, "grafana", "poldq_settings")
+        t.assertEqual(
+            sql(f"SELECT f0_hz, half_width_hz, check_snr, updated_by FROM mode_settings WHERE name = '{TEST_MODE}'"),
+            "12.5|0.25|t|vm-test-form",
+        )
+        # A levitation that no file lies in. The worker gives it modes.
+        begin = "INSERT INTO levitations (name, since, updated_by) VALUES ('vm-test', '2100-01-01', 'vm-test-form')"
+        sql(begin, "grafana", "poldq_settings")
+        for statement in [
+            f"UPDATE mode_settings SET name = 'mode98' WHERE name = '{TEST_MODE}'",
+            "INSERT INTO mode_settings (name) VALUES ('mode98')",
+            "UPDATE levitations SET name = 'other' WHERE name = 'vm-test'",
+            "DELETE FROM levitations WHERE name = 'vm-test'",
+            f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'",
+            "INSERT INTO files (path) VALUES ('intruder')",
+            "SELECT count(*) FROM files",
+            "SELECT count(*) FROM file_timeline",
+            "CREATE TABLE intruder (x int)",
+            "SELECT lo_from_bytea(0, 'x')",
+            "SELECT lo_creat(-1)",
+        ]:
+            t.assertIn("permission denied", refusal(statement, "grafana", "poldq_settings"), statement)
+        # Peer authentication without the map: no other system user may
+        # take the role.
+        for user in ["poldq", "root"]:
+            t.assertIn("authentication failed", refusal("SELECT 1", user, "poldq_settings"), user)
+        remove_test_mode()
+        sql("DELETE FROM levitations WHERE name = 'vm-test'", "poldq")
+
+    with subtest("every dashboard and alert query runs as role grafana, on stored data"):
+        # Values for the dashboard variables run, file and mode that exist
+        # in the database, so that the queries using them return rows.
+        first_file = f"{RUN}/{names[0]}"
+        t.assertEqual(sql("SELECT DISTINCT run FROM files"), RUN)
+        t.assertNotEqual(
+            sql(f"SELECT count(*) FROM spectra_long WHERE path = '{first_file}'"), "0", "no spectrum of the first file"
+        )
+        modes = sql("SELECT DISTINCT mode FROM modes ORDER BY mode").splitlines()
+        print(modes)
+        t.assertGreater(len(modes), 0, "table modes is empty")
+        variables = " ".join(
+            "--var " + shlex.quote(variable)
+            for variable in [f"run={RUN}", f"file={first_file}", "mode=" + ",".join(modes)]
+        )
+        print(machine.succeed(
+            f"cd /tmp && sudo -u grafana poldq check-sql --dsn {shlex.quote(DSN)} {variables}"
+            f" {DASHBOARDS} {ALERT_RULES}"
+        ))
+
+    with subtest("the worker's sandbox cannot write to the archive"):
+        pid = unit_property("poldq.service", "MainPID")
+        t.assertNotEqual(pid, "0", "poldq.service has no main process")
+        # nsenter runs a command inside the worker's view of the file system.
+        # Even root gets "Read-only file system" there.
+        refused = machine.fail(f"nsenter --target {pid} --mount touch {ARCHIVE}/{RUN}/written-by-the-worker 2>&1")
+        t.assertIn("Read-only file system", refused)
+        # The same call succeeds where the worker is allowed to write, so the
+        # refusal above is the sandbox and not a mistake in this test.
+        machine.succeed(f"nsenter --target {pid} --mount touch {COMPRESSED}/write-test")
+        machine.succeed(f"rm {COMPRESSED}/write-test")
+
+    with subtest("init-db makes the views again, and role grafana can read them at once"):
+        before = view_ids()
+        t.assertIn("file_timeline", before)
+        # By hand, so no GRANT follows: the new views must be readable
+        # through the default privileges that poldq-init-db.service set.
+        machine.succeed(f"{POLDQ} init-db")
+        after = view_ids()
+        t.assertEqual(sorted(after), sorted(before))
+        for view in before:
+            t.assertNotEqual(after[view], before[view], f"view {view} was not created again")
+            sql(f"SELECT count(*) FROM {view}")
+        t.assertEqual(sql("SELECT DISTINCT viewowner FROM pg_views WHERE schemaname = 'public'"), "poldq")
+        t.assertEqual(sql("SELECT count(*) FROM files"), str(N_FILES), "init-db must keep the tables")
+
+    with subtest("schema and grants can be applied again; the worker comes back"):
+        restarted_at = sql("SELECT now()")
+        # poldq.service requires poldq-init-db.service, so systemd restarts
+        # the worker along with it.
+        machine.succeed("systemctl restart poldq-init-db.service")
+        machine.wait_for_unit("poldq.service")
+        # The worker writes "stopped" when it shuts down; wait for the first
+        # heartbeat of the new process.
+        wait_for_heartbeat(f"at > '{restarted_at}' AND message <> 'stopped'", timeout=180)
+        t.assertEqual(sql("SELECT count(*) FROM files"), str(N_FILES), "rows were lost or duplicated")
+        t.assertEqual(sql("SELECT count(*) FROM file_timeline"), str(N_FILES), "role grafana lost its rights")
+
+    with subtest("poldq-reprocess processes every file again, then the worker is back"):
+        started_at = sql("SELECT now()")
+        # Returns when "poldq once --all" has ended, and fails if it failed.
+        try:
+            machine.succeed("systemctl start poldq-reprocess.service")
+        except Exception:
+            show_logs("poldq-reprocess.service")
+            raise
+        t.assertEqual(
+            sql(f"SELECT count(*) FROM files WHERE processed_at > '{started_at}'"),
+            str(N_FILES),
+            "not every file was processed again",
+        )
+        t.assertEqual(sql("SELECT count(*) FROM files"), str(N_FILES), "rows were lost or duplicated")
+        # The unit stopped the worker and the timer while it ran; systemd
+        # starts both again when it ends.
+        machine.wait_until_succeeds("systemctl is-active poldq.service", timeout=120)
+        machine.wait_until_succeeds("systemctl is-active poldq-start.timer", timeout=120)
+
+    with subtest("Grafana: data source reaches PostgreSQL over the unix socket"):
+        machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/datasources/uid/poldq-pg/health", timeout=120)
+        health = api("/api/datasources/uid/poldq-pg/health")
+        print(health)
+        t.assertEqual(health["status"], "OK")
+        # One real query through Grafana, the way a panel sends it.
+        request = {
+            "from": "now-1h",
+            "to": "now",
+            "queries": [
+                {
+                    "refId": "A",
+                    "datasource": {"type": "grafana-postgresql-datasource", "uid": "poldq-pg"},
+                    "format": "table",
+                    "rawSql": "SELECT count(*)::float8 AS n FROM file_timeline",
+                }
+            ],
+        }
+        reply = json.loads(machine.succeed(
+            f"{CURL} --header 'Content-Type: application/json'"
+            f" --data {shlex.quote(json.dumps(request))} {GRAFANA}/api/ds/query"
+        ))
+        print(reply)
+        t.assertEqual(reply["results"]["A"]["frames"][0]["data"]["values"], [[N_FILES]])
+
+    with subtest("Grafana: the two plugins from the Nix store are loaded, in the versions the module pins"):
+        t.assertEqual(sorted(PLUGIN_VERSIONS), ["grafana-postgresql-datasource", "volkovlabs-form-panel"])
+        for plugin_id, version in PLUGIN_VERSIONS.items():
+            found = api(f"/api/plugins/{plugin_id}/settings")
+            print(plugin_id, found.get("info", {}).get("version"), found.get("signature"))
+            t.assertEqual(found["id"], plugin_id)
+            t.assertEqual(found["info"]["version"], version, plugin_id)
+        # The form's options in the dashboards are written for one version of
+        # Business Forms (FORM_PANEL_VERSION in grafana/build.py).
+        signal = json.loads(machine.succeed(f"cat {DASHBOARDS}/signal.json"))
+        form_versions = {panel["pluginVersion"] for panel in signal["panels"] if panel["type"] == "volkovlabs-form-panel"}
+        t.assertEqual(form_versions, {PLUGIN_VERSIONS["volkovlabs-form-panel"]})
+        # With key download off (no internet), the signatures are checked
+        # against Grafana's built-in key: both plugins must still be valid.
+        for plugin_id in PLUGIN_VERSIONS:
+            t.assertEqual(api(f"/api/plugins/{plugin_id}/settings").get("signature"), "valid", plugin_id)
+
+    with subtest("Grafana: nothing that needs the internet is switched on"):
+        # Everything must work without internet. The
+        # test machine has no network to the outside either, so the steps
+        # around this one already run offline; this checks the settings
+        # that would otherwise make Grafana call out.
+        settings = api("/api/admin/settings")
+        expected = {
+            ("analytics", "reporting_enabled"): "false",
+            ("analytics", "check_for_updates"): "false",
+            ("analytics", "check_for_plugin_updates"): "false",
+            ("analytics", "feedback_links_enabled"): "false",
+            ("news", "news_feed_enabled"): "false",
+            ("security", "disable_gravatar"): "true",
+            ("snapshots", "external_enabled"): "false",
+            ("plugins", "plugin_admin_enabled"): "false",
+            ("plugins", "public_key_retrieval_disabled"): "true",
+            ("plugins", "preinstall_disabled"): "true",
+            ("public_dashboards", "enabled"): "false",
+            ("cloud_migration", "enabled"): "false",
+        }
+        for (section, key), value in expected.items():
+            t.assertEqual(settings.get(section, {}).get(key), value, f"[{section}] {key}")
+
+    with subtest("Grafana: data source poldq-settings can change mode_settings and nothing else"):
+        machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/datasources/uid/poldq-settings/health", timeout=120)
+        t.assertEqual(api("/api/datasources/uid/poldq-settings/health")["status"], "OK")
+
+        def query_settings(raw_sql: str) -> dict:
+            """One query through data source poldq-settings, the way the
+            form sends it; returns the result of refId A."""
+            request = {
+                "from": "now-1h",
+                "to": "now",
+                "queries": [
+                    {
+                        "refId": "A",
+                        "datasource": {"type": "grafana-postgresql-datasource", "uid": "poldq-settings"},
+                        "format": "table",
+                        "rawSql": raw_sql,
+                    }
+                ],
+            }
+            # Not --fail-with-body: a refused statement comes back as an
+            # error inside the JSON, possibly with an HTTP error status.
+            reply = machine.succeed(
+                f"curl --silent --show-error --user admin:${adminPassword} --header 'Content-Type: application/json'"
+                f" --data {shlex.quote(json.dumps(request))} {GRAFANA}/api/ds/query"
+            )
+            print(reply)
+            return json.loads(reply)["results"]["A"]
+
+        add_test_mode()
+        result = query_settings(
+            "UPDATE mode_settings SET f0_hz = 33.5, source = 'manual', updated_at = now(),"
+            f" updated_by = 'vm-test-grafana' WHERE name = '{TEST_MODE}' RETURNING name"
+        )
+        t.assertNotIn("error", result)
+        t.assertEqual(sql(f"SELECT f0_hz, updated_by FROM mode_settings WHERE name = '{TEST_MODE}'"), "33.5|vm-test-grafana")
+        result = query_settings("SELECT count(*)::float8 AS n FROM files")
+        t.assertIn("permission denied", result.get("error", ""))
+        remove_test_mode()
+
+    with subtest("Grafana: the five dashboards are in folder POLONAISE"):
+        folder_uids = set()
+        for uid in DASHBOARD_UIDS:
+            machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/dashboards/uid/{uid}", timeout=120)
+            found = api(f"/api/dashboards/uid/{uid}")
+            t.assertEqual(found["dashboard"]["uid"], uid)
+            t.assertEqual(found["meta"]["folderTitle"], "POLONAISE", uid)
+            folder_uids.add(found["meta"]["folderUid"])
+        t.assertEqual(len(folder_uids), 1, "the dashboards are spread over several folders")
+
+    with subtest("Grafana: the four alert rules are provisioned"):
+        rules = api("/api/v1/provisioning/alert-rules")
+        t.assertEqual(sorted(rule["uid"] for rule in rules), RULE_UIDS)
+        for rule in rules:
+            t.assertEqual(rule["ruleGroup"], "poldq", rule["uid"])
+            t.assertIn(rule["folderUID"], folder_uids, "alert rule is not in folder POLONAISE")
+
+    with subtest("Grafana: every alert rule is evaluated, without error"):
+        # "Provisioned" only means that Grafana has stored the rules. Here
+        # Grafana must also have run each of them: the query in PostgreSQL,
+        # then the comparison with the threshold. Two of the rules keep
+        # their last state when the query fails (execErrState KeepLast in
+        # rules.json); a broken one would stay silent for ever.
+        def rule_problems() -> list[str]:
+            rules = poldq_rules()
+            if sorted(rules) != RULE_UIDS:
+                return [f"rules in group poldq: {sorted(rules)}"]
+            problems = []
+            for uid, rule in rules.items():
+                # Year 1 is how Grafana writes "never".
+                if rule["lastEvaluation"].startswith("0001-"):
+                    problems.append(f"{uid}: not evaluated yet")
+                # Grafana also says "ok" for a rule it has not run yet, and
+                # for a KeepLast rule whose query failed; hence the checks
+                # before and after this one.
+                if rule["health"] != "ok":
+                    problems.append(f"{uid}: health {rule['health']}: {rule.get('lastError')}")
+                # One entry per result row of the query. A failed query
+                # shows here, for example as "Normal (Error, KeepLast)".
+                states = [alert["state"] for alert in rule.get("alerts", [])]
+                if not states or any(state not in ["Normal", "Pending", "Alerting"] for state in states):
+                    problems.append(f"{uid}: alert states {states}")
+            # What the rules must say about this machine by now: the worker
+            # is alive and its passes succeed again, and the newest
+            # synthetic file is from April 2026.
+            if rules["poldq-heartbeat"]["state"] != "inactive":
+                problems.append(f"poldq-heartbeat: {rules['poldq-heartbeat']['state']}, expected inactive")
+            if rules["poldq-no-new-file"]["state"] not in ["pending", "firing"]:
+                problems.append(f"poldq-no-new-file: {rules['poldq-no-new-file']['state']}, expected pending or firing")
+            # The readout rule counts only files with data of the last 7
+            # days, and the synthetic files are older.
+            if rules["poldq-readout"]["state"] != "inactive":
+                problems.append(f"poldq-readout: {rules['poldq-readout']['state']}, expected inactive")
+            return problems
+
+        def all_rules_fine(last_try: bool) -> bool:
+            problems = rule_problems()
+            if last_try:
+                print("\n".join(problems))
+            return not problems
+
+        t.assertEqual(sql("SELECT ok FROM heartbeat WHERE worker = 'poldq'"), "t")
+        # The rules run once a minute; poldq-heartbeat was pending or firing
+        # earlier in this test and goes back at its next run.
+        retry(all_rules_fine, 300)
+
+    with subtest("Grafana: Slack contact point and notification policy"):
+        contact_points = api("/api/v1/provisioning/contact-points")
+        t.assertIn(("poldq-slack", "slack"), [(c["name"], c["type"]) for c in contact_points])
+        t.assertEqual(api("/api/v1/provisioning/policies")["receiver"], "poldq-slack")
+
+    with subtest("the archive is unchanged"):
+        t.assertEqual(archive_listing(), archive_before)
+
+    with subtest("mock mode: a timer writes files, the worker processes them and cannot write there"):
+        switched_at = sql("SELECT now()")
+        machine.succeed(f"{MOCK_SYSTEM}/bin/switch-to-configuration test")
+        settings = tomllib.loads(machine.succeed("cat /etc/poldq/poldq.toml"))
+        t.assertEqual(settings["archive"]["root"], MOCK_ARCHIVE)
+        # The run folder is there before the first file: an archive without
+        # a run folder would fail every pass.
+        t.assertEqual(machine.succeed(f"stat --format '%U %a' {MOCK_RUN}").strip(), "poldq 755")
+        machine.succeed("systemctl is-active poldq-mock.timer")
+        t.assertEqual(unit_property("poldq-mock.timer", "Unit"), "poldq-mock.service")
+        # The only unit that may write to the mock archive, and only into
+        # its run folder; it waits for the mock archive's file system.
+        t.assertEqual(unit_property("poldq-mock.service", "ReadWritePaths"), MOCK_RUN)
+        t.assertIn(MOCK_ARCHIVE, unit_property("poldq-mock.service", "RequiresMountsFor").split())
+        # The worker's own read-only bind of the mock archive. (Under /srv
+        # ProtectSystem=strict alone would refuse writes as well, so the
+        # refusal further down does not show the bind by itself.)
+        t.assertIn(MOCK_ARCHIVE, unit_property("poldq.service", "BindReadOnlyPaths"))
+        # The timer fires once a minute; this does not wait for it.
+        try:
+            machine.succeed("systemctl start poldq-mock.service")
+        except Exception:
+            show_logs("poldq-mock.service")
+            raise
+        written = machine.succeed(f"find {MOCK_ARCHIVE} -name '*.tdms'").split()
+        print(written)
+        t.assertGreater(len(written), 0, "poldq-mock.service wrote no file")
+        # No temporary file is left behind.
+        t.assertEqual(machine.succeed(f"find {MOCK_ARCHIVE} -name '.*' -type f").strip(), "")
+
+        # The switch restarted the worker with the new archive.
+        machine.wait_until_succeeds("systemctl is-active poldq.service", timeout=120)
+
+        def mock_file_stored(_last_try: bool) -> bool:
+            return sql(f"SELECT count(*) FROM files WHERE processed_at > '{switched_at}' AND error IS NULL") != "0"
+
+        try:
+            retry(mock_file_stored, 300)
+        except Exception:
+            show_logs("poldq.service")
+            print(sql(f"SELECT path, quality, error FROM files WHERE processed_at > '{switched_at}'"))
+            raise
+        print(sql(f"SELECT path FROM files WHERE processed_at > '{switched_at}'"))
+
+        pid = unit_property("poldq.service", "MainPID")
+        t.assertNotEqual(pid, "0", "poldq.service has no main process")
+        refused_write = machine.fail(f"nsenter --target {pid} --mount touch {MOCK_ARCHIVE}/written-by-the-worker 2>&1")
+        t.assertIn("Read-only file system", refused_write)
+
+    with subtest("mock mode: old synthetic files and their copies are deleted, the run folder stays"):
+        # systemd-tmpfiles-clean.service runs once a day. It deletes the
+        # files of the two run folders RunMock whose modification time is
+        # more than a day old, and nothing else.
+        machine.succeed("systemctl is-active systemd-tmpfiles-clean.timer")
+        # No new file from here on, none half written, none pending.
+        machine.succeed("systemctl stop poldq-mock.timer")
+        # A run in progress is "activating"; afterwards the unit is inactive.
+        machine.wait_until_succeeds(
+            "systemctl show --property ActiveState --value poldq-mock.service | grep -qx inactive", timeout=120
+        )
+        stopped_at = sql("SELECT now()")
+        wait_for_heartbeat(f"ok AND n_pending = 0 AND at > '{stopped_at}'")
+        mock_files = machine.succeed(f"find {MOCK_RUN} {MOCK_COPIES} -type f").split()
+        print(mock_files)
+        t.assertTrue(any(path.endswith(".flac") for path in mock_files), "no FLAC copy of a mock file")
+        # An old file beside RunMock in the same folder must stay.
+        elsewhere = "${mockCompressed}/OtherRun/old-file"
+        machine.succeed(f"mkdir -p $(dirname {elsewhere}) && touch {elsewhere}")
+        # In one command, so that the worker does not take the files whose
+        # time was changed for new ones before they are gone. The rules of
+        # everything under /srv/data, where mock mode writes.
+        machine.succeed(
+            f"touch --date '2 days ago' {' '.join(mock_files)} {elsewhere}"
+            " && systemd-tmpfiles --clean --prefix=/srv/data"
+        )
+        cleaned_at = sql("SELECT now()")
+        t.assertEqual(machine.succeed(f"find {MOCK_RUN} {MOCK_COPIES} -type f").strip(), "")
+        machine.succeed(f"test -f {elsewhere}")
+        # The worker's passes over the empty run folder succeed.
+        wait_for_heartbeat(f"ok AND at > '{cleaned_at}'")
+
+    with subtest("wall: PostgreSQL 17 (system.stateVersion 26.05), with the schema and grants"):
+        wall.wait_for_unit("poldq-init-db.service")
+        version = wall.succeed(psql_command("SHOW server_version_num", "grafana")).strip()
+        t.assertTrue(version.startswith("17"), version)
+
+    with subtest("wall: the worker gives way to everything else and has a memory limit"):
+        wall.wait_for_unit("poldq.service")
+        shown = wall.succeed(
+            "systemctl show --property MemoryMax,MemorySwapMax,Nice,CPUWeight,IOSchedulingClass,Environment poldq.service"
+        )
+        unit: dict[str, str] = {}
+        for line in shown.splitlines():
+            key, _, value = line.partition("=")
+            unit[key] = value
+        print(unit)
+        # worker.jobs is 2 (the default): 1 GiB + 2 x 2.5 GiB, and no swap.
+        t.assertEqual(unit["MemoryMax"], str(6144 * 1024 * 1024))
+        t.assertEqual(unit["MemorySwapMax"], "0")
+        t.assertEqual(unit["Nice"], "10")
+        t.assertEqual(unit["CPUWeight"], "20")
+        t.assertIn(unit["IOSchedulingClass"], ["3", "idle"])
+        for variable in ["OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1", "NUMPY_MADVISE_HUGEPAGE=0"]:
+            t.assertIn(variable, unit["Environment"].split())
+
+    with subtest("wall: a few synthetic files, for the wall display to show"):
+        wall.succeed("systemctl stop poldq-start.timer poldq.service")
+        wall.succeed(f"cd /tmp && sudo -u poldq poldq synth {ARCHIVE} --run {RUN} --files 3 --seconds 20")
+        wall.succeed("systemctl start poldq-start.timer poldq.service")
+        wall.wait_until_succeeds(psql_command("SELECT count(*) FROM files", "grafana") + " | grep -qx 3", timeout=300)
+
+    with subtest("wall: the replay writes the old files with their time moved, and they are processed"):
+        # A source run folder laid out like the real ones (files in TDMS/).
+        wall.succeed(
+            "cd /tmp && poldq synth /srv/replay-source --run Run01_test --files 3 --seconds 20"
+            " && mkdir /srv/replay-source/Run01_test/TDMS"
+            " && mv /srv/replay-source/Run01_test/*.tdms /srv/replay-source/Run01_test/TDMS/"
+        )
+        wall.succeed("systemctl list-timers poldq-replay.timer | grep -q poldq-replay")
+        wall.succeed("systemctl start poldq-replay.service")
+        replayed = f"{ARCHIVE}/Replay_Run01_test/TDMS"
+        t.assertEqual(wall.succeed(f"ls {replayed} | grep -c '^TDMS_.*[.]tdms$'").strip(), "3")
+        # Written by the replay's unit, which can write nowhere else.
+        t.assertEqual(wall.succeed(f"stat --format %U {replayed}/$(ls {replayed} | head -1)").strip(), "poldq")
+        wall.succeed("systemctl start poldq-replay.service")      # again: nothing new
+        t.assertEqual(wall.succeed(f"ls -A {replayed} | wc -l").strip(), "3")
+        wall.wait_until_succeeds(
+            psql_command("SELECT count(*) FROM files WHERE run = 'Replay_Run01_test'", "grafana") + " | grep -qx 3",
+            timeout=300)
+        # Amplitude and temperature of the calibrated mode, as the wall display reads them.
+        rows = wall.succeed(psql_command(
+            "SELECT count(*) FILTER (WHERE t_k > 0), count(*) FILTER (WHERE amp_rms_v > 0.05) "
+            "FROM mode_temperature WHERE mode = 'mode1' AND path LIKE 'Replay_Run01_test/%'", "grafana")).strip().split("|")
+        t.assertNotEqual(rows[0], "0")
+        t.assertEqual(rows[0], rows[1])
+
+    with subtest("wall: Grafana answers on the VPN, without a login, and not on the lab network"):
+        wall.wait_for_unit("grafana.service")
+        wall.wait_for_open_port(3000)
+        hub.wait_for_unit("wireguard-wg0.service")
+        wall.wait_for_unit("wireguard-wg0.service")
+        hub.wait_until_succeeds("ping -c 1 -W 2 ${wallVpn}", timeout=120)
+        hub.wait_until_succeeds(f"curl --silent --fail {WALL_GRAFANA}/api/health", timeout=300)
+        # Anonymous viewers see the dashboards ...
+        overview = json.loads(hub.succeed(f"curl --silent --fail {WALL_GRAFANA}/api/dashboards/uid/poldq-overview"))
+        t.assertEqual(overview["dashboard"]["uid"], "poldq-overview")
+        # ... but not Grafana's administration.
+        hub.fail(f"curl --silent --fail {WALL_GRAFANA}/api/admin/settings")
+        # The lab network reaches wall, but not Grafana: the firewall
+        # opens port 3000 on wg0 only. The same holds for hub outside the
+        # tunnel.
+        lab.succeed("ping -c 1 -W 2 wall")
+        lab.fail("curl --silent --fail --max-time 10 http://wall:3000/api/health")
+        hub.fail("curl --silent --fail --max-time 10 http://wall:3000/api/health")
+        # The machine itself (the wall display) uses 127.0.0.1.
+        wall.succeed("curl --silent --fail http://127.0.0.1:3000/api/health")
+
+    with subtest("wall: the wall display shows the dashboard and writes a picture of the screen"):
+        wall.wait_for_unit("cage-tty1.service")
+        wall.wait_until_succeeds("pgrep -u poldq-kiosk firefox", timeout=300)
+        # Panel titles of the modes dashboard, read off the monitor.
+        wall.wait_for_text("Mode amplitude|Mode temperature|Runs shown", timeout=600)
+        wall.screenshot("wall")
+        # A timer takes one every minute.
+        wall.wait_for_file(KIOSK_PICTURE, timeout=300)
+        t.assertEqual(wall.succeed(f"stat --format '%U %a' {KIOSK_PICTURE}").strip(), "poldq-kiosk 644")
+        # A PNG, and not an empty screen (that would be a few kB).
+        t.assertEqual(wall.succeed(f"head --bytes 4 {KIOSK_PICTURE} | od -An -c").split(), ["211", "P", "N", "G"])
+        size = int(wall.succeed(f"stat --format %s {KIOSK_PICTURE}"))
+        t.assertGreater(size, 20000, "the picture of the wall display is nearly empty")
+        # Any user may read it, for example over ssh.
+        wall.succeed(f"sudo -u nobody cat {KIOSK_PICTURE} > /dev/null")
+        wall.succeed(f"cp {KIOSK_PICTURE} /tmp/kiosk-screen.png")
+        wall.copy_from_machine("/tmp/kiosk-screen.png", "")
+
+    with subtest("wall: if the browser ends, the wall display comes back by itself"):
+        # In place of the proxy that does not exist, one that writes down what
+        # the new browser asks it for.
+        wall.succeed("systemd-run --unit=proxy-9 --property=StandardOutput=file:/tmp/proxy-9 nc -lk 127.0.0.1 9")
+        wall.succeed("pkill -u poldq-kiosk firefox")
+        wall.wait_until_succeeds("systemctl show --property NRestarts --value cage-tty1.service | grep -qx 1", timeout=120)
+        wall.wait_until_succeeds("pgrep -u poldq-kiosk firefox", timeout=300)
+        wall.wait_for_text("Mode amplitude|Mode temperature|Runs shown", timeout=600)
+        # The pictures go on: the timer's service finds the new cage.
+        wall.succeed(f"rm -f {KIOSK_PICTURE}; systemctl start poldq-kiosk-screenshot.service; test -s {KIOSK_PICTURE}")
+        wall.screenshot("wall-after-restart")
+        # Firefox's own services go to that proxy, not around it.
+        wall.wait_until_succeeds("grep --text '^CONNECT ' /tmp/proxy-9", timeout=120)
+        wall.succeed("systemctl stop proxy-9.service")
+
+    with subtest("wall: a switch leaves the wall display on, and shows what it changed"):
+        def cage_unit(name: str) -> str:
+            return wall.succeed(f"systemctl show --property {name} --value cage-tty1.service").strip()
+
+        pid = cage_unit("MainPID")
+        t.assertNotEqual(pid, "0", "the wall display is not running")
+        # A switch starts every active target again, in an order that differs
+        # from run to run. A login prompt on tty1 ends the display unless
+        # graphical.target comes last, so one switch may miss the fault. Here
+        # in the order that always shows it:
+        for target in ["graphical.target", "multi-user.target", "getty.target"]:
+            wall.succeed(f"systemctl start {target}")
+        t.assertEqual(cage_unit("MainPID"), pid, "starting the active targets ended the wall display")
+        # A switch that changes nothing leaves the display alone.
+        wall.succeed("/run/current-system/bin/switch-to-configuration test")
+        t.assertEqual(cage_unit("MainPID"), pid, "a switch that changes nothing restarted the wall display")
+        # One that changes the dashboard shows the new one.
+        wall.succeed(f"{OVERVIEW_WALL}/bin/switch-to-configuration test")
+        wall.wait_until_succeeds("pgrep -u poldq-kiosk -f 'firefox.*/d/poldq-overview'", timeout=300)
+        t.assertEqual(cage_unit("ActiveState"), "active")
+        wall.fail("systemctl is-active getty@tty1.service")
+        # For a person to look at. (Not read by the test: this dashboard has so
+        # much small text that the text recognition takes many minutes.)
+        wall.sleep(30)
+        wall.screenshot("wall-after-switch")
+  '';
+}

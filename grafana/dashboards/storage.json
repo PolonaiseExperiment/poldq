@@ -1,0 +1,578 @@
+{
+  "uid": "poldq-storage",
+  "title": "POLONAISE DQ - Storage",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "links": [
+    {
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/poldq-overview",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Overview",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Signal",
+      "url": "/d/poldq-signal",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Signal",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Timeline",
+      "url": "/d/poldq-timeline",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Timeline",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "run",
+        "label": "Run",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "run",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC"
+        },
+        "definition": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 5,
+        "w": 10,
+        "x": 0,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Raw versus compressed",
+      "description": "Totals over the compressed files whose data starts in the time range: size of the raw TDMS files, size of their FLAC + sidecar bundles, and the fraction saved.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    sum(f.size_bytes)::float8 AS raw,\n    sum(c.flac_bytes + coalesce(c.sidecar_bytes, 0))::float8 AS compressed,\n    (1 - sum(c.flac_bytes + coalesce(c.sidecar_bytes, 0))\n         / nullif(sum(f.size_bytes), 0))::float8 AS saved\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "nothing compressed"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "raw"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "compressed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "saved"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 10,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "FLAC copies read back",
+      "description": "The files whose data starts in the time range, by the round trip through FLAC that every file makes from 0.3.0 on: its copy is written, read back from the disk and compared with the raw data, and the file's numbers are computed from the copy as read back. 'verified': equal bit for bit. That includes copies that are not kept (copies off, a small file, no usable time base, a full disk), which make the round trip in a scratch folder. 'not verified': no copy could be made and read back equal, so the file has no numbers; red from 1. The reason is in the table below; a file with status failed is tried again every hour. 'not read back': processed by a worker older than 0.3.0.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    count(*) FILTER (WHERE c.verified)::float8 AS verified,\n    count(*) FILTER (WHERE NOT c.verified)::float8 AS \"not verified\",\n    count(*) FILTER (WHERE c.verified IS NULL)::float8 AS \"not read back\"\nFROM compression c\nJOIN files f USING (path)\nWHERE $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no data"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "verified"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "not verified"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "not read back"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": true
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "type": "barchart",
+      "title": "Encoding",
+      "description": "Number of compressed files per integer encoding and FLAC sample width.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    concat(c.encoding, ' ', c.bits_per_sample, '-bit') AS encoding,\n    count(*) AS files\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "xField": "encoding",
+        "orientation": "horizontal",
+        "showValue": "always",
+        "stacking": "none",
+        "barWidth": 0.8,
+        "groupWidth": 0.7,
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "type": "timeseries",
+      "title": "Compression ratio",
+      "description": "One point per compressed file, at the start of its data.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    c.ratio\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "raw size / compressed size"
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "type": "timeseries",
+      "title": "Bits on disk per sample",
+      "description": "FLAC bytes x 8 / number of samples, one point per compressed file. The raw files use 64 bits per sample.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    c.bits_on_disk\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "bits per sample"
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "type": "table",
+      "title": "Skipped and failed compressions",
+      "description": "Files whose FLAC copy is not kept, with the reason. 'skipped': copies are off, or the file is small, was not read cleanly or has no usable time base, or no copy of it can be made at all. 'failed': the copy could not be made or kept, for example on a full disk; the worker tries again every hour. 'verified': the copy, made in a scratch folder if it is not kept, was read back equal to the raw data, so the file has its numbers; false: the file has no numbers (check flac_copy in 'Failed checks' on dashboard POLONAISE DQ - Overview). The failed copies and the files that are not verified come first, then the others; newest data first in each, at most 200. t_start is the start of the data in Central European time.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t_start,\n    f.name,\n    f.fs_hz,\n    c.status,\n    c.verified,\n    c.reason,\n    f.size_bytes\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status IN ('skipped', 'failed')\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC\nLIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "t_start"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 260
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "fs_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "size_bytes"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    }
+  ]
+}

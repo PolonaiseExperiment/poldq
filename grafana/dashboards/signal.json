@@ -1,0 +1,2088 @@
+{
+  "uid": "poldq-signal",
+  "title": "POLONAISE DQ - Signal",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "links": [
+    {
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/poldq-overview",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Overview",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Timeline",
+      "url": "/d/poldq-timeline",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Timeline",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Storage",
+      "url": "/d/poldq-storage",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Storage",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "run",
+        "label": "Run",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "run",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC"
+        },
+        "definition": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "mode",
+        "label": "Mode",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "mode",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT coalesce(m.name, '(no modes)') AS mode\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT DISTINCT name\n    FROM mode_settings\n) AS m ON true\nORDER BY m.name"
+        },
+        "definition": "SELECT coalesce(m.name, '(no modes)') AS mode\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT DISTINCT name\n    FROM mode_settings\n) AS m ON true\nORDER BY m.name",
+        "refresh": 2,
+        "sort": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "file",
+        "label": "File",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "file",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    coalesce(f.name, '(no file in this time range)') AS __text,\n    coalesce(f.path, '(no file in this time range)') AS __value\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT name, path, t_start\n    FROM files\n    WHERE t_end >= $__timeFrom()::timestamptz\n      AND t_start <= $__timeTo()::timestamptz\n      AND run IN (${run:sqlstring})\n    ORDER BY t_start DESC\n    LIMIT 1000\n) AS f ON true\nORDER BY f.t_start DESC"
+        },
+        "definition": "SELECT\n    coalesce(f.name, '(no file in this time range)') AS __text,\n    coalesce(f.path, '(no file in this time range)') AS __value\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT name, path, t_start\n    FROM files\n    WHERE t_end >= $__timeFrom()::timestamptz\n      AND t_start <= $__timeTo()::timestamptz\n      AND run IN (${run:sqlstring})\n    ORDER BY t_start DESC\n    LIMIT 1000\n) AS f ON true\nORDER BY f.t_start DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": false,
+        "includeAll": false,
+        "options": [],
+        "regex": "",
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "type": "timeseries",
+      "title": "Chunk RMS",
+      "description": "RMS of each chunk after mean removal. Each point is the mean over one time bucket. The line stops where a bucket has no data.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    avg(c.rms) AS rms\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": ""
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 0
+      },
+      "type": "timeseries",
+      "title": "Chunk peak-to-peak",
+      "description": "Maximum minus minimum of each chunk. Each point is the largest value in one time bucket. The line stops where a bucket has no data.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.p2p) AS p2p\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": ""
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "type": "timeseries",
+      "title": "Chunk kurtosis",
+      "description": "Excess kurtosis of each chunk; spikes push it up, Gaussian noise gives 0. Each point is the largest value in one time bucket. The line stops where a bucket has no data.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.kurtosis) AS kurtosis\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": ""
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 0,
+        "y": 7
+      },
+      "type": "timeseries",
+      "title": "Readout: min and max",
+      "description": "The lowest and the highest sample of each chunk; each point is the extreme of one time bucket. An output at the end of its range (railed) shows as min or max standing at a fixed value. The line stops where a bucket has no data.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    min(c.min) AS \"min\",\n    max(c.max) AS \"max\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": ""
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 6,
+        "y": 7
+      },
+      "type": "timeseries",
+      "title": "Readout: largest step in 0.5 ms",
+      "description": "The largest change of the signal over 0.5 ms in each chunk; each point is the largest of one time bucket. A change counts as a jump (a flux jump, or a reset of the flux-locked loop) when it is larger than 30 times the usual spread of such changes in its chunk and at least metrics.jump_min_v; the dashed line is that floor, 0.1 V by default. 1 to 9 jumps in a chunk make it 'jump (inferred)', 10 or more 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview. Log scale: a time bucket whose output stood still all the time has a change of 0, which is not drawn; see 'Readout: longest flat run'.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.max_step_v) AS max_step_v\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "text",
+                "value": 0.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 6,
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 12,
+        "y": 7
+      },
+      "type": "timeseries",
+      "title": "Readout: jumps per chunk",
+      "description": "The number of jumps in a chunk (see 'Readout: largest step in 0.5 ms'); each point is the most of one chunk in the time bucket. Changes less than 2 ms apart count as one jump. The dashed line is 10: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview; 1 to 9 make it 'jump (inferred)'.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.n_jumps) AS n_jumps\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "",
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "text",
+                "value": 10
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 7,
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 18,
+        "y": 7
+      },
+      "type": "timeseries",
+      "title": "Readout: longest flat run",
+      "description": "The longest stretch of identical samples in each chunk, in seconds; each point is the longest of one time bucket. A working readout always shows some noise, and an unlocked loop rails at a constant value. The dashed line is 0.1 s: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview. Log scale.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.flat_s) AS flat_s\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "text",
+                "value": 0.1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 8,
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      },
+      "type": "timeseries",
+      "title": "Band power",
+      "description": "The power of the signal in each low-frequency band (table band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where the springs of a vibration isolation resonate), and in the lines of a pulse-tube cooler alone ('pulse-tube lines', chunks.pt_power_v2; only with metrics.pulse_tube_hz), in V^2. Each point is the mean over one time bucket. The pulse-tube lines and the tracked modes of the sample are left out of the bands. With a working readout these bands and lines hold most of the signal's variance; when they hold less than 10 % of it, a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview. Dashboard POLONAISE DQ - Modes shows the square root of the same numbers, in volts. Log scale.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(x.t, $__interval, NULL) AS \"time\",\n    x.series AS metric,\n    avg(x.power_v2) AS power_v2\nFROM (\n    SELECT b.t, lpad(to_char(b.f_lo, 'FM9990.00'), 7) || ' to ' || to_char(b.f_hi, 'FM9990.00') || ' Hz' AS series, b.power_v2\n    FROM band_power b\n    JOIN files f USING (path)\n    WHERE $__timeFilter(b.t)\n      AND f.run IN (${run:sqlstring})\n    UNION ALL\n    SELECT c.t, 'pulse-tube lines' AS series, c.pt_power_v2 AS power_v2\n    FROM chunks c\n    JOIN files f USING (path)\n    WHERE $__timeFilter(c.t)\n      AND f.run IN (${run:sqlstring})\n      AND c.pt_power_v2 IS NOT NULL\n) AS x\nGROUP BY 1, 2\nORDER BY 1, 2"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "sci",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "V^2",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 9,
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "type": "table",
+      "title": "Readout: chunks not in lock (inferred)",
+      "description": "Every chunk whose SQUID readout the worker infers to be not in lock (view readout_state), with the rule that decided (reason): the output stood still, many jumps, the low bands holding less than 10 % of the variance (lf_share), or 1 to 9 jumps; 'no data' and 'unknown' chunks too. The state is INFERRED from the signal: nothing records the lock. t is the start of the chunk (Central European time); max_step_v the largest change over 0.5 ms (volts); flat_s the longest run of identical samples (seconds). Newest first, at most 200.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    to_char(r.t AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN r.t AT TIME ZONE 'Europe/Berlin' - (r.t AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t,\n    r.run,\n    f.name,\n    r.state,\n    r.reason,\n    r.n_jumps,\n    r.max_step_v,\n    r.flat_s,\n    r.lf_share\nFROM readout_state r\nJOIN files f USING (path)\nWHERE $__timeFilter(r.t)\n  AND r.state <> 'in lock'\n  AND r.path = ANY (ARRAY(\n      SELECT f2.path\n      FROM files f2\n      WHERE f2.t_end >= $__timeFrom()::timestamptz\n        AND f2.t_start <= $__timeTo()::timestamptz\n        AND f2.run IN (${run:sqlstring})\n  ))\nORDER BY r.t DESC\nLIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "t"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 260
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "state"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "in lock": {
+                        "text": "in lock (inferred)",
+                        "color": "green",
+                        "index": 0
+                      },
+                      "unknown": {
+                        "text": "unknown",
+                        "color": "#808080",
+                        "index": 1
+                      },
+                      "no data": {
+                        "text": "no data",
+                        "color": "#808080",
+                        "index": 2
+                      },
+                      "jump": {
+                        "text": "jump (inferred)",
+                        "color": "yellow",
+                        "index": 3
+                      },
+                      "out of lock": {
+                        "text": "out of lock (inferred)",
+                        "color": "red",
+                        "index": 4
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max_step_v"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "volt"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "flat_s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lf_share"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reason"
+            },
+            "properties": [
+              {
+                "id": "custom.wrapText",
+                "value": true
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 10,
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 0,
+        "y": 28
+      },
+      "type": "timeseries",
+      "title": "Mode frequency, deviation from median",
+      "description": "Peak frequency of each tracked mode minus that mode's median over the visible time range (the medians are in the table on the right). Each point is the mean over one time bucket; the line stops where a bucket has no data. Filtered by the Mode variable.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "WITH sel AS (\n    SELECT m.t, m.mode, m.freq_hz\n    FROM modes m\n    JOIN files f USING (path)\n    WHERE $__timeFilter(m.t)\n      AND f.run IN (${run:sqlstring})\n      AND m.mode IN (${mode:sqlstring})\n),\nref AS (\n    SELECT\n        mode,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY freq_hz) AS f_median\n    FROM sel\n    GROUP BY mode\n)\nSELECT\n    $__timeGroup(sel.t, $__interval, NULL) AS \"time\",\n    sel.mode AS metric,\n    avg(sel.freq_hz - ref.f_median) AS deviation\nFROM sel\nJOIN ref USING (mode)\nGROUP BY 1, 2\nORDER BY 1, 2"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "hertz",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": ""
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 11,
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 9,
+        "y": 28
+      },
+      "type": "timeseries",
+      "title": "Mode SNR",
+      "description": "Peak over median PSD in the search window of each tracked mode. Each point is the mean over one time bucket; the line stops where a bucket has no data. Filtered by the Mode variable.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(m.t, $__interval, NULL) AS \"time\",\n    m.mode AS metric,\n    avg(m.snr_db) AS snr_db\nFROM modes m\nJOIN files f USING (path)\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\nGROUP BY 1, 2\nORDER BY 1, 2"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dB",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": ""
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 12,
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 18,
+        "y": 28
+      },
+      "type": "table",
+      "title": "Mode summary",
+      "description": "Per tracked mode over the visible time range: median peak frequency (the zero of the plot on the left), largest minus smallest peak frequency, and median SNR.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    m.mode,\n    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS median_hz,\n    max(m.freq_hz) - min(m.freq_hz) AS spread_hz,\n    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS median_snr_db\nFROM modes m\nJOIN files f USING (path)\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\nGROUP BY m.mode\nORDER BY m.mode"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "median_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "spread_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "median_snr_db"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dB"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 13,
+      "gridPos": {
+        "h": 10,
+        "w": 14,
+        "x": 0,
+        "y": 35
+      },
+      "type": "heatmap",
+      "title": "Spectrogram",
+      "description": "PSD in dB (10 log10 V^2/Hz) per frequency band and time bucket, averaged over the chunks in the bucket. The bands are log-spaced; each label is the lower edge of its band. Empty stretches are times without data. The last bucket, the one the end of the time range falls into, is not drawn.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(t, $__interval, NULL) + $__interval_ms / 1000.0 AS \"time\",\n    f_lo::text AS metric,\n    avg(psd_db) AS psd_db\nFROM spectrogram_long\nWHERE $__timeFilter(t)\n  AND run IN (${run:sqlstring})\nGROUP BY 1, 2\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "calculate": false,
+        "rowsFrame": {
+          "layout": "ge",
+          "value": "PSD"
+        },
+        "yAxis": {
+          "axisPlacement": "left",
+          "unit": "hertz",
+          "reverse": false
+        },
+        "cellValues": {
+          "unit": "dB"
+        },
+        "color": {
+          "mode": "scheme",
+          "scheme": "Blues",
+          "fill": "dark-orange",
+          "scale": "exponential",
+          "exponent": 0.5,
+          "steps": 64,
+          "reverse": false
+        },
+        "filterValues": {
+          "le": -1000000000.0
+        },
+        "cellGap": 0,
+        "showValue": "never",
+        "legend": {
+          "show": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "yHistogram": false,
+          "showColorScale": true
+        },
+        "exemplars": {
+          "color": "rgba(255,0,255,0.7)"
+        }
+      },
+      "interval": "2m",
+      "maxDataPoints": 300
+    },
+    {
+      "id": 14,
+      "gridPos": {
+        "h": 10,
+        "w": 10,
+        "x": 14,
+        "y": 35
+      },
+      "type": "xychart",
+      "title": "Amplitude spectrum of one file",
+      "description": "The amplitude spectral density (the square root of the Welch PSD) of the file chosen with the File variable, on log-log axes. 'run median' is the median, per frequency bin, over the files of the same run and sample rate that start in the time range, and over the newest 200 of them if there are more.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH chosen AS (\n    SELECT run, round(fs_hz) AS fs\n    FROM files\n    WHERE path IN (${file:sqlstring})\n),\nsel AS (\n    SELECT freq_hz, psd\n    FROM spectra_long\n    WHERE path IN (${file:sqlstring})\n),\nnewest AS (\n    SELECT f.path\n    FROM files f\n    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 200\n),\nmed AS (\n    SELECT\n        s.freq_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd\n    FROM newest\n    JOIN spectra_long s USING (path)\n    GROUP BY s.freq_hz\n)\nSELECT\n    sel.freq_hz,\n    sqrt(sel.psd) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nLEFT JOIN med USING (freq_hz)\nWHERE sel.freq_hz > 0\n  AND sel.psd > 0\nORDER BY sel.freq_hz"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "sci",
+          "custom": {
+            "show": "lines",
+            "lineWidth": 1,
+            "axisLabel": "V/\u221aHz",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "freq_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "frequency"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "this file"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run median"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#808080"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "mapping": "auto",
+        "series": [
+          {
+            "x": {
+              "matcher": {
+                "id": "byName",
+                "options": "freq_hz"
+              }
+            }
+          }
+        ],
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 15,
+      "gridPos": {
+        "h": 9,
+        "w": 14,
+        "x": 0,
+        "y": 45
+      },
+      "type": "xychart",
+      "title": "Low-frequency spectrum of one file",
+      "description": "The low end of the spectrum of the file chosen with the File variable, at the resolution of one chunk (1/60 Hz by default): the springs of the vibration isolation and the lines of a pulse-tube cooler (its frequency and every multiple of it) stand side by side. 'run median' is the median over the newest 100 files of the same run and sample rate that start in the time range. A spring line well above the median means that this spring is moving more than usual; its motion can reach the modes above it.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH chosen AS (\n    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    WHERE f.path IN (${file:sqlstring})\n),\nnewest AS (\n    SELECT l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 100\n),\nmed AS (\n    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd\n    FROM newest n\n    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)\n    GROUP BY u.i\n)\nSELECT\n    (u.i - 1) * c.df_hz AS freq_hz,\n    sqrt(nullif(u.psd, 0)) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM chosen c\nCROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)\nLEFT JOIN med USING (i)\nWHERE (u.i - 1) * c.df_hz >= 0.2\nORDER BY u.i"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "sci",
+          "custom": {
+            "show": "lines",
+            "lineWidth": 1,
+            "axisLabel": "V/\u221aHz",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "freq_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "frequency"
+              },
+              {
+                "id": "custom.scaleDistribution",
+                "value": {
+                  "type": "linear"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "this file"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "run median"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#808080"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "mapping": "auto",
+        "series": [
+          {
+            "x": {
+              "matcher": {
+                "id": "byName",
+                "options": "freq_hz"
+              }
+            }
+          }
+        ],
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "gridPos": {
+        "h": 9,
+        "w": 10,
+        "x": 14,
+        "y": 45
+      },
+      "type": "timeseries",
+      "title": "Detection noise beside each mode (pm/\u221aHz)",
+      "description": "The detection noise near each mode, as a motion of the magnet (view mode_temperature, noise_psd): how small a motion the readout can see. It is the noise 2 to 6 half widths of the search window below and above the mode's frequency, from the side with less noise: right next to the line the mode's own motion under the force noise is often larger. Each point is the mean over one time bucket. A step in all modes at once is a change of the SQUID, its gain or its tuning. A mode without a calibration has no line.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    $__timeGroup(m.t, $__interval, NULL) AS \"time\",\n    m.mode AS metric,\n    1e12 * sqrt(avg(m.noise_psd)) AS noise\nFROM mode_temperature m\nJOIN files f USING (path)\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\nGROUP BY 1, 2\nORDER BY 1, 2"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: pm/\u221aHz",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "spanNulls": false,
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            }
+          },
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "2m"
+    },
+    {
+      "id": 17,
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "type": "timeseries",
+      "title": "Detected lines",
+      "description": "The strongest narrow lines the worker found in the mean spectrum of each file, one point per line at the start of the file; 'rank 01' is the strongest. A mode shows as a row of points at one frequency. Use it to choose f0 in 'Edit mode settings'. Times in Central European time.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    'rank ' || lpad(d.rank::text, greatest(length(d.rank::text), 2), '0') AS metric,\n    d.f_hz\nFROM detected_lines d\nJOIN files f USING (path)\nWHERE $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1, 2"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "hertz",
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 3,
+            "showPoints": "always",
+            "axisLabel": "frequency",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "gridPos": {
+        "h": 11,
+        "w": 12,
+        "x": 0,
+        "y": 63
+      },
+      "type": "table",
+      "title": "Mode settings",
+      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with the change (not checked), and then nothing else changes the row. conv_per_v (m/V), modal_mass (kg) and the quality factor q are the calibration. Current state: not affected by the time range or the run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    s.levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    s.source,\n    s.updated_by\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null",
+                      "result": {
+                        "text": "not known yet",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "half_width_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "conv_per_v"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "modal_mass"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "q"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 19,
+      "gridPos": {
+        "h": 11,
+        "w": 7,
+        "x": 12,
+        "y": 63
+      },
+      "type": "volkovlabs-form-panel",
+      "title": "Edit mode settings",
+      "description": "Choose a mode, change its values and press Save. From then on the row is yours: neither the worker nor its configuration changes it again. New files use the values from the worker's next pass; files already stored keep their results until they are processed again (poldq-reprocess), except that the calibration applies to every file of the levitation at once. To let the worker detect f0 again, empty the f0 field and save. Anyone who can open this dashboard can save here: every Grafana user, role Viewer included, and with anonymous access anyone who reaches Grafana. updated_by holds the login the browser sends with the change; Grafana does not check it.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "6.3.6",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT s.levitation || '/' || s.name AS key FROM mode_settings s JOIN levitations l ON l.name = s.levitation ORDER BY l.since DESC, s.name"
+        }
+      ],
+      "options": {
+        "sync": false,
+        "initial": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst key = /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));\nconst levitation = key ? \"'\" + key[1] + \"'\" : 'NULL';\nconst name = key ? \"'\" + key[2] + \"'\" : 'NULL';\nreturn { levitation, name };",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "SELECT levitation || '/' || name AS key, f0_hz, half_width_hz, check_snr, conv_per_v, modal_mass, q\nFROM mode_settings\nWHERE levitation = ${payload.levitation} AND name = ${payload.name}"
+          },
+          "code": "",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "updateEnabled": "auto",
+        "update": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst key = /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));\nconst levitation = key ? \"'\" + key[1] + \"'\" : 'NULL';\nconst name = key ? \"'\" + key[2] + \"'\" : 'NULL';\nconst optional = (raw, what) => {\n  const text = String(raw ?? '').trim();\n  const number = Number(text);\n  return text === '' ? 'NULL'\n    : (Number.isFinite(number) && number > 0 ? String(number) : \"'\" + what + \" must be empty or a positive number'\");\n};\nconst halfWidth = Number(value.half_width_hz);\nreturn {\n  levitation,\n  name,\n  f0_hz: optional(value.f0_hz, 'f0'),\n  half_width_hz: Number.isFinite(halfWidth) && halfWidth > 0 ? String(halfWidth)\n    : \"'half width must be a positive number of Hz'\",\n  check_snr: value.check_snr === true ? 'true' : 'false',\n  conv_per_v: optional(value.conv_per_v, 'calibration'),\n  modal_mass: optional(value.modal_mass, 'mass'),\n  q: optional(value.q, 'Q'),\n};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "UPDATE mode_settings\nSET f0_hz = ${payload.f0_hz},\n    half_width_hz = ${payload.half_width_hz},\n    check_snr = ${payload.check_snr},\n    conv_per_v = ${payload.conv_per_v},\n    modal_mass = ${payload.modal_mass},\n    q = ${payload.q},\n    source = CASE WHEN ${payload.f0_hz} IS NULL THEN 'auto' ELSE 'manual' END,\n    updated_at = now(),\n    updated_by = ${__user.login:sqlstring}\nWHERE levitation = ${payload.levitation} AND name = ${payload.name}\nRETURNING name"
+          },
+          "code": "const frames = (context.panel.response && context.panel.response.data) || [];\nif (!context.panel.response) {\n  return;\n}\nif (frames.some((frame) => frame.length > 0)) {\n  context.grafana.notifySuccess(['Mode settings', 'Saved. The worker uses it from its next pass.']);\n  context.grafana.refresh();\n} else {\n  context.grafana.notifyError(['Mode settings', 'Nothing saved: choose a mode first.']);\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": true
+        },
+        "resetAction": {
+          "mode": "initial",
+          "code": "",
+          "datasource": "",
+          "getPayload": "",
+          "payload": {},
+          "confirm": false
+        },
+        "buttonGroup": {
+          "orientation": "left",
+          "size": "md"
+        },
+        "submit": {
+          "variant": "primary",
+          "text": "Save",
+          "icon": "save",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "reset": {
+          "variant": "hidden",
+          "text": "Reset",
+          "icon": "process",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "saveDefault": {
+          "variant": "hidden",
+          "text": "Save Default",
+          "icon": "save"
+        },
+        "elements": [
+          {
+            "uid": "mode-settings-key",
+            "id": "key",
+            "title": "Levitation/mode",
+            "type": "select",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "The mode to change.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "optionsSource": "Query",
+            "options": [],
+            "allowCustomValue": false,
+            "queryOptions": {
+              "source": "A",
+              "value": "key",
+              "label": "key"
+            }
+          },
+          {
+            "uid": "mode-settings-f0_hz",
+            "id": "f0_hz",
+            "title": "f0 (Hz)",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Centre frequency. Empty: not known, the worker detects it.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "f0_hz"
+          },
+          {
+            "uid": "mode-settings-half_width_hz",
+            "id": "half_width_hz",
+            "title": "Half width (Hz)",
+            "type": "number",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "The peak is searched within f0 +- this.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": 0.5,
+            "min": 0.001,
+            "fieldName": "half_width_hz"
+          },
+          {
+            "uid": "mode-settings-check_snr",
+            "id": "check_snr",
+            "title": "Check SNR",
+            "type": "boolean",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Whether a weak line makes a file warn.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": false,
+            "fieldName": "check_snr"
+          },
+          {
+            "uid": "mode-settings-conv_per_v",
+            "id": "conv_per_v",
+            "title": "Calibration (m/V)",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Motion per volt, e.g. 2e-7 (rad/V with a moment of inertia as mass). Empty: not known, no temperature.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "conv_per_v"
+          },
+          {
+            "uid": "mode-settings-modal_mass",
+            "id": "modal_mass",
+            "title": "Mass (kg)",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Modal mass, e.g. 1e-6. Empty: not known, no temperature.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "modal_mass"
+          },
+          {
+            "uid": "mode-settings-q",
+            "id": "q",
+            "title": "Quality factor Q",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Frequency over the width of the resonance, e.g. 1e6; empty: not known, no temperature from the force noise.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "q"
+          }
+        ],
+        "layout": {
+          "variant": "single",
+          "sections": [],
+          "padding": 10,
+          "orientation": "horizontal",
+          "sectionVariant": "default"
+        },
+        "confirmModal": {
+          "title": "Save mode settings",
+          "body": "New files use these values from the worker's next pass; the calibration applies to every file of the levitation at once.",
+          "columns": {
+            "include": [
+              "name",
+              "oldValue",
+              "newValue"
+            ],
+            "name": "Field",
+            "oldValue": "Old value",
+            "newValue": "New value"
+          },
+          "confirm": "Save",
+          "cancel": "Cancel",
+          "elementDisplayMode": "all"
+        },
+        "elementValueChanged": "if (context.element.id === 'key' && context.panel.initialRequest) {\n  context.panel.initialRequest();\n}"
+      }
+    },
+    {
+      "id": 20,
+      "gridPos": {
+        "h": 11,
+        "w": 5,
+        "x": 19,
+        "y": 63
+      },
+      "type": "volkovlabs-form-panel",
+      "title": "Begin a levitation",
+      "description": "The frequencies of the modes change every time the magnet is cooled down. Give the new levitation a name and the time it began; the worker then processes the files from that time on again, takes the strongest lines as the modes, the lowest as mode1, and measures those files once more with them. Then check the frequencies and set the calibration in 'Edit mode settings'. A name that exists moves the start of that levitation; a levitation entered by mistake is put out of use by a start far in the future. 'default' holds the data before the first levitation and cannot move, and every levitation begins after 1970. Anyone who can open this dashboard can save here.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "6.3.6",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT name FROM levitations ORDER BY since DESC"
+        }
+      ],
+      "options": {
+        "sync": false,
+        "initial": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "return {};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "SELECT name FROM levitations WHERE name IS NULL"
+          },
+          "code": "",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "updateEnabled": "auto",
+        "update": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst name = String(value.name ?? '').trim();\nconst since = String(value.since ?? '').trim();\nreturn {\n  name: /^[A-Za-z0-9_.-]+$/.test(name) && name !== 'default' ? \"'\" + name + \"'\" : \"''\",\n  since: /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}$/.test(since) ? \"'\" + since + \" Europe/Berlin'\"\n    : \"'the time must look like 2030-03-10 14:00'\",\n};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "INSERT INTO levitations (name, since, updated_by)\nVALUES (${payload.name}, ${payload.since}, ${__user.login:sqlstring})\nON CONFLICT (name) DO UPDATE SET since = EXCLUDED.since, updated_by = EXCLUDED.updated_by\nRETURNING name"
+          },
+          "code": "const frames = (context.panel.response && context.panel.response.data) || [];\nif (!context.panel.response) {\n  return;\n}\nif (frames.some((frame) => frame.length > 0)) {\n  context.grafana.notifySuccess(['Levitation', 'Saved. The worker processes the files after its start again.']);\n  context.grafana.refresh();\n} else {\n  context.grafana.notifyError(['Levitation', 'Nothing saved.']);\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": true
+        },
+        "resetAction": {
+          "mode": "initial",
+          "code": "",
+          "datasource": "",
+          "getPayload": "",
+          "payload": {},
+          "confirm": false
+        },
+        "buttonGroup": {
+          "orientation": "left",
+          "size": "md"
+        },
+        "submit": {
+          "variant": "primary",
+          "text": "Save",
+          "icon": "save",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "reset": {
+          "variant": "hidden",
+          "text": "Reset",
+          "icon": "process",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "saveDefault": {
+          "variant": "hidden",
+          "text": "Save Default",
+          "icon": "save"
+        },
+        "elements": [
+          {
+            "uid": "mode-settings-name",
+            "id": "name",
+            "title": "Name",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Letters, digits, '_', '.' and '-'. A name that exists moves the start of that levitation; 'default' cannot move.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          },
+          {
+            "uid": "mode-settings-since",
+            "id": "since",
+            "title": "Since",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "When it began, Central European time, like 2030-03-10 14:00.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          }
+        ],
+        "layout": {
+          "variant": "single",
+          "sections": [],
+          "padding": 10,
+          "orientation": "horizontal",
+          "sectionVariant": "default"
+        },
+        "confirmModal": {
+          "title": "Begin a levitation",
+          "body": "Every file from this time on is processed again, with new modes.",
+          "columns": {
+            "include": [
+              "name",
+              "oldValue",
+              "newValue"
+            ],
+            "name": "Field",
+            "oldValue": "Old value",
+            "newValue": "New value"
+          },
+          "confirm": "Save",
+          "cancel": "Cancel",
+          "elementDisplayMode": "all"
+        },
+        "elementValueChanged": ""
+      }
+    }
+  ]
+}

@@ -1,0 +1,421 @@
+{
+  "apiVersion": 1,
+  "groups": [
+    {
+      "orgId": 1,
+      "name": "poldq",
+      "folder": "POLONAISE",
+      "interval": "1m",
+      "rules": [
+        {
+          "uid": "poldq-heartbeat",
+          "title": "poldq worker stopped or failing",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "poldq-pg",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "grafana-postgresql-datasource",
+                  "uid": "poldq-pg"
+                },
+                "editorMode": "code",
+                "rawQuery": true,
+                "format": "time_series",
+                "rawSql": "SELECT\n    now() AS \"time\",\n    coalesce((\n        SELECT CASE WHEN ok THEN extract(epoch FROM now() - at) ELSE 1e9 END\n        FROM heartbeat\n        ORDER BY at DESC\n        LIMIT 1\n    ), 1e9)::float8 AS age_s",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "reducer": "last",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "B",
+                "conditions": [
+                  {
+                    "type": "query",
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        1800
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "C"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    }
+                  }
+                ],
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Alerting",
+          "for": "5m",
+          "annotations": {
+            "summary": "The poldq worker has not reported for 30 minutes, or its last pass failed.",
+            "description": "Table heartbeat has no row newer than 30 minutes (or no row at all, or the database cannot be queried), or the newest row says that the last pass over the archive failed as a whole, for example because the archive is not mounted. New files are not being checked or compressed. The worker's own message is in 'Worker status' on dashboard POLONAISE DQ - Overview; then check 'systemctl status poldq'."
+          },
+          "labels": {
+            "service": "poldq",
+            "severity": "critical"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "poldq-bad-file",
+          "title": "poldq file bad, unreadable or not copied",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "poldq-pg",
+              "relativeTimeRange": {
+                "from": 7200,
+                "to": 0
+              },
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "grafana-postgresql-datasource",
+                  "uid": "poldq-pg"
+                },
+                "editorMode": "code",
+                "rawQuery": true,
+                "format": "time_series",
+                "rawSql": "SELECT\n    now() AS \"time\",\n    (\n        (SELECT count(*)\n           FROM files f\n           LEFT JOIN compression c USING (path)\n          WHERE f.t_start IS NOT NULL\n            AND f.t_end > now() - interval '7 days'\n            AND (c.status = 'failed'\n                 OR (f.quality = 'bad' AND $__timeFilter(f.processed_at))))\n        + (SELECT count(*) FROM unreadable_files\n            WHERE $__timeFilter(processed_at)\n              AND mtime > now() - interval '7 days')\n    )::float8 AS n_files",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "reducer": "last",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "B",
+                "conditions": [
+                  {
+                    "type": "query",
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "C"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    }
+                  }
+                ],
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "0s",
+          "annotations": {
+            "summary": "A data file checked in the last 2 hours is bad or unreadable, or a FLAC copy failed.",
+            "description": "The worker checked a file in the last 2 hours and found it bad or could not read it, or the FLAC copy of a file could not be written. Only files with data of the last 7 days count (for a file that could not be read: modified in the last 7 days). The worker tries a file it could not read again every hour, so this alert keeps firing until the file can be read, or is 7 days old. A failed copy counts until the copy is made, or the data are 7 days old. For a file that is bad for a reason inside it, or of a kind the reader does not take, the alert ends by itself after 2 hours. If many copies fail at once, the output disk is probably full, nearly full or cannot be written to; while it is nearly full the worker makes no copies, and 'Worker status' says 'copies paused' at every scan and while the worker is idle. See the tables 'Failed checks' and 'Unreadable files' on dashboard POLONAISE DQ - Overview and 'Skipped and failed compressions' on dashboard POLONAISE DQ - Storage; set the time range to 7 days if the file is not listed."
+          },
+          "labels": {
+            "service": "poldq",
+            "severity": "warning"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "poldq-no-new-file",
+          "title": "poldq no new data file",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "poldq-pg",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "grafana-postgresql-datasource",
+                  "uid": "poldq-pg"
+                },
+                "editorMode": "code",
+                "rawQuery": true,
+                "format": "time_series",
+                "rawSql": "SELECT\n    now() AS \"time\",\n    coalesce(extract(epoch FROM now() - max(t_end)), 1e9)::float8 AS age_s\nFROM files",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "reducer": "last",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "B",
+                "conditions": [
+                  {
+                    "type": "query",
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        10800
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "C"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    }
+                  }
+                ],
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "KeepLast",
+          "for": "0s",
+          "annotations": {
+            "summary": "No data file has ended in the last 3 hours.",
+            "description": "The newest data in the database ended more than 3 hours ago, or the database holds no data at all. If the alert for the worker fires as well, start there: an archive that is not mounted, for example, makes every pass fail. Otherwise check in this order. 1: 'files pending' on dashboard POLONAISE DQ - Overview. If files are waiting, the worker is behind or is processing the archive again. 2: the newest run folder in the archive against archive.runs and archive.ignore_file in the worker's configuration (/etc/poldq/poldq.toml on NixOS). A folder that is not in scope is skipped without any message, and the worker still reports a pass that worked. 3: the DAQ; it may have stopped writing files."
+          },
+          "labels": {
+            "service": "poldq",
+            "severity": "critical"
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "poldq-readout",
+          "title": "poldq readout out of lock (inferred)",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "datasourceUid": "poldq-pg",
+              "relativeTimeRange": {
+                "from": 7200,
+                "to": 0
+              },
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "grafana-postgresql-datasource",
+                  "uid": "poldq-pg"
+                },
+                "editorMode": "code",
+                "rawQuery": true,
+                "format": "time_series",
+                "rawSql": "SELECT\n    now() AS \"time\",\n    count(DISTINCT r.path)::float8 AS n_files\nFROM readout_state r\nWHERE r.state = 'out of lock'\n  AND r.path = ANY (ARRAY(\n      SELECT f.path\n      FROM files f\n      WHERE $__timeFilter(f.processed_at)\n        AND f.t_end > now() - interval '7 days'\n  ))",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "B",
+                "type": "reduce",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "reducer": "last",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "B",
+                "conditions": [
+                  {
+                    "type": "query",
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    },
+                    "operator": {
+                      "type": "and"
+                    },
+                    "query": {
+                      "params": [
+                        "C"
+                      ]
+                    },
+                    "reducer": {
+                      "type": "last",
+                      "params": []
+                    }
+                  }
+                ],
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "KeepLast",
+          "for": "0s",
+          "annotations": {
+            "summary": "In a data file checked in the last 2 hours, the SQUID readout is out of lock (inferred from the signal) in at least one chunk.",
+            "description": "No signal records whether the SQUID is locked: view readout_state infers it from the recorded signal, chunk by chunk. A chunk is out of lock (inferred) when the output stood still for 0.1 s or longer, when it holds 10 or more jumps, or when the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance. This rule counts the files checked in the last 2 hours with at least one such chunk. Only files with data of the last 7 days count, so processing old data again does not fire it; it ends by itself 2 hours after the last such file was checked. A file that ends in zeros (an aborted acquisition) also reads out of lock in its last chunk. See 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview, and the 'Readout' panels on dashboard POLONAISE DQ - Signal. If the readout did lose lock, check the SQUID electronics and lock it again."
+          },
+          "labels": {
+            "service": "poldq",
+            "severity": "warning"
+          },
+          "isPaused": false
+        }
+      ]
+    }
+  ]
+}

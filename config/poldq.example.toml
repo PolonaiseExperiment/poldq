@@ -1,0 +1,179 @@
+# poldq configuration. Copy to poldq.toml and edit.
+# Every key here can be overridden by an environment variable
+# POLDQ_<SECTION>_<KEY> in upper case, e.g. POLDQ_DATABASE_DSN.
+
+[archive]
+# Root of the raw data archive (the mounted folder). NEVER written to.
+root = "/data/polonaise"
+# Only these top-level folders are processed. Empty list = all folders
+# not excluded by `ignore_file`. A folder that is not listed is skipped
+# without a message: add every new run, or leave this empty and use
+# `ignore_file`.
+runs = []
+# A file naming top-level folders to skip, one per line, in the format of
+# polonaise_data_pipeline/archive_ignore.txt (optional). The NixOS module
+# sets this to that file, so the old runs listed there are skipped. With
+# runs = [] and no ignore file the whole archive is processed.
+ignore_file = ""
+# File patterns to process, relative to a run folder.
+patterns = ["**/*.tdms"]
+# Skip files modified in the last N minutes (they may still be being written).
+skip_recent_minutes = 15
+
+[database]
+# libpq connection string. On NixOS the worker uses peer auth over the socket.
+dsn = "postgresql:///poldq?host=/run/postgresql"
+
+[worker]
+# Seconds the worker sleeps between the end of one pass and the next scan.
+# Keep it well below the 30 minutes of the heartbeat alert.
+scan_interval_s = 300
+# Files processed in parallel. Each needs about 1.6 GB of RAM while it is
+# worked on.
+jobs = 2
+# Seconds one file may take, from the start of its process to its result
+# (0 = no limit). A process without a result by then is killed, so that a
+# read that hangs on a stalled network share cannot stall the worker for
+# ever. The file is tried again in the next pass, and stored as failed if it
+# runs out of time twice in a row. A 240 MB file takes seconds to process,
+# but a large file read from a slow network share can take many minutes.
+file_timeout_s = 1800
+
+[metrics]
+# Length of one time-resolved chunk (rows in `chunks`, `modes`, `spectrogram`).
+# The Grafana panels group chunks into time buckets of at least 2 minutes
+# (MIN_BUCKET in grafana/build.py). If you raise chunk_s above 60, set
+# MIN_BUCKET to twice chunk_s and generate the dashboards again.
+chunk_s = 60.0
+# Welch segment length for the whole-file PSD, in seconds.
+welch_segment_s = 10.0
+# Number of log-spaced points kept for the whole-file PSD.
+spectrum_points = 2000
+# Spectrogram band grid: log-spaced between f_min and f_max, the same for
+# every file. A band above half the sample rate of a file is stored as NULL.
+# After changing these three keys run `poldq once --all`.
+spectrogram_bands = 96
+spectrogram_f_min = 1.0
+spectrogram_f_max = 2500.0
+
+# Line detection: the strongest narrow lines of each file's whole-file PSD
+# (table `detected_lines`). A line is a local maximum at least
+# detect_min_snr_db above the running median over detect_window_hz; lines
+# closer than 1 Hz count as one. At most detect_lines per file, strongest
+# first, only inside detect_band_hz = [low, high]. A file shorter than twice
+# welch_segment_s has none: its PSD averages too few segments to tell a line
+# from noise.
+detect_lines = 10
+detect_band_hz = [10.0, 500.0]
+detect_window_hz = 5.0
+detect_min_snr_db = 10.0
+
+# Power per chunk in low-frequency bands (table band_power), given as the
+# band edges: [0.5, 1, 2, ...] gives the bands 0.5-1 Hz, 1-2 Hz, ... The
+# default covers 0.5 to 15 Hz, where the springs of a vibration isolation
+# resonate. After changing it run `poldq once --all`.
+band_edges_hz = [0.5, 1.0, 2.0, 4.0, 8.0, 15.0]
+# Frequency of a pulse-tube cooler in Hz, 0 if there is none. Its lines (this
+# frequency and its harmonics below the top band edge) are left out of the
+# bands and stored on their own (chunks.pt_power_v2).
+pulse_tube_hz = 0.0
+# The readout (view readout_state): a change over 0.5 ms counts as a jump
+# (a flux jump, or a reset of the flux-locked loop) when it is larger than
+# 30 times the usual spread of such changes and at least this many volts.
+# One flux quantum is typically a few tenths of a volt at the output.
+jump_min_v = 0.1
+
+# Spectral lines to track: the modes of the levitated mass. Without a list
+# there are six, mode1 to mode6, whose frequencies the worker looks for. Set
+# them here or on the website. A list here belongs to the levitation "default",
+# which began before any file; see [[levitations]] for the others.
+#
+# The worker tracks what the database holds (tables `levitations` and
+# `mode_settings`). At `poldq init-db` and at each start it brings the rows
+# that came from here up to date, and leaves a row alone once somebody has
+# edited it on the website or the worker has found its frequency. A mode
+# removed from here stays in the table (a warning names it); to remove it, as
+# database role poldq:
+#   DELETE FROM mode_settings WHERE levitation = 'default' AND name = 'mode4';
+# `poldq file` (no database) uses the values here as they are.
+#   name           only the letters A-Z and a-z, digits, "_", "." and "-"
+#   f0_hz          expected frequency; leave it out and the worker gives the
+#                  mode the strongest line detected in a file that no other
+#                  mode tracks, and keeps it (clear it on the website to
+#                  detect again). That can be mains hum: a mode of its own
+#                  with f0_hz = 50.0 keeps that line from the others.
+#   half_width_hz  search window around f0_hz (default 0.5)
+#   check_snr      if false the line is tracked and plotted but a weak line
+#                  does not raise a warning (default false)
+#   conv_per_v     displacement per volt: m/V, or rad/V for a rotation
+#   modal_mass     kg, or the moment of inertia in kg m^2 for a rotation
+#                  Both or neither: without them a mode has an amplitude in
+#                  volts, but no temperature and no force.
+#   q              quality factor; with the two above, the temperature that
+#                  the force noise keeps the mode at
+#
+# [[metrics.modes]]
+# name = "mode1"
+# f0_hz = 40.0
+# check_snr = true
+# conv_per_v = 1.0e-7
+# modal_mass = 1.0e-6
+# q = 1.0e6
+#
+# [[metrics.modes]]
+# name = "mode2"          # the worker looks for its frequency
+
+# A levitation: from `since` on (a time with its zone), until the next one
+# begins, files are measured with these modes. Frequencies and calibrations
+# change whenever the mass is levitated anew. One can also be begun on the
+# website; files already measured are measured again by themselves.
+#
+# [[levitations]]
+# name = "second"
+# since = 2030-03-10T12:00:00Z
+# note = "a new levitation"
+# modes = [
+#   { name = "mode1", f0_hz = 42.0, conv_per_v = 1.2e-7, modal_mass = 1.0e-6 },
+#   { name = "mode2" },
+# ]
+
+[checks]
+# Intrinsic per-file checks. Run-relative checks live in src/poldq/schema.sql
+# (view file_timeline).
+max_nonfinite = 0            # more NaN/Inf samples than this -> bad
+max_trailing_zeros = 100     # more exact zeros at the end -> bad (aborted acquisition)
+min_levels = 2               # fewer distinct values -> bad (constant signal)
+max_chunk_kurtosis = 50.0    # any chunk above this -> warn (spikes)
+# Median SNR of a mode with check_snr = true below this -> warn. Pure noise
+# reads about 8 dB with the default window, so 10 only tells "line present"
+# from "line gone". Raise it once the real line strengths are known.
+min_mode_snr_db = 10.0
+
+[compression]
+# Every number the worker stores is computed from the file's FLAC copy:
+# the copy is read back from the disk and must equal the samples read from
+# the raw file bit for bit. A copy that is not kept below output_root (see
+# enabled, min_bytes and min_free_bytes) is made in a scratch directory
+# below $TMPDIR (else /tmp), read back and deleted. A file of which no
+# bit-exact copy can be made at all gets no numbers.
+# false: keep no copies (each is still made in the scratch directory).
+enabled = true
+# Where .flac + .json bundles are written, mirroring the archive layout.
+# Must be writable and must NOT be inside archive.root.
+output_root = "/var/lib/poldq/compressed"
+# Path to a checkout of PolonaiseExperiment/polonaise_data_pipeline
+# (we import pipeline.flaccodec from it; we do not copy it).
+pipeline_repo = "/var/lib/poldq/polonaise_data_pipeline"
+# The copies of files smaller than this are not kept.
+min_bytes = 10485760
+# Keep no new FLAC copy while the output disk has less than this many bytes
+# free (0 = no check). The copy then counts as failed (the file still gets
+# its numbers, from a copy in the scratch directory). The worker does not
+# read such a file again while the disk is that full (its heartbeat message
+# says "copies paused" at every scan and while it is idle). Once space is
+# freed it makes the missing copies by itself, at most 100 files per pass.
+# Everything below output_root must be on one file system: the worker
+# decides at the scan by the free space of output_root itself.
+# The NixOS module sets 10 GiB, because by default the copies share a disk
+# with PostgreSQL.
+min_free_bytes = 0
