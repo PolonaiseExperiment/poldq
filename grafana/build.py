@@ -142,6 +142,19 @@ VERDICT_COLORS = {"good": "green", "warn": "yellow", "bad": "red", "unknown": "#
 SERIES_COLOR = "blue"
 NEUTRAL = "text"  # Grafana's name for the theme's text colour
 
+# One line per mode: numbered modes have fixed colours, the same on every
+# dashboard. The hues are the first six of matplotlib's default cycle (blue,
+# orange, green, red, purple, brown), so that a mode looks as in figures
+# made with it. The shades are picked for the dark panels: neighbours in
+# the list stay apart for red-green colour-blind readers too (a distance in
+# OKLab of 8 or more under protanopia and deuteranopia, of 15 or more in
+# normal vision), and each stands out from the panel by 3:1 or more. Lines
+# cross, and not every pair is that far apart: brown is close to orange and
+# to red. Green and red are modes here, not verdicts.
+MODE_COLORS = ["#2e75a3", "#f87004", "#29ae49", "#d71712", "#9169c4", "#b26c4d"]
+# Any other mode: a colour of Grafana's palette, by its name.
+BY_MODE = {"mode": "palette-classic-by-name"}
+
 # --- the SQUID readout (view readout_state of src/poldq/schema.sql) -------------
 # Nothing records whether the SQUID is locked: the view INFERS a state per
 # chunk from the signal, and every title, text and description that shows
@@ -244,6 +257,17 @@ def thresholds(*steps: tuple[str, float | None]) -> dict:
 
 def fixed(color: str) -> dict:
     return {"mode": "fixed", "fixedColor": color}
+
+
+def mode_colors() -> list[dict]:
+    """Overrides for a panel with one series per mode: the mode whose name
+    ends in the number N has the N-th of MODE_COLORS. The series is named by
+    the mode ("mode2") or by its frequency with the mode in brackets
+    ("45.25 Hz (mode2)"). A number after a digit or a point does not count
+    ("mode12" and "45.2" are not mode 2)."""
+    return [{"matcher": {"id": "byRegexp", "options": rf"/(^|[^0-9.]){n}\)?$/"},
+             "properties": [{"id": "color", "value": fixed(color)}]}
+            for n, color in enumerate(MODE_COLORS, 1)]
 
 
 def from_one(color: str) -> dict:
@@ -1719,14 +1743,14 @@ def signal() -> Dashboard:
     # flat line, and six repeated panels do not fit a screen. The median is
     # taken over the visible time range; the table on the right gives its
     # value, so the absolute frequency is not lost.
-    by_mode = {"mode": "palette-classic-by-name"}  # a mode has the same colour in both plots
     d.row(
         7,
         timeseries(
             "Mode frequency, deviation from median",
             w=9,
             unit="hertz",
-            color=by_mode,
+            color=BY_MODE,
+            overrides=mode_colors(),
             style="line",
             min_interval=MIN_BUCKET,
             description=(
@@ -1767,7 +1791,8 @@ def signal() -> Dashboard:
             "Mode SNR",
             w=9,
             unit="dB",
-            color=by_mode,
+            color=BY_MODE,
+            overrides=mode_colors(),
             style="line",
             min_interval=MIN_BUCKET,
             description=(
@@ -1981,7 +2006,8 @@ def signal() -> Dashboard:
             unit="suffix: pm/\u221aHz",
             style="line",
             log_y=True,
-            color=by_mode,
+            color=BY_MODE,
+            overrides=mode_colors(),
             min_interval=MIN_BUCKET,
             description=(
                 "The detection noise near each mode, as a motion of the magnet (view "
@@ -2458,12 +2484,6 @@ MODE_FREQUENCY = "coalesce(to_char(s.f0_hz, 'FM9990.0') || ' Hz', m.mode)"
 
 def modes() -> Dashboard:
     d = Dashboard("modes", time_from="now-24h", refresh="1m", variables=[var_run(), var_mode()])
-    # Colours by series number: both plots have the same series (every mode,
-    # a mode without calibration too) in the same order, so a mode has the
-    # same colour in both, and the first colours of the palette are far
-    # apart. Colours by name came out nearly the same for two modes. With
-    # the Mode variable set to some modes, the colours move.
-    by_mode = {"mode": "palette-classic"}
     where = """
                 WHERE $__timeFilter(m.t)
                   AND f.run IN (${run:sqlstring})
@@ -2596,7 +2616,8 @@ def modes() -> Dashboard:
             unit="kelvin",
             style="line",
             log_y=True,
-            color=by_mode,
+            color=BY_MODE,
+            overrides=mode_colors(),
             min_interval=MIN_BUCKET,
             description=(
                 "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean "
@@ -2636,7 +2657,8 @@ def modes() -> Dashboard:
             unit="volt",
             style="line",
             log_y=True,
-            color=by_mode,
+            color=BY_MODE,
+            overrides=mode_colors(),
             min_interval=MIN_BUCKET,
             description=(
                 "For each tracked mode, the rms of its line in the SQUID signal: the square root "
@@ -2669,7 +2691,8 @@ def modes() -> Dashboard:
             unit="suffix: aN/\u221aHz",
             style="line",
             log_y=True,
-            color=by_mode,
+            color=BY_MODE,
+            overrides=mode_colors(),
             min_interval=FORCE_BUCKET,
             description=(
                 "The random force on each mode, from how far its motion (amplitude and phase) "

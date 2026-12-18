@@ -50,6 +50,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
@@ -71,6 +72,10 @@ let
       s = toString path;
     in
     if s == "/" then s else lib.removeSuffix "/" s;
+  # A path as one word of a unit setting or of a tmpfiles.d line: in quotes,
+  # because a folder on a file server may have a space in its name, which
+  # would end the word, and with "%" doubled, which would begin a specifier.
+  quoted = path: "\"${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] path}\"";
   archiveRoot = withoutSlash cfg.archiveRoot;
   compressedRoot = withoutSlash cfg.compressedRoot;
   # The run folder that services.poldq.mock writes into, under archiveRoot;
@@ -228,7 +233,7 @@ let
   # poldq-start.timer is for.
   # The unit's view of the archive is set up when it starts: if the archive
   # is unmounted and mounted again later, run "systemctl restart poldq".
-  archiveMounts = [
+  archiveMounts = map quoted [
     archiveRoot
     compressedRoot
   ];
@@ -246,11 +251,11 @@ let
     # an archive inside one of the writable paths below too: systemd sets up
     # a path inside another after it (mount_path_compare in
     # src/core/namespace.c), so this read-only mount lies over them.
-    BindReadOnlyPaths = [ archiveRoot ];
+    BindReadOnlyPaths = [ (quoted archiveRoot) ];
     # The only places the unit can write to.
     ReadWritePaths = [
       stateDir
-      compressedRoot
+      (quoted compressedRoot)
     ];
     # Stopping. systemd sends SIGTERM to every process of the unit; that is
     # KillMode=control-group, the default, written out because the worker is
@@ -975,7 +980,7 @@ in
     # folders. Order matters: a directory inside another comes after it.
     systemd.tmpfiles.rules = [
       "d ${stateDir} 0755 poldq poldq -"
-      "d ${compressedRoot} 0755 poldq poldq -"
+      "d ${quoted compressedRoot} 0755 poldq poldq -"
     ]
     # The mock's run folder exists from the start: an archive without a run
     # folder fails every pass (see archiveRoot). Only it is given to user
@@ -984,11 +989,11 @@ in
     # whose modification time is more than a day old, the synthetic files
     # and their FLAC copies. Reading a file does not keep it.
     ++ lib.optionals cfg.mock.enable [
-      "d ${archiveRoot}/${mockRun} 0755 poldq poldq mM:1d"
-      "d ${compressedRoot}/${mockRun} 0755 poldq poldq mM:1d"
+      "d ${quoted "${archiveRoot}/${mockRun}"} 0755 poldq poldq mM:1d"
+      "d ${quoted "${compressedRoot}/${mockRun}"} 0755 poldq poldq mM:1d"
     ]
     # The replay's run folder, likewise from the start; never cleaned.
-    ++ lib.optionals cfg.replay.enable [ "d ${archiveRoot}/${replayRun} 0755 poldq poldq -" ]
+    ++ lib.optionals cfg.replay.enable [ "d ${quoted "${archiveRoot}/${replayRun}"} 0755 poldq poldq -" ]
     # Where the wall display writes its picture of the screen, for everyone
     # to read.
     ++ lib.optionals cfg.kiosk.enable [ "d ${kioskDir} 0755 poldq-kiosk users -" ];
@@ -1149,14 +1154,22 @@ in
       description = "poldq: write one synthetic file into the mock archive";
       # If the mock archive is on a disk of its own that is not mounted, write
       # nothing, rather than onto the disk below it.
-      unitConfig.RequiresMountsFor = [ archiveRoot ];
+      unitConfig.RequiresMountsFor = [ (quoted archiveRoot) ];
       serviceConfig = hardening // {
         Type = "oneshot";
         # The only place this unit can write to: the run folder, which
         # systemd-tmpfiles creates. The worker's units see it read-only
         # (archiveSandbox).
-        ReadWritePaths = [ "${archiveRoot}/${mockRun}" ];
-        ExecStart = "${cfg.package}/bin/poldq mock ${archiveRoot} --run ${mockRun} --minutes ${toString cfg.mock.intervalMinutes}";
+        ReadWritePaths = [ (quoted "${archiveRoot}/${mockRun}") ];
+        ExecStart = utils.escapeSystemdExecArgs [
+          "${cfg.package}/bin/poldq"
+          "mock"
+          archiveRoot
+          "--run"
+          mockRun
+          "--minutes"
+          cfg.mock.intervalMinutes
+        ];
       };
     };
 
@@ -1179,7 +1192,7 @@ in
     # modification time to the end of its data, as the DAQ would.
     systemd.services.poldq-replay = mkIf cfg.replay.enable {
       description = "poldq: write the files of the replay that are due";
-      unitConfig.RequiresMountsFor = [
+      unitConfig.RequiresMountsFor = map quoted [
         archiveRoot
         replaySource
       ];
@@ -1187,8 +1200,21 @@ in
         Type = "oneshot";
         # The only place this unit can write to. The source is read-only
         # like the rest of the file system (ProtectSystem = strict).
-        ReadWritePaths = [ "${archiveRoot}/${replayRun}" ];
-        ExecStart = "${cfg.package}/bin/poldq replay ${lib.escapeShellArg replaySource} ${archiveRoot} --run ${replayRun} --from ${lib.escapeShellArg cfg.replay.from} --hours ${toString cfg.replay.hours} --start ${lib.escapeShellArg cfg.replay.start}";
+        ReadWritePaths = [ (quoted "${archiveRoot}/${replayRun}") ];
+        ExecStart = utils.escapeSystemdExecArgs [
+          "${cfg.package}/bin/poldq"
+          "replay"
+          replaySource
+          archiveRoot
+          "--run"
+          replayRun
+          "--from"
+          cfg.replay.from
+          "--hours"
+          cfg.replay.hours
+          "--start"
+          cfg.replay.start
+        ];
         Nice = 10;
         IOSchedulingClass = "idle";
       };

@@ -15,6 +15,7 @@ check everything that can be checked from the files alone:
   section "what some queries return" for how far that can be trusted),
 * what the views behind the panels return (run_reference, file_timeline,
   livetime_daily), in the same way (section "what the views return"),
+* the colours of mode1 to mode6, the same on every plot (section "the colours of the modes"),
 * the form panel that edits table mode_settings (section "the mode settings form").
 
 With POLDQ_TEST_DSN set, the queries are also executed against that database.
@@ -2026,6 +2027,78 @@ def test_detected_lines_panel():
     assert {f_hz: metric for _time, metric, f_hz in found} == {
         1.0: "rank 01", 2.0: "rank 02", 10.0: "rank 10", 99.0: "rank 99",
         100.0: "rank 100", 101.0: "rank 101", 1000.0: "rank 1000"}
+
+
+# --- the colours of the modes ---------------------------------------------------------
+# mode1 to mode6 have the colours of build.MODE_COLORS on every plot. Grafana
+# names a series by the value of its column metric (the three-column form,
+# see test_columns_named_in_the_panel_exist_in_its_query).
+
+
+def shows_each_mode(panel: dict) -> bool:
+    """Is the panel's column metric made from the mode's name: one series per mode?"""
+    select = parsed(panel["targets"][0]["rawSql"])
+    return any(isinstance(node, ast.ColumnRef) and getattr(node.fields[-1], "sval", None) == "mode"
+               for res in select.targetList or () if res.name == "metric" for node in walk(res.val))
+
+
+def test_every_plot_of_the_modes_has_the_mode_colours():
+    per_mode = [(name, panel) for name, panel in PANELS if shows_each_mode(panel)]
+    # One of each dashboard, so that the search is known to find them.
+    assert {"Mode SNR", "Mode temperature (equipartition, kelvin)"} <= {p["title"] for _n, p in per_mode}
+    for name, panel in per_mode:
+        config = panel["fieldConfig"]
+        assert config["defaults"]["color"] == build.BY_MODE, f"{name}/{panel['title']}"
+        assert config["overrides"] == build.mode_colors(), f"{name}/{panel['title']}"
+
+
+def test_a_mode_gets_its_colour_by_the_number_at_the_end_of_the_series_name():
+    """Grafana makes a JavaScript RegExp of the text between the slashes and
+    tests it on the series name: the mode's name on the Signal dashboard, its
+    frequency and name on the wall (MODE_SERIES). A number after a digit or
+    a point is not the mode's number. The colour is written as every fixed
+    colour of the dashboards is (build.fixed)."""
+    overrides = build.mode_colors()
+    assert [o["properties"] for o in overrides] == [
+        [{"id": "color", "value": {"mode": "fixed", "fixedColor": color}}] for color in build.MODE_COLORS]
+    patterns = [o["matcher"]["options"] for o in overrides]
+    assert {o["matcher"]["id"] for o in overrides} == {"byRegexp"}
+    assert all(p.startswith("/") and p.endswith("/") for p in patterns)
+    # Invented frequencies; to_char and lpad give 7 characters before " Hz".
+    numbered = {"mode1": 1, "mode2": 2, "  45.25 Hz (mode2)": 2, "f0 not known (mode2)": 2,
+                "1045.25 Hz (mode6)": 6, "mode 4": 4}
+    names = [*numbered, "mode12", "mode21", "  45.25 Hz (mode12)", "45.2", "45.2 Hz", "median"]
+    colours = [[n for n, p in enumerate(patterns, 1) if re.search(p[1:-1], name)] for name in names]
+    assert colours == [[numbered[name]] if name in numbered else [] for name in names]
+    if shutil.which("node"):
+        # stringToJsRegex of Grafana's grafana-data package: "/source/flags".
+        script = (f"const patterns = {json.dumps(patterns)}, names = {json.dumps(names)};\n"
+                  "const tests = patterns.map(p => {\n"
+                  "  const [, source, flags] = p.match(/^\\/(.*?)\\/(g?i?m?y?s?)$/);\n"
+                  "  return new RegExp(source, flags);\n"
+                  "});\n"
+                  "console.log(JSON.stringify(names.map(name =>"
+                  " tests.flatMap((t, i) => t.test(name) ? [i + 1] : []))));")
+        done = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout) == colours
+
+
+def test_mode_colours_are_distinct_and_stand_out_from_the_panel():
+    """Six colours, each with a contrast of 3:1 or more (WCAG 2, the least for
+    graphics) against #181b1f, where Grafana's dark theme draws a panel."""
+    def luminance(color: str) -> float:
+        """WCAG 2 relative luminance of "#rrggbb"."""
+        channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    assert len({color.lower() for color in build.MODE_COLORS}) == len(build.MODE_COLORS) == 6
+    panel = luminance("#181b1f")
+    for color in build.MODE_COLORS:
+        assert re.fullmatch(r"#[0-9a-fA-F]{6}", color), color
+        lighter, darker = sorted((luminance(color), panel), reverse=True)
+        assert (lighter + 0.05) / (darker + 0.05) >= 3, color
 
 
 # --- the forms -----------------------------------------------------------------------

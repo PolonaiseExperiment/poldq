@@ -41,7 +41,8 @@
 
 let
   run = "Run99_synthetic";
-  archive = "/srv/polonaise-archive";
+  # With a space, as the folders of a file server may have.
+  archive = "/srv/polonaise archive";
   compressed = "/var/lib/poldq/compressed"; # the module's default compressedRoot
   mockArchive = "/srv/data/mock";
   mockCompressed = "/srv/data/flac";
@@ -106,7 +107,7 @@ let
       # The archive belongs to user poldq here ON PURPOSE: file permissions
       # would then let the worker write to it, so the test shows that the
       # sandbox alone keeps it read-only.
-      systemd.tmpfiles.rules = [ "d ${archive} 0755 poldq poldq -" ];
+      systemd.tmpfiles.rules = [ "d \"${archive}\" 0755 poldq poldq -" ];
     };
 
   # Keys of nixpkgs' own WireGuard tests: published, for tests only.
@@ -281,7 +282,7 @@ pkgs.testers.runNixOSTest {
     import tomllib
 
     RUN = "${run}"
-    ARCHIVE = "${archive}"
+    ARCHIVE = shlex.quote("${archive}")  # only ever part of a shell command
     COMPRESSED = "${compressed}"
     DSN = "${dsn}"
     DASHBOARDS = "${dashboards}"
@@ -532,7 +533,7 @@ pkgs.testers.runNixOSTest {
         name_of: dict[str, str] = {}  # kind -> file name (for "good": the last one)
         names: list[str] = []
         for line in listing.splitlines():
-            kind, path = line.split()
+            kind, path = line.split(maxsplit=1)
             name_of[kind] = path.rsplit("/", 1)[-1]
             names.append(path.rsplit("/", 1)[-1])
         t.assertEqual(len(names), N_FILES, "poldq synth did not write the expected number of files")
