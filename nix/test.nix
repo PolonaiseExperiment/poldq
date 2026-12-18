@@ -23,7 +23,8 @@
 # and the wall display on its monitor (services.poldq.kiosk). Two small
 # machines look at it: "hub", the VPN's hub, and "lab", a neighbour on the
 # local network. The test checks
-# the worker's resource limits there, that only the VPN reaches Grafana, and
+# the worker's resource limits there, that only the VPN reaches Grafana, that
+# a viewer without login may read the alert rules the wall display lists, and
 # that the wall display shows the dashboard and writes its picture of the
 # screen; it keeps that picture (kiosk-screen.png) and one taken by the test
 # driver (wall.png) in its output, for a person to look at.
@@ -1068,6 +1069,16 @@ pkgs.testers.runNixOSTest {
         # Anonymous viewers see the dashboards ...
         overview = json.loads(hub.succeed(f"curl --silent --fail {WALL_GRAFANA}/api/dashboards/uid/poldq-overview"))
         t.assertEqual(overview["dashboard"]["uid"], "poldq-overview")
+        # ... and the alert rules with their states, which the wall display's
+        # list of alerts reads. Grafana provisions them after it answers.
+        def anonymous_rules(_last_try: bool) -> bool:
+            status, out = hub.execute(f"curl --silent --fail {WALL_GRAFANA}/api/prometheus/grafana/api/v1/rules")
+            if status != 0:
+                return False
+            found = json.loads(out)
+            return sorted(rule["uid"] for group in found["data"]["groups"] for rule in group["rules"]) == RULE_UIDS
+
+        retry(anonymous_rules, 120)
         # ... but not Grafana's administration.
         hub.fail(f"curl --silent --fail {WALL_GRAFANA}/api/admin/settings")
         # The lab network reaches wall, but not Grafana: the firewall

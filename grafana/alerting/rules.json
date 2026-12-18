@@ -98,7 +98,7 @@
           ],
           "noDataState": "Alerting",
           "execErrState": "Alerting",
-          "for": "5m",
+          "for": "300s",
           "annotations": {
             "summary": "The poldq worker has not reported for 30 minutes, or its last pass failed.",
             "description": "Table heartbeat has no row newer than 30 minutes (or no row at all, or the database cannot be queried), or the newest row says that the last pass over the archive failed as a whole, for example because the archive is not mounted. New files are not being checked or compressed. The worker's own message is in 'Worker status' on dashboard POLONAISE DQ - Overview; then check 'systemctl status poldq'."
@@ -232,7 +232,7 @@
                 "editorMode": "code",
                 "rawQuery": true,
                 "format": "time_series",
-                "rawSql": "SELECT\n    now() AS \"time\",\n    coalesce(extract(epoch FROM now() - max(t_end)), 1e9)::float8 AS age_s\nFROM files",
+                "rawSql": "WITH newest AS (\n    SELECT\n        path,\n        t_start,\n        t_end,\n        extract(epoch FROM t_end - t_start)::float8 AS length_s,\n        extract(epoch FROM processed_at - t_end)::float8 AS delay_s\n    FROM files\n    WHERE t_start IS NOT NULL\n      AND t_end IS NOT NULL\n    ORDER BY t_end DESC, t_start, path\n    LIMIT 20\n),\nusual AS (\n    SELECT\n        max(t_end) AS newest_end,\n        greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY length_s),\n                 (array_agg(length_s ORDER BY t_end DESC, t_start, path))[1]) AS length_s,\n        least(greatest(min(delay_s), 0), 3600) AS delay_s\n    FROM newest\n),\nnewest_data AS (\n    SELECT\n        extract(epoch FROM now() - newest_end)::float8 AS age_s,\n        (2 * length_s + delay_s + 300)::float8 AS limit_s\n    FROM usual\n)\nSELECT\n    now() AS \"time\",\n    coalesce(age_s / limit_s, 1e9)::float8 AS age_over_limit\nFROM newest_data",
                 "intervalMs": 1000,
                 "maxDataPoints": 43200
               }
@@ -278,7 +278,7 @@
                     "evaluator": {
                       "type": "gt",
                       "params": [
-                        10800
+                        1
                       ]
                     },
                     "operator": {
@@ -304,8 +304,8 @@
           "execErrState": "KeepLast",
           "for": "0s",
           "annotations": {
-            "summary": "No data file has ended in the last 3 hours.",
-            "description": "The newest data in the database ended more than 3 hours ago, or the database holds no data at all. If the alert for the worker fires as well, start there: an archive that is not mounted, for example, makes every pass fail. Otherwise check in this order. 1: 'files pending' on dashboard POLONAISE DQ - Overview. If files are waiting, the worker is behind or is processing the archive again. 2: the newest run folder in the archive against archive.runs and archive.ignore_file in the worker's configuration (/etc/poldq/poldq.toml on NixOS). A folder that is not in scope is skipped without any message, and the worker still reports a pass that worked. 3: the DAQ; it may have stopped writing files."
+            "summary": "No new data file: the newest data ended longer ago than its limit, 2 times the usual length of a file plus the usual delay of the worker plus 5 minutes (for example 50 minutes for 20-minute files processed 5 minutes after they end).",
+            "description": "The newest data in the database ended longer ago than its limit, or the database holds no data at all. The number Grafana gives with this alert is the age of the newest data divided by its limit: the rule fires above 1, where the tile 'Newest data' turns red. First look at the tile 'Worker' on dashboard POLONAISE DQ - Overview. The worker reports every few minutes: if its heartbeat is older than that, or the tile is yellow or red, start with the worker. A worker that stopped can make this rule fire before its own rule, which fires once the heartbeat is 30 minutes old and has stayed so for 5 minutes: about 35 minutes after the worker's last report. An archive that is not mounted, for example, makes every pass fail. Otherwise check in this order. 1: 'files pending' on dashboard POLONAISE DQ - Overview. If files are waiting, the worker is behind or is processing the archive again. 2: the newest run folder in the archive against archive.runs and archive.ignore_file in the worker's configuration (/etc/poldq/poldq.toml on NixOS). A folder that is not in scope is skipped without any message, and the worker still reports a pass that worked. 3: the DAQ; it may have stopped writing files. The limit is 2 times the usual length of a file plus the usual delay of the worker plus 5 minutes, both read from the newest 20 files, because the worker's settings are not in the database. The usual length is the median of their lengths, or the length of the newest file if that is longer. The usual delay is the shortest time from the end of one of them to its processing, at most 1 hour: a file processed again later, after an outage or in a reprocess, has a far longer delay. For example, the limit is 50 minutes for 20-minute files processed 5 minutes after they end and 2 hours 20 minutes for 60-minute files processed 15 minutes after they end. Processing the newest files again while no data comes in (a new version of the worker, changed settings) lengthens their delay, and the limit with it, by up to 1 hour: the alert may then resolve and fire again."
           },
           "labels": {
             "service": "poldq",

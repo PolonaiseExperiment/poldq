@@ -22,9 +22,10 @@ src/poldq/schema.sql. Check the SQL with:
 How to read this file: each dashboard is one function near the bottom. It is
 a list of `d.row(height, panel, panel, ...)` calls. Panels are made by seven
 helpers (stat, timeseries, table, state_timeline, heatmap, xychart, barchart)
-plus form() for the two plugin panels, and each panel carries its SQL as a
-multi-line string right next to it. `Dashboard.row` gives out panel ids and
-grid positions, so two panels can never share an id or overlap.
+plus form() for the two plugin panels and alerts_panel() for Grafana's list of
+alerts, and each panel carries its SQL as a multi-line string right next to
+it. `Dashboard.row` gives out panel ids and grid positions, so two panels can
+never share an id or overlap.
 
 Grafana rules the code depends on, read in the sources of Grafana (13.3.1,
 13.0.13) and of the PostgreSQL datasource plugin:
@@ -46,8 +47,10 @@ Grafana rules the code depends on, read in the sources of Grafana (13.3.1,
   * Alerts: a condition takes single numbers, so node B reduces the one
     point of query A and node C compares B. A rule that names a contact
     point which does not exist stops Grafana from starting, so the rules
-    name none. The NixOS module routes the label service=poldq to its
-    contact point.
+    name none. When a Slack webhook is set (services.poldq.slackWebhookFile),
+    the NixOS module adds a contact point and a notification policy without
+    matchers: every alert of that Grafana goes to the contact point, not only
+    those with the label service=poldq.
 """
 
 from __future__ import annotations
@@ -75,6 +78,9 @@ FORM_PANEL = "volkovlabs-form-panel"
 FORM_PANEL_VERSION = "6.3.6"
 FOLDER = "POLONAISE"
 RULE_GROUP = "poldq"
+# Labels of every alert rule: what a notification policy can match on, and
+# how the wall displays' list of alerts finds the rules of this system.
+RULE_LABELS = {"service": "poldq"}
 # file name -> (uid, title). The order is the order of the header links.
 DASHBOARDS = {
     "overview": ("poldq-overview", "POLONAISE DQ - Overview"),
@@ -100,14 +106,34 @@ GRID_COLUMNS = 24
 DISPLAY_TIMEZONE = "Europe/Berlin"
 
 # --- alert thresholds ---------------------------------------------------------
-# The two ages are also where the overview tiles "heartbeat age" and "age of
-# newest data" turn red (a test checks that tile and alert agree).
+# The age of the heartbeat is also where the tile "Worker" turns red, and the
+# limit of rule poldq-no-new-file is where the tile "Newest data" does (tests
+# check that tile and alert agree).
 HEARTBEAT_MAX_AGE_S = 30 * 60
-NO_NEW_FILE_MAX_AGE_S = 3 * 3600
-# Where the "age of newest data" tile turns yellow. Later than a healthy
-# 5 kHz run ever gets: 100 minutes of data + 15 minutes skip_recent + a scan
-# is about 2 hours.
-NO_NEW_FILE_WARN_AGE_S = 150 * 60
+# Rule poldq-heartbeat fires once its condition has held this long, so that a
+# restart of the database pages nobody.
+HEARTBEAT_WAIT_S = 5 * 60
+# Rule poldq-no-new-file fires when the newest data ended longer ago than a
+# limit that is read from the newest files, because the worker's settings are
+# not in the database (NO_NEW_FILE_SQL). In a healthy run the newest data is
+# at most one file length plus the worker's delay old: then the next file
+# ends and is stored. The limit waits for one more file, and the slack covers
+# the worker's scan interval (5 minutes by default), which leaves a margin of
+# about one file length: thin for files of a few minutes. It is taken over
+# this many of the newest files:
+NO_NEW_FILE_FILES = 20
+# ... and is this many times their usual length (the median, or the length of
+# the newest file if that is longer) ...
+NO_NEW_FILE_LENGTHS = 2
+# ... plus their usual delay: the shortest time from the end of one of them
+# to its processing, from 0 up to this many seconds ...
+NO_NEW_FILE_MAX_DELAY_S = 3600
+# ... plus this many seconds.
+NO_NEW_FILE_SLACK_S = 5 * 60
+# The tile "Newest data" turns yellow at this fraction of the limit.
+NO_NEW_FILE_WARN_FRACTION = 0.8
+# Files (length, delay in seconds) for which the texts give the limit.
+NO_NEW_FILE_EXAMPLES = ((20 * 60, 5 * 60), (60 * 60, 15 * 60))
 # The bad-file alert counts bad and unreadable files the worker checked in
 # this window (a failed FLAC copy counts without it, see the rule). It is
 # twice the hour after which the worker tries an unreadable file again
@@ -202,8 +228,8 @@ READOUT_STATES = [
 ]
 # Most time buckets a readout timeline asks for (maxDataPoints). A state much
 # shorter than a pixel does not show: one 60 s chunk out of lock in a day
-# drawn 600 px wide is 0.4 px. A bucket of about 1/300 of the time range (5
-# minutes in a day) is about 2 px on the wall.
+# drawn 400 px wide (the wall's strip) is 0.3 px. A bucket of about 1/300 of
+# the time range (5 minutes in a day) is more than 1 px there.
 READOUT_BUCKETS = 300
 
 
@@ -227,6 +253,92 @@ KICK_ALSO = 5
 LINE_SNR_DB = 15.0
 
 
+# --- Q per mode, from the volts alone (Q_SQL) -----------------------------------------
+# For a free mode in equilibrium with a random force, the power the force
+# feeds in per second (modes.drive_v2_per_s) balances what the damping takes
+# out: <P> = <drive> tau / 2, tau the ring-down time of the amplitude. So
+# tau = 2 <P> / <drive> and Q = pi f tau, without a calibration. Modes
+# simulated through metrics.compute show what the gates below catch (see
+# tests/test_dashboards.py).
+# Q needs this many steps (chunks with a drive); with fewer a mode has no row.
+Q_MIN_STEPS = 60
+# Q is shown only for a time in lock of this many ring-down times or more: a
+# thermal mode renews its energy about once per ring-down time, so Q from n
+# of them scatters by about 1/sqrt(n) (simulated: +-30 % at 10, +-18 % at
+# 30, +-8 % at 100).
+Q_MIN_RING_DOWNS = 10
+# ... only for the steps of a random force: their step isotropy (see
+# RADIAL_STEP_S) within these bounds. A line modulated in amplitude, or a
+# second line near it, adds radial steps, phase noise steps across; either
+# adds to the drive, and Q reads low ...
+Q_ISOTROPY = (0.8, 1.25)
+# ... and only for a line strong enough for steps: at least this share of its
+# chunks has one (the worker takes none below MIN_STEP_SNR_DB, so the steps
+# left of a weak line are a biased sample) ...
+Q_MIN_STEP_SHARE = 0.5
+# ... and the detection noise's part of the steps is less than this share of
+# the drive: the worker takes off its expected part, and where that part is
+# large, what is left is uncertain.
+Q_MAX_NOISE_SHARE = 0.3
+# Below this "P median / mean" pushes carry much of the energy (a thermal
+# mode has ln 2 = 0.69). Then the medians, which leave the pushes out of the
+# steps but not all of their energy out of P, read Q high: simulated, about 2
+# times where pushes carry most of the energy, up to 9 times for frequent
+# ones. A lift-off in the time range can make it far too low instead.
+Q_PUSHES_BELOW = 0.5
+# The line power is the PSD summed over the strongest bin and two on each
+# side (metrics.LINE_HALF_BINS): it holds the detection noise of this many bins.
+LINE_BINS = 5
+# The median of an exponential distribution over its mean, in SQL. The line
+# power of a thermal mode and its steps are spread so; a median over ln 2 is
+# their mean without the rare large values of pushes.
+EXPONENTIAL_MEDIAN = "ln(2.0::float8)"
+# The median of a chi-square distribution with one degree of freedom: of the
+# square of a normal variable, over its variance.
+CHI_SQUARE_1_MEDIAN = 0.4549
+# A random force moves the complex amplitude of a mode equally in every
+# direction. Its radial part, the change of the line's rms amplitude
+# sqrt(line_power_v2) between neighbouring chunks, squared, is then half the
+# mean square of the whole step. In seconds: (median radial part /
+# CHI_SQUARE_1_MEDIAN) / (median whole step per second / ln 2). The worker
+# divides a whole step by the time two neighbouring chunks see the force
+# through the Hann window, metrics.STEP_TIME = 2 (1/3 + 5/(8 pi^2)) = 0.793
+# chunk lengths. The line power sees it through the square of the window, for
+# 2 (1/3 + 245/(288 pi^2)) = 0.839 chunk lengths. Half of that, 25.2 s for
+# chunks of 60 s (the default metrics.chunk_s), holds for small steps; in
+# equilibrium the amplitude also rings down within a step, and thermal modes
+# simulated through metrics.compute give medians of about 23 s for a
+# ring-down time of 20 chunks, 24.6 s for 50 and 25.4 s for 100. The step
+# isotropy is the ratio to this value. Simulated thermal modes pin it to the
+# worker's step to about 10 % (tests/test_dashboards.py), well inside the
+# gate Q_ISOTROPY.
+RADIAL_STEP_S = 24.6
+# A chunk follows the one before it when it starts less than this many
+# seconds later: one chunk of 60 s and a second.
+NEIGHBOUR_S = 61
+# The Q table of the pre-calibration wall gives each mode from one of the
+# newest this many levitations. A mode needs a time in lock of many ring-down
+# times, often days, so the newest levitation may not give its Q yet; an
+# older one tells at least what Q was. More would bring back the Q of a
+# time long gone, and make the query slower.
+Q_LEVITATIONS = 3
+# Of each of them it counts the chunks of this many days before the end of
+# its newest file, which keeps the query fast ...
+Q_SPAN_DAYS = 7
+# ... but none of the first this many hours after its first file. A lift-off
+# moves every mode far from its level (most far above it, some still rising
+# from rest), and a mode whose ring-down time is hours needs a day or more
+# to come back to equilibrium. Until then the medians give a tau far too
+# short or too long, and the gate on ring-down times, counted in that same
+# tau, is passed with it: Q reads many times too low or too high ...
+Q_SETTLE_HOURS = 36
+# ... and, of a levitation that has ended (a newer one exists), none of the
+# last this many hours before the end of its newest file. A levitation ends
+# when the particle is lost or let down, and the hours before are often out
+# of equilibrium too: lines that fade, or pushes.
+Q_END_HOURS = 6
+
+
 def sql(text: str) -> str:
     """Remove the Python indentation from a query written as a ''' block."""
     return textwrap.dedent(text).strip()
@@ -240,6 +352,14 @@ def local_time(column: str) -> str:
     return (f"to_char({local}, 'YYYY-MM-DD HH24:MI:SS')"
             f" || CASE WHEN {local} - ({column} AT TIME ZONE 'UTC') = interval '2 hours'"
             " THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END")
+
+
+def in_words(seconds: float) -> str:
+    """A duration as the texts give it, to the minute: '50 minutes', '1 hour',
+    '2 hours 20 minutes'."""
+    hours, minutes = divmod(round(seconds / 60), 60)
+    return " ".join(f"{n} {unit}{'' if n == 1 else 's'}"
+                    for n, unit in ((hours, "hour"), (minutes, "minute")) if n) or "0 minutes"
 
 
 # =============================================================================
@@ -268,9 +388,10 @@ def override(field: str, properties: dict) -> dict:
     }
 
 
-def thresholds(*steps: tuple[str, float | None]) -> dict:
-    """thresholds(("green", None), ("red", 10)): green below 10, red from 10."""
-    return {"mode": "absolute", "steps": [{"color": c, "value": v} for c, v in steps]}
+def thresholds(*steps: tuple[str, float | None], mode: str = "absolute") -> dict:
+    """thresholds(("green", None), ("red", 10)): green below 10, red from 10.
+    With mode "percentage" the values are percent of the field's range."""
+    return {"mode": mode, "steps": [{"color": c, "value": v} for c, v in steps]}
 
 
 def fixed(color: str) -> dict:
@@ -425,9 +546,13 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
 
 
 def table(title: str, query: str, *, w: int, description: str,
-          overrides: list[dict] | None = None) -> dict:
-    """Rows as they come from the query (sort and LIMIT in SQL)."""
-    defaults = {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}
+          overrides: list[dict] | None = None, no_value: str | None = None) -> dict:
+    """Rows as they come from the query (sort and LIMIT in SQL). `no_value`
+    is shown instead of an empty table, and in every empty cell of a column
+    whose override sets no noValue of its own."""
+    defaults: dict = {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}
+    if no_value is not None:
+        defaults["noValue"] = no_value
     options = {"showHeader": True, "cellHeight": "sm"}
     return panel("table", title, description, w, query, "table", defaults, overrides or [], options)
 
@@ -967,9 +1092,9 @@ class Dashboard:
 # =============================================================================
 # Panels that more than one dashboard shows
 # =============================================================================
-# The overview and the wall display (dashboard modes) show the same worker
-# and data tiles, made here once, so that on both they turn red where the
-# alerts fire (a test compares them).
+# The overview and the wall displays show the same worker and data tiles,
+# made here once, so that on all of them they turn red where the alerts fire
+# (tests compare them).
 
 # A count of FLAC copies that went wrong.
 FAILED_COPIES = {"unit": "none", **from_one(VERDICT_COLORS["bad"])}
@@ -1032,6 +1157,87 @@ def worker_tile(*, w: int, wide_layout: bool = True) -> dict:
     )
 
 
+# The CTEs shared by rule poldq-no-new-file and the tile "Newest data", from
+# WITH to `newest_data`: one row with the age of the newest data and its limit
+# in seconds (see NO_NEW_FILE_FILES), both NULL without files. `newest` is the
+# newest files that have times (a file has both or neither; DESC would put the
+# others first), `usual` their usual length and delay and the end of the
+# newest data. Of files that end at the same time, the one that starts first
+# counts as the newer, and of files with the same times the first by path, in
+# both places that sort them, so that the newest file is the same file in
+# both. Their usual length is the median, so that a short last file of a run
+# does not count, or the length of the newest file if that is longer: after a
+# change to longer files the median would follow only once half of them are
+# new, and until then the rule would fire after every new file.
+# Their usual delay is the SMALLEST: a file processed again later (a backlog
+# after an outage, a reprocess) has a long delay, and one file processed on
+# time shows the worker's pace. It is at least 0 (data stamped ahead of the
+# worker's clock), and at most NO_NEW_FILE_MAX_DELAY_S when every one of them
+# was processed late. Two gaps: processing the newest files again while no
+# data comes in raises the limit by up to NO_NEW_FILE_MAX_DELAY_S, so a firing
+# alert may resolve and fire again; and in a database that holds nothing but
+# the first files of a run, short test files at its start make the limit a
+# few minutes until full files arrive.
+NO_NEW_FILE_SQL = """
+    WITH newest AS (
+        SELECT
+            path,
+            t_start,
+            t_end,
+            extract(epoch FROM t_end - t_start)::float8 AS length_s,
+            extract(epoch FROM processed_at - t_end)::float8 AS delay_s
+        FROM files
+        WHERE t_start IS NOT NULL
+          AND t_end IS NOT NULL
+        ORDER BY t_end DESC, t_start, path
+        LIMIT {files}
+    ),
+    usual AS (
+        SELECT
+            max(t_end) AS newest_end,
+            greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY length_s),
+                     (array_agg(length_s ORDER BY t_end DESC, t_start, path))[1]) AS length_s,
+            least(greatest(min(delay_s), 0), {max_delay}) AS delay_s
+        FROM newest
+    ),
+    newest_data AS (
+        SELECT
+            extract(epoch FROM now() - newest_end)::float8 AS age_s,
+            ({lengths} * length_s + delay_s + {slack})::float8 AS limit_s
+        FROM usual
+    )
+"""
+
+
+def no_new_file_sql() -> str:
+    """The CTEs above; a query goes on with its SELECT."""
+    return sql(NO_NEW_FILE_SQL.format(files=NO_NEW_FILE_FILES, lengths=NO_NEW_FILE_LENGTHS,
+                                      max_delay=NO_NEW_FILE_MAX_DELAY_S, slack=NO_NEW_FILE_SLACK_S))
+
+
+def no_new_file_limit_s(length_s: float, delay_s: float) -> float:
+    """The limit NO_NEW_FILE_SQL gives for files of one length and one delay."""
+    return (NO_NEW_FILE_LENGTHS * length_s + min(max(delay_s, 0), NO_NEW_FILE_MAX_DELAY_S)
+            + NO_NEW_FILE_SLACK_S)
+
+
+def no_new_file_examples() -> list[str]:
+    """NO_NEW_FILE_EXAMPLES in words: '50 minutes for 20-minute files processed 5 minutes after they end'."""
+    return [f"{in_words(no_new_file_limit_s(length_s, delay_s))} for {length_s // 60}-minute files "
+            f"processed {in_words(delay_s)} after they end" for length_s, delay_s in NO_NEW_FILE_EXAMPLES]
+
+
+def no_new_file_limit_text() -> str:
+    """The limit in words, for the texts of tile and rule."""
+    return (f"The limit is {NO_NEW_FILE_LENGTHS} times the usual length of a file plus the usual delay of "
+            f"the worker plus {in_words(NO_NEW_FILE_SLACK_S)}, both read from the newest {NO_NEW_FILE_FILES} "
+            "files, because the worker's settings are not in the database. The usual length is the median "
+            "of their lengths, or the length of the newest file if that is longer. The usual delay is the "
+            "shortest time from the end of one of them to its processing, at most "
+            f"{in_words(NO_NEW_FILE_MAX_DELAY_S)}: a file processed again later, after an outage or in a "
+            f"reprocess, has a far longer delay. For example, the limit is {' and '.join(no_new_file_examples())}.")
+
+
 def newest_data_tile(*, w: int, text_mode: str = "value_and_name",
                      wide_layout: bool = True) -> dict:
     return stat(
@@ -1041,31 +1247,35 @@ def newest_data_tile(*, w: int, text_mode: str = "value_and_name",
         wide_layout=wide_layout,
         description=(
             "Time since the end of the newest data in the database, of all runs. Current "
-            "state: not affected by the time range or the run. Normally up to about 2 hours "
-            "at 5 kHz: a file is 100 minutes long and is processed about 20 minutes after it "
-            f"ends. Yellow from {NO_NEW_FILE_WARN_AGE_S / 3600:g} hours; red from "
-            f"{NO_NEW_FILE_MAX_AGE_S // 3600} hours, which is when the alert fires. A "
-            "negative age means the clock of the DAQ PC is ahead. When it is red: if "
-            "'Worker' is red too, start there. Otherwise files may be waiting ('files "
+            "state: not affected by the time range or the run. Yellow from "
+            f"{100 * NO_NEW_FILE_WARN_FRACTION:g} % of its limit; red from the limit, which is "
+            "when the alert fires. A negative age means the clock of the DAQ PC is ahead. When "
+            "it is red: if 'Worker' is yellow or red, or its heartbeat is more than a few minutes "
+            "old, start there (with short files, a worker that stopped turns this tile red "
+            "first). Otherwise files may be waiting ('files "
             "pending' in 'Worker'), the new run folder may be outside the worker's scope "
-            "(archive.runs and archive.ignore_file in its configuration), or the DAQ "
-            "stopped writing files."
+            "(archive.runs and archive.ignore_file in its configuration), or the DAQ stopped "
+            f"writing files. {no_new_file_limit_text()}"
         ),
         no_value="no data yet",
-        # An aggregate without GROUP BY: always one row, NULL without files.
-        # The worker accepts files stamped up to an hour after its own
-        # clock, so the age can be as low as minus one hour.
-        query="""
-            SELECT extract(epoch FROM now() - max(t_end))::float8 AS "age of newest data"
-            FROM files
-        """,
+        # Percentage thresholds are of the field's range, min 0 here up to its largest value (calculateRange in
+        # Grafana's fieldOverrides.ts): the query returns the limit, then the age, which the tile shows. An age past
+        # the limit is the top of the range, a negative one below 0. One query, no transformation; no file, no row.
+        query=no_new_file_sql() + "\n" + sql("""
+            SELECT r.age AS "age of newest data"
+            FROM newest_data d
+            CROSS JOIN LATERAL unnest(ARRAY[d.limit_s, d.age_s]) WITH ORDINALITY AS r (age, n)
+            WHERE d.age_s IS NOT NULL
+            ORDER BY r.n
+        """),
         overrides=[
             override("age of newest data", {
                 "unit": "s",
+                "min": 0,
                 "color": {"mode": "thresholds"},
                 "thresholds": thresholds(("green", None),
-                                         ("yellow", NO_NEW_FILE_WARN_AGE_S),
-                                         ("red", NO_NEW_FILE_MAX_AGE_S)),
+                                         ("yellow", 100 * NO_NEW_FILE_WARN_FRACTION),
+                                         ("red", 100), mode="percentage"),
             }),
         ],
     )
@@ -2031,6 +2241,53 @@ def signal() -> Dashboard:
             ],
         ),
     )
+    d.row(
+        8,
+        table(
+            "Q per mode over the time range",
+            w=GRID_COLUMNS,
+            description=q_description(
+                "Per levitation and mode, over the time range, the chosen runs and modes: the quality factor Q "
+                "and the ring-down time tau, with the numbers the gates below look at.")
+            + " 'Q (means)': the same from plain means: right when every push has its step, high when pushes "
+              "lose their steps, far too low when a lift-off is in the range. 'time in lock / tau': the time in "
+              "lock in ring-down times, of the tau found here. 'P median / mean': the median line power over its "
+              "mean, ln 2 = 0.69 for a thermal mode. 'step isotropy': the mean radial part of a step, divided by "
+              f"the mean whole step per second and by {RADIAL_STEP_S:g} s (both means from medians, as above): 1 "
+              "for a random force. 'steps': the chunks with a step.",
+            query=q_per_mode(Q_TIME_RANGE) + "\n" + sql("""
+                SELECT
+                    levitation,
+                    label AS mode,
+                    f AS "f (Hz)",
+                    tau AS "tau (s)",
+                    q AS "Q",
+                    q_means AS "Q (means)",
+                    verdict,
+                    ring_downs AS "time in lock / tau",
+                    p_ratio AS "P median / mean",
+                    isotropy AS "step isotropy",
+                    steps
+                FROM q
+                ORDER BY levitation, f0_hz NULLS LAST, q.mode
+            """),
+            # Each column but the verdict as wide as its widest header or
+            # value needs in Grafana's font, with the cell's padding; the
+            # verdict takes the rest, on more lines on a narrow screen.
+            overrides=[
+                override("levitation", {"custom.width": 100}),
+                override("mode", {"custom.width": 150}),
+                override("f (Hz)", {"decimals": 4, "custom.width": 85}),
+                *(override(name, {**Q_NUMBER, "custom.width": 70}) for name in ("tau (s)", "Q")),
+                override("Q (means)", {**Q_NUMBER, "custom.width": 95}),
+                override("verdict", {"custom.wrapText": True}),
+                override("time in lock / tau", {"decimals": 1, "custom.width": 135}),
+                override("P median / mean", {"decimals": 2, "custom.width": 135}),
+                override("step isotropy", {"decimals": 2, "custom.width": 110}),
+                override("steps", {"custom.width": 60}),
+            ],
+        ),
+    )
 
     d.row(
         10,
@@ -2631,6 +2888,61 @@ def runs_shown_tile(*, w: int) -> dict:
     )
 
 
+# Grafana's own list of alert rules: it reads their states from Grafana, so it
+# has no query. Read in public/app/plugins/panel/alertlist of Grafana 13.3.2:
+# with nothing to list it says "No alerts matching filters". A rule takes about
+# 70 px (name, state and since when, number of instances) and a tile 3 units
+# high has 56 px (PanelChrome.tsx), so it shows the name and state of the first
+# rule. The list is fetched again whenever the time range is refreshed, every
+# minute here (DashboardModelCompatibilityWrapper.ts). Role Viewer, the role
+# of a viewer without login, may read it (alert.rules:read in roles.go of
+# pkg/services/ngalert/accesscontrol).
+# Grafana lists a rule by the state of the rule, which an instance in state
+# Error or NoData leaves "inactive" (ComputeRuleState in api_prometheus.go);
+# the filters for those two states act on instances only (filterRulesByState
+# there), so they are off. Only listing every normal rule too would show such
+# a rule, and would push a firing one out of the tile. The rules here never
+# have those states: an error or no data makes poldq-heartbeat fire, no data
+# makes poldq-no-new-file fire, and otherwise a rule keeps its last state or
+# is OK.
+ALERT_LIST = "alertlist"
+
+
+def alerts_panel(*, w: int) -> dict:
+    n_rules = sum(len(group["rules"]) for group in alert_rules()["groups"])
+    return {
+        "w": w,
+        "type": ALERT_LIST,
+        "title": "Alerts",
+        "description": (
+            "The alert rules of this system that fire now, or will fire if their condition "
+            "holds a little longer (pending): each with its name, its state and how long it "
+            "has been in it. Where a contact point is set up, Grafana also sends their alert messages "
+            "to it. 'No alerts matching "
+            "filters' (Grafana's words) means that none of them fires or is pending. The tile "
+            "has room for one rule, the first by name: all of them, with their texts, are in "
+            "Grafana's menu under Alerting, Alert rules. A rule whose query fails is listed "
+            "only if it fires: the rule on the worker fires then, the others keep their last "
+            "state."
+        ),
+        "pluginVersion": PLUGIN_VERSION,
+        "options": {
+            "viewMode": "list",
+            "groupMode": "default",
+            "groupBy": [],
+            "maxItems": n_rules,
+            # By name. "Importance" (3) sorts by a field the rules lack in 13.3.2 (sortRules in UnifiedAlertList.tsx).
+            "sortOrder": 1,
+            "dashboardAlerts": False,
+            "alertName": "",
+            "alertInstanceLabelFilter": "{" + ", ".join(f'{k}="{v}"' for k, v in RULE_LABELS.items()) + "}",
+            "showInactiveAlerts": False,
+            "stateFilter": {"firing": True, "pending": True, "recovering": True, "noData": False,
+                            "error": False, "normal": False},
+        },
+    }
+
+
 def mode_amplitude(*, w: int) -> dict:
     return timeseries(
         "Mode amplitude (rms of the line, volts)",
@@ -2716,14 +3028,16 @@ def modes() -> Dashboard:
     #
     # Temperature first: it is what the page is for.
 
-    # The strip: what is shown, the readout, and whether data still comes in.
-    # Its tiles are short and wide, so they keep the name above the value
-    # (wide_layout False, see stat()); Worker and Newest data are the
-    # overview's tiles.
+    # The strip: what is shown, the readout, whether data still comes in, and
+    # which alerts fire. Its tiles are short and wide, so they keep the name
+    # above the value (wide_layout False, see stat()); Worker and Newest data
+    # are the overview's tiles. The alert list is 4 units wide: on this screen
+    # that is too narrow for Grafana's link text beside a rule's name (it hides
+    # it below 320 px), which leaves the name the most room.
     d.row(
         3,
-        runs_shown_tile(w=4),
-        readout_timeline(w=9, legend=False),
+        runs_shown_tile(w=3),
+        readout_timeline(w=6, legend=False),
         newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=5, wide_layout=False),
         stat(
@@ -2761,6 +3075,7 @@ def modes() -> Dashboard:
                 override("failed", FAILED_COPIES),
             ],
         ),
+        alerts_panel(w=4),
     )
     d.row(
         10,
@@ -2925,6 +3240,188 @@ def modes() -> Dashboard:
 
 
 # =============================================================================
+# Q per mode, from the volts alone (dashboards signal and precalibration)
+# =============================================================================
+
+# The CTEs of a table of Q per levitation and mode, from WITH to `q`, for the
+# chunks of `scope` (Q_TIME_RANGE or Q_NEWEST_LEVITATIONS) whose readout is in
+# lock. Per chunk (`x`): P, the line power less the detection noise in its
+# bins; the drive and the detection noise's part of its step; and the radial
+# part of that step, where the chunk before is its neighbour. Per mode
+# (`sums`): medians over ln 2 for the means; the median of the noise's part
+# is taken off the median step. `estimates` drops a mode with too few steps,
+# `gates` judges the others (NULL fails), and `q` gives Q and tau only where
+# all three gates hold, and a verdict: 'ok', why Q is withheld, or that
+# pushes carry energy. A time in lock is rounded to one decimal, but never up
+# to the gate itself, which it is short of. The verdicts are short enough for
+# one line of the wall's column (a test checks); the dash in the Q cell says
+# that Q is withheld.
+Q_SQL = """
+    WITH x AS (
+        SELECT
+            f.levitation, m.mode, s.f0_hz, m.freq_hz, l.df_hz,
+            {label} AS label,
+            m.line_power_v2 - {bins} * coalesce(m.noise_v2_hz * l.df_hz, 0) AS p,
+            m.drive_v2_per_s AS drive,
+            m.step_noise_v2_per_s AS step_noise,
+            CASE WHEN m.drive_v2_per_s IS NOT NULL
+                  AND lag(m.t) OVER w > m.t - interval '{neighbour_s} seconds'
+                  AND m.line_power_v2 > 0
+                  AND lag(m.line_power_v2) OVER w > 0
+                 THEN (sqrt(m.line_power_v2) - sqrt(lag(m.line_power_v2) OVER w)) ^ 2
+            END AS radial
+        FROM modes m
+        JOIN files f USING (path)
+        JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode
+        LEFT JOIN spectra_low l ON l.path = m.path
+        JOIN readout_state r ON r.path = m.path AND r.t = m.t{scope}
+          AND m.mode IN (${{mode:sqlstring}})
+          AND r.state = '{in_lock}'
+          AND m.line_power_v2 IS NOT NULL
+        WINDOW w AS (PARTITION BY m.path, m.mode ORDER BY m.t)
+    ),
+    sums AS (
+        SELECT
+            levitation, mode, f0_hz, label,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY freq_hz) AS f,
+            count(*) / avg(df_hz) AS lock_s,
+            avg(p) AS p_mean,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY p) / {ln2} AS p_med,
+            avg(drive) AS d_mean,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + step_noise) / {ln2} AS step_med,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + step_noise) / {ln2}
+                - percentile_cont(0.5) WITHIN GROUP (ORDER BY step_noise) AS d_med,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY radial) / {chi_square} AS radial_med,
+            count(drive) AS steps,
+            count(*) AS chunks,
+            avg(step_noise) / nullif(avg(drive), 0) AS noise_share
+        FROM x
+        GROUP BY levitation, mode, f0_hz, label
+    ),
+    estimates AS (
+        SELECT
+            *,
+            2 * p_med / nullif(d_med, 0) AS tau,
+            lock_s * d_med / nullif(2 * p_med, 0) AS ring_downs,
+            radial_med / nullif(step_med, 0) / {radial_s} AS isotropy,
+            p_med * {ln2} / nullif(p_mean, 0) AS p_ratio
+        FROM sums
+        WHERE steps >= {min_steps}
+          AND d_med > 0
+    ),
+    gates AS (
+        SELECT
+            *,
+            coalesce(steps >= {step_share} * chunks AND noise_share < {noise_share}, false) AS strong,
+            coalesce(ring_downs >= {ring_downs}, false) AS long,
+            coalesce(isotropy BETWEEN {isotropy_low} AND {isotropy_high}, false) AS isotropic
+        FROM estimates
+    ),
+    q AS (
+        SELECT
+            levitation, mode, f0_hz, label, f, ring_downs, p_ratio, isotropy, steps,
+            CASE WHEN strong AND long AND isotropic THEN tau END AS tau,
+            CASE WHEN strong AND long AND isotropic THEN pi() * f * tau END AS q,
+            CASE WHEN strong AND long AND isotropic THEN 2 * pi() * f * p_mean / nullif(d_mean, 0) END AS q_means,
+            CASE WHEN NOT strong THEN 'line too weak for steps'
+                 WHEN ring_downs IS NULL THEN 'time in lock not known'
+                 WHEN NOT long THEN format('%s tau in lock, {ring_downs} needed',
+                                          least(round(ring_downs::numeric, 1), {ring_downs} - 0.1))
+                 WHEN isotropy IS NULL THEN 'steps cannot be judged'
+                 WHEN NOT isotropic THEN 'steps not a random force'
+                 WHEN p_ratio < {pushes} THEN 'pushes: Q may be 2x off'
+                 ELSE 'ok'
+            END AS verdict
+        FROM gates
+    )
+"""
+# The chunks of the time range (dashboard signal) ...
+Q_TIME_RANGE = """
+        WHERE $__timeFilter(m.t)
+          AND f.run IN (${run:sqlstring})"""
+# ... or of each of the newest Q_LEVITATIONS levitations (by their `since`)
+# that have a file of the chosen runs with times (a file has both times or
+# neither): from Q_SPAN_DAYS before the end of its newest file of the chosen
+# runs on, but none of the first Q_SETTLE_HOURS after the start of its first
+# file of any run, and, if a newer levitation exists, none of the last
+# Q_END_HOURS before the end of that newest file (the pre-calibration wall).
+Q_SPANS = f"""
+            SELECT
+                v.name AS levitation,
+                greatest(max(lf.t_end) FILTER (WHERE lf.run IN (${{run:sqlstring}})) - interval '{Q_SPAN_DAYS} days',
+                         min(lf.t_start) + interval '{Q_SETTLE_HOURS} hours') AS since,
+                CASE WHEN v.since < (SELECT max(since) FROM levitations)
+                     THEN max(lf.t_end) FILTER (WHERE lf.run IN (${{run:sqlstring}})) - interval '{Q_END_HOURS} hours'
+                     ELSE 'infinity'
+                END AS until
+            FROM levitations v
+            JOIN files lf ON lf.levitation = v.name
+            GROUP BY v.name, v.since
+            HAVING max(lf.t_end) FILTER (WHERE lf.run IN (${{run:sqlstring}})) IS NOT NULL
+            ORDER BY v.since DESC
+            LIMIT {Q_LEVITATIONS}"""
+# The second lower bound on m.t, the earliest `since` of the spans, says
+# nothing new, but in a form the planner can use where it reads table modes:
+# without it, it reads the chunks of every run and time and drops most of
+# them only after the join.
+Q_NEWEST_LEVITATIONS = f"""
+        JOIN ({Q_SPANS}
+        ) AS span ON span.levitation = f.levitation
+        WHERE m.t >= span.since
+          AND m.t < span.until
+          AND m.t >= (SELECT min(since) FROM ({Q_SPANS}
+          ) AS spans)
+          AND f.run IN (${{run:sqlstring}})"""
+
+
+def q_per_mode(scope: str) -> str:
+    """Q_SQL for the chunks of `scope`; a query goes on with its SELECT from q."""
+    low, high = Q_ISOTROPY
+    return sql(Q_SQL.format(
+        scope=scope, label=MODE_LABEL, bins=LINE_BINS, neighbour_s=NEIGHBOUR_S, in_lock=READOUT_STATES[0][0],
+        ln2=EXPONENTIAL_MEDIAN, chi_square=CHI_SQUARE_1_MEDIAN, radial_s=RADIAL_STEP_S, min_steps=Q_MIN_STEPS,
+        step_share=Q_MIN_STEP_SHARE, noise_share=Q_MAX_NOISE_SHARE, ring_downs=Q_MIN_RING_DOWNS,
+        isotropy_low=low, isotropy_high=high, pushes=Q_PUSHES_BELOW))
+
+
+# Q and tau scatter by 10 % or more (see Q_MIN_RING_DOWNS): two digits. The
+# unit "sci" writes value.toExponential(decimals), 1.1e+6 (Grafana 13.3.2,
+# packages/grafana-data/src/valueFormats/arithmeticFormatters.ts).
+# A withheld value shows as a dash, not as an empty cell.
+Q_NUMBER = {"unit": "sci", "decimals": 1, "noValue": "-"}
+
+
+def q_description(scope: str) -> str:
+    """What both Q tables say, after `scope`, the sentences on their chunks."""
+    low, high = Q_ISOTROPY
+    return (
+        f"{scope} Worked out from the volts alone, without a calibration: for a free mode in equilibrium "
+        "with a random force, the power the force feeds into the mode (its drive, from the step of the "
+        "line's complex amplitude from one chunk to the next) balances what the damping takes out, "
+        "<P> = <drive> tau / 2. So tau = 2 <P> / <drive> is the ring-down time of the amplitude, and "
+        f"Q = pi f tau. P is the line power less the detection noise in its {LINE_BINS} bins, f the median "
+        "measured frequency. Each mean is a median over ln 2, which leaves out pushes: P and the steps of a "
+        "thermal mode are spread like an exponential distribution, whose median is ln 2 = 0.69 of its mean. "
+        "The median of the detection noise's part of the steps is taken off. Only chunks whose readout is "
+        "in lock (inferred) count. Q is INFERRED, not measured: it holds for a free mode with no feedback "
+        f"acting on it. It is shown only (1) for a time in lock of {Q_MIN_RING_DOWNS} ring-down times or "
+        "more, as with fewer it scatters by more than 30 %; these are ring-down times of the tau found here, "
+        "so a wrong tau can pass this gate; (2) for steps of a random force, whose radial part, the change "
+        f"of the rms amplitude, is half of the whole step (step isotropy {low:g} to {high:g}; a modulated "
+        "line, a second line near the mode or phase noise fall outside); and (3) for a line strong enough for "
+        f"steps: {100 * Q_MIN_STEP_SHARE:g} % of its chunks or more have one, and the detection noise's part "
+        f"of them is below {Q_MAX_NOISE_SHARE:g} of the drive. Otherwise 'verdict' says why Q is withheld; a "
+        f"mode with fewer than {Q_MIN_STEPS} steps has no row. Q from n ring-down times scatters by about "
+        "1/sqrt(n), hence two digits, and it can still be wrong. A range that starts at a lift-off, or during "
+        "the ring-down after a push, is not in equilibrium, and the gates do not catch it: Q can read several "
+        "times too high, or far too low (a mode still rising after a lift-off). When pushes carry energy "
+        f"(P median / mean well below 0.69; the verdict says so below {Q_PUSHES_BELOW:g}) the medians read Q "
+        "high, about 2 times or more where pushes carry most of the energy. Where a clean ring-down exists, "
+        "pi f tau from a fit to it is the better number."
+    )
+
+
+# =============================================================================
 # Dashboard 6: precalibration (the wall display before a calibration)
 # =============================================================================
 
@@ -3056,13 +3553,13 @@ def precalibration() -> Dashboard:
     # The strip of modes(), with the calibration where the FLAC copies are.
     d.row(
         3,
-        runs_shown_tile(w=4),
-        readout_timeline(w=8, legend=False),
+        runs_shown_tile(w=3),
+        readout_timeline(w=6, legend=False),
         newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=5, wide_layout=False),
         stat(
             "Calibration",
-            w=4,
+            w=3,
             wide_layout=False,
             no_value="no file in range",
             description=(
@@ -3098,6 +3595,7 @@ def precalibration() -> Dashboard:
             """,
             overrides=[override("modes", {"unit": "none"}), override("calibrated", {"unit": "none"})],
         ),
+        alerts_panel(w=4),
     )
     d.row(10, mode_amplitude(w=12), newest_spectrum(w=12))
     d.row(
@@ -3164,10 +3662,10 @@ def precalibration() -> Dashboard:
     )
     d.row(
         8,
-        spectrogram(w=14),
+        spectrogram(w=8),
         table(
             "Modes in the newest hour",
-            w=10,
+            w=8,
             description=(
                 "Per mode and levitation, over the newest hour of that levitation in "
                 "the time range: how the modes are now, and how they were at the end of an "
@@ -3212,6 +3710,55 @@ def precalibration() -> Dashboard:
                 override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 95}),
                 override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
             ],
+        ),
+        table(
+            "Q per mode (newest levitation that gives one)",
+            w=8,
+            description=q_description(
+                "One row per mode: the quality factor Q and the ring-down time tau (s) of the newest levitation "
+                "that gives a Q for that mode. Where none gives one, the row of the newest levitation that has a "
+                "row for the mode, whose verdict says why Q is withheld. 'levitation' says which levitation a "
+                "row is from: a Q of an earlier levitation is the Q the mode had then, not today's. The table "
+                f"looks at the newest {Q_LEVITATIONS} levitations that have a file of the chosen runs with a start "
+                "and an end time, as a mode often needs days in lock before it gives a Q. Of each, it counts the "
+                f"chunks of the last {Q_SPAN_DAYS} days up to the end of its newest file, which keeps the query "
+                f"fast, but none of the first {Q_SETTLE_HOURS} hours after the start of its first file: after a "
+                "lift-off the modes are far from equilibrium for a day or more. Of a levitation that has ended (a "
+                f"newer one exists), it also leaves out the last {Q_END_HOURS} hours: a levitation ends when the "
+                "particle is lost or let down, and the hours before are often out of equilibrium too. This table "
+                "does NOT follow the time range: Q needs a time in lock of many ring-down times, often more than "
+                "the wall's day.")
+            + f" The table 'Q per mode over the time range' on dashboard {DASHBOARDS['signal'][1]} gives Q "
+              "for any time range, with the numbers the gates look at.",
+            # Per mode, the row of the newest levitation that gives a Q, or
+            # else of the newest levitation that has a row for it.
+            query=q_per_mode(Q_NEWEST_LEVITATIONS) + "\n" + sql("""
+                SELECT
+                    label AS mode,
+                    levitation,
+                    q AS "Q",
+                    tau AS "tau (s)",
+                    verdict
+                FROM (
+                    SELECT DISTINCT ON (q.mode)
+                        q.mode, q.f0_hz, q.label, q.levitation, q.q, q.tau, q.verdict
+                    FROM q
+                    JOIN levitations v ON v.name = q.levitation
+                    ORDER BY q.mode, (q.q IS NOT NULL) DESC, v.since DESC
+                ) AS best
+                ORDER BY f0_hz NULLS LAST, best.mode
+            """),
+            # One line per mode, so that six modes fit without scrolling:
+            # the mode's name, the levitation, Q and tau as wide as they
+            # need, and the verdict the rest (a test checks that the longest
+            # fits).
+            overrides=[
+                override("mode", {"custom.width": 150}),
+                override("levitation", {"custom.width": 90}),
+                override("Q", {**Q_NUMBER, "custom.width": 60}),
+                override("tau (s)", {**Q_NUMBER, "custom.width": 65}),
+            ],
+            no_value=f"No chosen mode has {Q_MIN_STEPS} steps in lock in the chunks counted (see the description)",
         ),
     )
     return d
@@ -3287,9 +3834,8 @@ def alert_rule(uid: str, title: str, *, query: str, window_s: int, above: float,
         "execErrState": on_error,
         "for": wait,
         "annotations": {"summary": summary, "description": description},
-        # service=poldq is what a notification policy can match on. The rule
-        # names no contact point on purpose; see the end of the docstring.
-        "labels": {"service": "poldq", "severity": severity},
+        # The rule names no contact point on purpose; see the end of the docstring.
+        "labels": {**RULE_LABELS, "severity": severity},
         "isPaused": False,
     }
 
@@ -3299,7 +3845,6 @@ def alert_rules() -> dict:
     # The thresholds and the window, as the texts give them.
     heartbeat_age = f"{HEARTBEAT_MAX_AGE_S // 60} minutes"
     bad_file_window = f"{BAD_FILE_WINDOW_S // 3600} hours"
-    no_new_file_age = f"{NO_NEW_FILE_MAX_AGE_S // 3600} hours"
     rules = [
         # The number is the age of the newest heartbeat row, the same row the
         # "Worker" tiles show. Two cases are turned into a huge age, so that
@@ -3307,9 +3852,9 @@ def alert_rules() -> dict:
         # no row at all (the subquery is NULL), and ok = false (the worker
         # is alive and its heartbeat is fresh, but the whole pass failed).
         # If the database cannot be reached the worker cannot write either,
-        # so an error counts as alerting. The 5 minute wait keeps a database
-        # restart from paging anyone; the other two rules keep their last
-        # state on errors, so one outage gives one alert, not three.
+        # so an error counts as alerting. The wait, HEARTBEAT_WAIT_S, keeps a
+        # database restart from paging anyone; the other two rules keep their
+        # last state on errors, so one outage gives one alert, not three.
         # A failed pass is tried again after [worker] scan_interval_s, 5
         # minutes by default. So one failed pass that the next one cures is
         # on the edge of the wait and may or may not be reported.
@@ -3318,7 +3863,7 @@ def alert_rules() -> dict:
             "poldq worker stopped or failing",
             window_s=600,  # unused by the query, but Grafana requires from > to
             above=HEARTBEAT_MAX_AGE_S,
-            wait="5m",
+            wait=f"{HEARTBEAT_WAIT_S}s",
             no_data="Alerting",
             on_error="Alerting",
             severity="critical",
@@ -3421,40 +3966,55 @@ def alert_rules() -> dict:
                     )::float8 AS n_files
             """,
         ),
-        # With no file at all max(t_end) is NULL -> huge age -> fires: "no
-        # file has ever arrived" is also "no new file". At 5 kHz the newest
-        # processed file is normally up to about 2 hours old (100 minutes of
-        # data + 15 minutes skip_recent + a scan), so 3 hours leaves an hour.
-        # The worker accepts files stamped up to an hour after its own clock.
-        # Such a file makes the age negative and this rule up to an hour late.
+        # The number is the age of the newest data divided by its limit
+        # (NO_NEW_FILE_SQL): the rule fires above 1, where the tile "Newest
+        # data" turns red. A ratio rather than the seconds past the limit,
+        # because Grafana's alert view and messages show the bare number of
+        # node B: 0.3 or 1.2 says how far into its limit the age is, whatever
+        # the length of the files, and is never a large negative number.
+        # With no file at all both are NULL -> huge number -> fires: "no
+        # file has ever arrived" is also "no new file". The worker accepts
+        # files stamped up to an hour after its own clock. Such a file makes
+        # the age negative and this rule up to an hour late.
         alert_rule(
             "poldq-no-new-file",
             "poldq no new data file",
             window_s=600,  # unused by the query, but Grafana requires from > to
-            above=NO_NEW_FILE_MAX_AGE_S,
+            above=1,
             wait="0s",
             no_data="Alerting",
             on_error="KeepLast",
             severity="critical",
-            summary=f"No data file has ended in the last {no_new_file_age}.",
+            summary=(f"No new data file: the newest data ended longer ago than its limit, {NO_NEW_FILE_LENGTHS} "
+                     "times the usual length of a file plus the usual delay of the worker plus "
+                     f"{in_words(NO_NEW_FILE_SLACK_S)} (for example {no_new_file_examples()[0]})."),
             description=(
-                f"The newest data in the database ended more than {no_new_file_age} ago, or the database "
-                "holds no data at all. If the alert for the worker fires as well, start "
-                "there: an archive that is not mounted, for example, makes every pass fail. "
-                "Otherwise check in this order. 1: 'files pending' on dashboard "
-                f"{overview_title}. If files are waiting, the worker is behind or is "
-                "processing the archive again. 2: the newest run folder in the archive "
-                "against archive.runs and archive.ignore_file in the worker's configuration "
-                "(/etc/poldq/poldq.toml on NixOS). A folder that is not in scope is skipped "
-                "without any message, and the worker still reports a pass that worked. "
-                "3: the DAQ; it may have stopped writing files."
+                "The newest data in the database ended longer ago than its limit, or the database "
+                "holds no data at all. The number Grafana gives with this alert is the age of the "
+                "newest data divided by its limit: the rule fires above 1, where the tile 'Newest "
+                f"data' turns red. First look at the tile 'Worker' on dashboard {overview_title}. The "
+                "worker reports every few minutes: if its heartbeat is older than that, or the tile is "
+                "yellow or red, start with the worker. A worker that stopped can make this rule fire "
+                f"before its own rule, which fires once the heartbeat is {heartbeat_age} old and has stayed "
+                f"so for {in_words(HEARTBEAT_WAIT_S)}: about {in_words(HEARTBEAT_MAX_AGE_S + HEARTBEAT_WAIT_S)} "
+                "after the worker's last report. An archive that is not mounted, for example, makes every "
+                "pass fail. Otherwise check in "
+                f"this order. 1: 'files pending' on dashboard {overview_title}. If files are waiting, "
+                "the worker is behind or is processing the archive again. 2: the newest run folder "
+                "in the archive against archive.runs and archive.ignore_file in the worker's "
+                "configuration (/etc/poldq/poldq.toml on NixOS). A folder that is not in scope is "
+                "skipped without any message, and the worker still reports a pass that worked. "
+                f"3: the DAQ; it may have stopped writing files. {no_new_file_limit_text()} "
+                "Processing the newest files again while no data comes in (a new version of the "
+                "worker, changed settings) lengthens their delay, and the limit with it, by up to "
+                f"{in_words(NO_NEW_FILE_MAX_DELAY_S)}: the alert may then resolve and fire again."
             ),
-            query="""
+            query=no_new_file_sql() + "\n" + sql("""
                 SELECT
                     now() AS "time",
-                    coalesce(extract(epoch FROM now() - max(t_end)), 1e9)::float8 AS age_s
-                FROM files
-            """,
+                    coalesce(age_s / limit_s, 1e9)::float8 AS age_over_limit
+                FROM newest_data
+            """),
         ),
         # The readout out of lock, as view readout_state infers it from the
         # signal (nothing records the lock), in a file the worker checked in

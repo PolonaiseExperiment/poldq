@@ -175,7 +175,7 @@
       "id": 1,
       "gridPos": {
         "h": 3,
-        "w": 4,
+        "w": 3,
         "x": 0,
         "y": 0
       },
@@ -230,8 +230,8 @@
       "id": 2,
       "gridPos": {
         "h": 3,
-        "w": 9,
-        "x": 4,
+        "w": 6,
+        "x": 3,
         "y": 0
       },
       "type": "state-timeline",
@@ -324,12 +324,12 @@
       "gridPos": {
         "h": 3,
         "w": 3,
-        "x": 13,
+        "x": 9,
         "y": 0
       },
       "type": "stat",
       "title": "Newest data",
-      "description": "Time since the end of the newest data in the database, of all runs. Current state: not affected by the time range or the run. Normally up to about 2 hours at 5 kHz: a file is 100 minutes long and is processed about 20 minutes after it ends. Yellow from 2.5 hours; red from 3 hours, which is when the alert fires. A negative age means the clock of the DAQ PC is ahead. When it is red: if 'Worker' is red too, start there. Otherwise files may be waiting ('files pending' in 'Worker'), the new run folder may be outside the worker's scope (archive.runs and archive.ignore_file in its configuration), or the DAQ stopped writing files.",
+      "description": "Time since the end of the newest data in the database, of all runs. Current state: not affected by the time range or the run. Yellow from 80 % of its limit; red from the limit, which is when the alert fires. A negative age means the clock of the DAQ PC is ahead. When it is red: if 'Worker' is yellow or red, or its heartbeat is more than a few minutes old, start there (with short files, a worker that stopped turns this tile red first). Otherwise files may be waiting ('files pending' in 'Worker'), the new run folder may be outside the worker's scope (archive.runs and archive.ignore_file in its configuration), or the DAQ stopped writing files. The limit is 2 times the usual length of a file plus the usual delay of the worker plus 5 minutes, both read from the newest 20 files, because the worker's settings are not in the database. The usual length is the median of their lengths, or the length of the newest file if that is longer. The usual delay is the shortest time from the end of one of them to its processing, at most 1 hour: a file processed again later, after an outage or in a reprocess, has a far longer delay. For example, the limit is 50 minutes for 20-minute files processed 5 minutes after they end and 2 hours 20 minutes for 60-minute files processed 15 minutes after they end.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -345,7 +345,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT extract(epoch FROM now() - max(t_end))::float8 AS \"age of newest data\"\nFROM files"
+          "rawSql": "WITH newest AS (\n    SELECT\n        path,\n        t_start,\n        t_end,\n        extract(epoch FROM t_end - t_start)::float8 AS length_s,\n        extract(epoch FROM processed_at - t_end)::float8 AS delay_s\n    FROM files\n    WHERE t_start IS NOT NULL\n      AND t_end IS NOT NULL\n    ORDER BY t_end DESC, t_start, path\n    LIMIT 20\n),\nusual AS (\n    SELECT\n        max(t_end) AS newest_end,\n        greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY length_s),\n                 (array_agg(length_s ORDER BY t_end DESC, t_start, path))[1]) AS length_s,\n        least(greatest(min(delay_s), 0), 3600) AS delay_s\n    FROM newest\n),\nnewest_data AS (\n    SELECT\n        extract(epoch FROM now() - newest_end)::float8 AS age_s,\n        (2 * length_s + delay_s + 300)::float8 AS limit_s\n    FROM usual\n)\nSELECT r.age AS \"age of newest data\"\nFROM newest_data d\nCROSS JOIN LATERAL unnest(ARRAY[d.limit_s, d.age_s]) WITH ORDINALITY AS r (age, n)\nWHERE d.age_s IS NOT NULL\nORDER BY r.n"
         }
       ],
       "fieldConfig": {
@@ -368,6 +368,10 @@
                 "value": "s"
               },
               {
+                "id": "min",
+                "value": 0
+              },
+              {
                 "id": "color",
                 "value": {
                   "mode": "thresholds"
@@ -376,7 +380,7 @@
               {
                 "id": "thresholds",
                 "value": {
-                  "mode": "absolute",
+                  "mode": "percentage",
                   "steps": [
                     {
                       "color": "green",
@@ -384,11 +388,11 @@
                     },
                     {
                       "color": "yellow",
-                      "value": 9000
+                      "value": 80.0
                     },
                     {
                       "color": "red",
-                      "value": 10800
+                      "value": 100
                     }
                   ]
                 }
@@ -418,7 +422,7 @@
       "gridPos": {
         "h": 3,
         "w": 5,
-        "x": 16,
+        "x": 12,
         "y": 0
       },
       "type": "stat",
@@ -568,7 +572,7 @@
       "gridPos": {
         "h": 3,
         "w": 3,
-        "x": 21,
+        "x": 17,
         "y": 0
       },
       "type": "stat",
@@ -667,6 +671,38 @@
     },
     {
       "id": 6,
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "type": "alertlist",
+      "title": "Alerts",
+      "description": "The alert rules of this system that fire now, or will fire if their condition holds a little longer (pending): each with its name, its state and how long it has been in it. Where a contact point is set up, Grafana also sends their alert messages to it. 'No alerts matching filters' (Grafana's words) means that none of them fires or is pending. The tile has room for one rule, the first by name: all of them, with their texts, are in Grafana's menu under Alerting, Alert rules. A rule whose query fails is listed only if it fires: the rule on the worker fires then, the others keep their last state.",
+      "pluginVersion": "13.3.1",
+      "options": {
+        "viewMode": "list",
+        "groupMode": "default",
+        "groupBy": [],
+        "maxItems": 4,
+        "sortOrder": 1,
+        "dashboardAlerts": false,
+        "alertName": "",
+        "alertInstanceLabelFilter": "{service=\"poldq\"}",
+        "showInactiveAlerts": false,
+        "stateFilter": {
+          "firing": true,
+          "pending": true,
+          "recovering": true,
+          "noData": false,
+          "error": false,
+          "normal": false
+        }
+      }
+    },
+    {
+      "id": 7,
       "gridPos": {
         "h": 10,
         "w": 24,
@@ -822,7 +858,7 @@
       "interval": "2m"
     },
     {
-      "id": 7,
+      "id": 8,
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -978,7 +1014,7 @@
       "interval": "2m"
     },
     {
-      "id": 8,
+      "id": 9,
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1134,7 +1170,7 @@
       "interval": "30m"
     },
     {
-      "id": 9,
+      "id": 10,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1199,7 +1235,7 @@
       "interval": "2m"
     },
     {
-      "id": 10,
+      "id": 11,
       "gridPos": {
         "h": 8,
         "w": 16,

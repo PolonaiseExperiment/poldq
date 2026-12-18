@@ -68,6 +68,7 @@ _spec.loader.exec_module(build)
 # a decision: say why in its description.
 NOT_TIME_RANGED = {("overview", "Worker"), ("overview", "Worker status"),
                    ("overview", "Newest data"), ("signal", "Mode settings"),
+                   ("precalibration", "Q per mode (newest levitation that gives one)"),
                    *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Panels that do not use the Run variable: those about the worker and the
 # newest data cover all runs (the wall displays show the overview's tiles),
@@ -97,11 +98,14 @@ SCHEMA_SQL = (PROJECT / "src" / "poldq" / "schema.sql").read_text()
 DASHBOARDS = {name: load(DASHBOARD_DIR / f"{name}.json") for name in DASHBOARD_NAMES}
 RULES = load(RULES_FILE)
 ALERT_RULES = [rule for group in RULES["groups"] for rule in group["rules"]]
-# The core panels; the two form panels are tested on their own at the end.
+# The core panels; the two form panels are tested on their own at the end,
+# and Grafana's list of alerts, which has no query, with the wall displays.
 PANELS = [(name, panel) for name, dash in DASHBOARDS.items() for panel in dash["panels"]
-          if panel["type"] != build.FORM_PANEL]
+          if panel["type"] not in (build.FORM_PANEL, build.ALERT_LIST)]
 FORM_PANELS = [(name, panel) for name, dash in DASHBOARDS.items() for panel in dash["panels"]
                if panel["type"] == build.FORM_PANEL]
+ALERT_LISTS = [(name, panel) for name, dash in DASHBOARDS.items() for panel in dash["panels"]
+               if panel["type"] == build.ALERT_LIST]
 PANEL_IDS = [f"{name}/{panel['title']}" for name, panel in PANELS]
 ALL_FILES = [DASHBOARD_DIR / f"{name}.json" for name in DASHBOARD_NAMES] + [RULES_FILE]
 # Every SELECT in every file, as sqlcheck finds them (panels, variables,
@@ -751,6 +755,36 @@ def test_alert_file_names():
         assert rule["labels"]["service"] == "poldq"
 
 
+MODULE_NIX = PROJECT / "nix" / "module.nix"
+
+
+@pytest.mark.skipif(not MODULE_NIX.exists(), reason="the package is built without the folder nix")
+def test_the_module_sends_every_alert_to_its_contact_point():
+    """The NixOS module sets up a contact point for a Slack webhook, with a
+    notification policy that has no matchers: every alert of that Grafana
+    goes there."""
+    module = MODULE_NIX.read_text()
+    # The policy block: from its opening brace to the one that closes it.
+    start = module.index("{", module.index("policies.settings = mkIf slack {"))
+    depth, end = 1, start + 1
+    while depth:
+        depth += {"{": 1, "}": -1}.get(module[end], 0)
+        end += 1
+    policy = module[start:end]
+    assert 'receiver = "poldq-slack";' in policy and "matchers" not in policy
+
+
+def test_the_texts_say_where_the_alert_messages_go():
+    """The rules name no contact point, and the module's policy has no
+    matchers (the test above). The docstring of build.py and the walls' list
+    of alerts say so."""
+    assert ("a notification policy without matchers: every alert of that Grafana goes to the contact point"
+            in " ".join(build.__doc__.split()))
+    for wall in WALLS:
+        assert "Where a contact point is set up, Grafana also sends their alert messages to it." in find_panel(
+            wall, "Alerts")["description"]
+
+
 @pytest.mark.parametrize("rule", ALERT_RULES, ids=[r["uid"] for r in ALERT_RULES])
 def test_alert_rule_is_well_formed(rule):
     assert rule["noDataState"] in ("Alerting", "NoData", "OK", "KeepLast")
@@ -825,7 +859,12 @@ def test_alert_rules_say_what_they_do():
     assert "FLAC copy" in alert_rule("poldq-bad-file")["annotations"]["summary"]
 
     sql, above, _window, description = parts("poldq-no-new-file")
-    assert "max(t_end)" in sql and above == 3 * 3600
+    # The age of the newest data over its limit, made by the SQL the tile "Newest data" uses too.
+    assert sql.startswith(build.no_new_file_sql() + "\nSELECT\n") and above == 1
+    assert "age_s / limit_s" in sql and "max(t_end)" in build.no_new_file_sql()
+    # The text says what that number is, and sends the reader to the worker
+    # first: with short files, a worker that stopped fires this rule before its own.
+    assert "divided by its limit" in description and "First look at the tile 'Worker'" in description
     # The causes on the worker's side: it is behind, or the new run folder is
     # not in scope (which the worker passes over without a word).
     assert "'files pending'" in description
@@ -838,17 +877,26 @@ def test_alert_texts_give_the_durations_the_rules_use(monkeypatch):
     """The summary and description of each rule give its threshold or window
     in words made from the same constant, so they change with it."""
     monkeypatch.setattr(build, "HEARTBEAT_MAX_AGE_S", 45 * 60)
+    monkeypatch.setattr(build, "HEARTBEAT_WAIT_S", 10 * 60)
     monkeypatch.setattr(build, "BAD_FILE_WINDOW_S", 5 * 3600)
-    monkeypatch.setattr(build, "NO_NEW_FILE_MAX_AGE_S", 4 * 3600)
+    # 2 x 20 + 5 + 12 minutes for 20-minute files that wait 5 minutes, not 50.
+    monkeypatch.setattr(build, "NO_NEW_FILE_SLACK_S", 12 * 60)
     wanted = {"poldq-heartbeat": ("45 minutes", "30 minutes"),
               "poldq-bad-file": ("5 hours", "2 hours"),
-              "poldq-no-new-file": ("4 hours", "3 hours"),
+              "poldq-no-new-file": ("57 minutes", "50 minutes"),
               "poldq-readout": ("5 hours", "2 hours")}
     (group,) = build.alert_rules()["groups"]
     for rule in group["rules"]:
         now, before = wanted[rule["uid"]]
         for text in rule["annotations"].values():
             assert now in text and before not in text, rule["uid"]
+    # The rule on the worker fires once its condition has held for its wait;
+    # the rule on new files says when that is.
+    rules = {rule["uid"]: rule for rule in group["rules"]}
+    assert rules["poldq-heartbeat"]["for"] == "600s"
+    no_new_file = rules["poldq-no-new-file"]["annotations"]["description"]
+    assert "once the heartbeat is 45 minutes old and has stayed so for 10 minutes: about 55 minutes" in no_new_file
+    assert "35 minutes" not in no_new_file
 
 
 def test_bad_file_alert_window_outlasts_the_workers_retry():
@@ -1187,13 +1235,24 @@ def test_heartbeat_alert_fires_for_an_old_a_missing_and_a_failed_heartbeat():
 
 @pytest.mark.parametrize("dashboard", ["overview", *WALLS])
 def test_overview_tiles_turn_red_where_the_alerts_fire(dashboard):
-    def red_from(title: str, column: str) -> float:
-        steps = override_value(dashboard, title, column, "thresholds")["steps"]
-        (red,) = [step["value"] for step in steps if step["color"] == "red"]
-        return red
+    """The heartbeat age in seconds, as the rule takes it. The age of the newest
+    data in percent of the range from 0 to the limit, which the query gives as
+    its first row (see the tests with a real database below): red at 100 %,
+    where the rule's age over the limit passes 1."""
+    def steps(title: str, column: str) -> dict:
+        return override_value(dashboard, title, column, "thresholds")
 
-    assert red_from("Worker", "heartbeat age") == fires_above("poldq-heartbeat")
-    assert red_from("Newest data", "age of newest data") == fires_above("poldq-no-new-file")
+    worker = steps("Worker", "heartbeat age")
+    assert worker["mode"] == "absolute"
+    assert [step["value"] for step in worker["steps"] if step["color"] == "red"] == [fires_above("poldq-heartbeat")]
+    newest = steps("Newest data", "age of newest data")
+    assert newest["mode"] == "percentage"
+    assert [(step["color"], step["value"]) for step in newest["steps"]] == [
+        ("green", None), ("yellow", 100 * build.NO_NEW_FILE_WARN_FRACTION),
+        ("red", 100 * fires_above("poldq-no-new-file"))]
+    assert override_value(dashboard, "Newest data", "age of newest data", "min") == 0
+    # The limit is that of the rule: the same SQL begins both queries.
+    assert panel_sql(dashboard, "Newest data").startswith(build.no_new_file_sql() + "\nSELECT ")
 
 
 @pytest.mark.parametrize("wall_name", WALLS)
@@ -1671,16 +1730,17 @@ def test_the_lock_is_always_said_to_be_inferred():
         assert "inferred" in text.lower(), text
 
 
-@pytest.mark.parametrize(("wall", "plots"), [
+@pytest.mark.parametrize(("wall", "plots", "fifth"), [
     ("modes", {"Mode amplitude (rms of the line, volts)", "Mode temperature (equipartition, kelvin)",
-               "Force noise on each mode (aN/\u221aHz)"}),
-    ("precalibration", {"Mode amplitude (rms of the line, volts)", "Amplitude spectrum of the newest file",
-                        "Calibration"})])
-def test_the_wall_fits_its_screen(wall, plots):
+               "Force noise on each mode (aN/\u221aHz)"}, "FLAC copies"),
+    ("precalibration", {"Mode amplitude (rms of the line, volts)", "Amplitude spectrum of the newest file"},
+     "Calibration")])
+def test_the_wall_fits_its_screen(wall, plots, fifth):
     """A wall display is a monitor of 1920 x 1200 in kiosk mode, read from a
     few metres, without scrolling. The rows add up to 29 grid units, under
     the row of the time picker (see modes() in build.py), each as wide as
-    the screen."""
+    the screen. The strip at the top is the same on both walls but for its
+    fifth tile."""
     panels = DASHBOARDS[wall]["panels"]
     rows_ = {}
     for panel in panels:
@@ -1689,10 +1749,12 @@ def test_the_wall_fits_its_screen(wall, plots):
     assert [h for _y, h in sorted(rows_)] == [3, 10, 8, 8]
     assert max(p["gridPos"]["y"] + p["gridPos"]["h"] for p in panels) == 29
     assert all(sum(widths) == 24 for widths in rows_.values())
-    # The plots it is for keep their titles (the VM test reads them on the
-    # screen), and the run shown is on the screen.
-    titles = {panel["title"] for panel in panels}
-    assert plots | {"Runs shown", "SQUID readout (inferred)", "Worker", "Newest data"} <= titles
+    strip = sorted((p for p in panels if p["gridPos"]["y"] == 0), key=lambda p: p["gridPos"]["x"])
+    assert [(p["title"], p["gridPos"]["w"]) for p in strip] == [
+        ("Runs shown", 3), ("SQUID readout (inferred)", 6), ("Newest data", 3), ("Worker", 5), (fifth, 3),
+        ("Alerts", 4)]
+    # The plots it is for keep their titles (the VM test reads them on the screen).
+    assert plots <= {panel["title"] for panel in panels}
     # Every panel of the wall tells how to read it.
     assert all(len(panel["description"]) > 150 for panel in panels)
 
@@ -1708,6 +1770,28 @@ def test_the_wall_and_the_readout_alert_hold_no_lab_details(wall):
         assert not re.search(r"(?<![\w.])/\w", text), text  # a path
         assert not re.search(r"\bRun\d", text), text  # a run
         assert "@" not in text, text  # a mail address or a login
+
+
+def test_the_walls_list_the_alerts_of_this_system():
+    """Each wall, and no other dashboard, shows Grafana's list of alert rules
+    (type alertlist, without a query; the same panel on both walls, see the
+    pre-calibration tests): the rules that carry the labels every rule has,
+    while they fire or are pending. Not the normal ones, which would take
+    the one rule's room of the tile; the filters for error and no data act
+    on instances only. The options are those of Grafana 13.3.2 (see
+    ALERT_LIST in build.py)."""
+    assert [name for name, _panel in ALERT_LISTS] == WALLS
+    panel = find_panel("modes", "Alerts")
+    assert panel["type"] == "alertlist" and "targets" not in panel and panel["pluginVersion"]
+    options = panel["options"]
+    assert (options["viewMode"], options["groupMode"], options["dashboardAlerts"]) == ("list", "default", False)
+    assert options["stateFilter"] == {"firing": True, "pending": True, "recovering": True, "noData": False,
+                                      "error": False, "normal": False}
+    assert options["showInactiveAlerts"] is False and options["maxItems"] >= len(ALERT_RULES)
+    matchers = dict(re.findall(r'(\w+)="([^"]*)"', options["alertInstanceLabelFilter"]))
+    assert matchers == build.RULE_LABELS
+    for rule in ALERT_RULES:
+        assert matchers.items() <= rule["labels"].items(), rule["uid"]
 
 
 def test_the_wall_table_gives_units_and_both_temperatures():
@@ -1770,8 +1854,8 @@ def test_readout_alert_counts_files_out_of_lock_by_the_time_they_were_checked():
 
 @pytest.mark.parametrize(("dashboard", "title"), [
     ("modes", "Runs shown"), ("modes", "SQUID readout (inferred)"), ("modes", "Newest data"), ("modes", "Worker"),
-    ("modes", "Mode amplitude (rms of the line, volts)"), ("modes", "Mass-spring bands (rms in each band, volts)"),
-    ("signal", "Spectrogram")])
+    ("modes", "Alerts"), ("modes", "Mode amplitude (rms of the line, volts)"),
+    ("modes", "Mass-spring bands (rms in each band, volts)"), ("signal", "Spectrogram")])
 def test_the_precalibration_wall_shows_the_panels_of_the_others(dashboard, title):
     """One definition each in build.py: the same query, colours and texts;
     only the place on the page differs."""
@@ -2545,7 +2629,7 @@ def test_readout_and_band_panels_on_postgresql():
                 (at(minute).timestamp(), number[state]) for minute, state in [
                     (0, "jump"), (5, "out of lock"), (10, "unknown"), (15, "jump"), (20, "in lock"),
                     (25, "out of lock"), (40, "in lock")]]
-            # The bucket over a day: about 2 px of the wall's strip.
+            # The bucket over a day: more than 1 px of the wall's strip.
             panel = find_panel("modes", "SQUID readout (inferred)")
             assert grafana_interval_ms(86400e3, panel["maxDataPoints"], interval_ms(panel["interval"])) == 300e3
 
@@ -2761,6 +2845,884 @@ def test_the_precalibration_wall_shows_frequencies_per_levitation_without_weak_l
     assert [(mode, levitation, f_hz) for mode, levitation, f_hz, _rms, _snr in table_] == [
         ("20.00 Hz (mode2)", "L2", 20.0), ("41.31 Hz (mode1)", "L2", 41.5), ("41.31 Hz (mode1)", "L1", 41.25)]
     assert [rms for _m, _l, _f, rms, _snr in table_] == [pytest.approx(2e-3)] * 3
+
+
+# --- Q per mode, from the volts alone --------------------------------------------------
+# Both Q tables are Q_SQL of build.py with another scope. Rows made up for
+# the edges of each gate, then a record simulated through the worker's own
+# code (metrics.compute). All values are invented.
+
+Q_TABLES = {"signal": "Q per mode over the time range",
+            "precalibration": "Q per mode (newest levitation that gives one)"}
+WALL_Q_COLUMNS = ("mode", "levitation", "Q", "tau (s)", "verdict")
+Q_CHUNK_S = 60.0  # the chunks of the made-up rows; their spectra_low.df_hz is 1 / Q_CHUNK_S
+LN2 = math.log(2)
+
+
+def fmt(moment: datetime) -> str:
+    """A time as Grafana sends it."""
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def q_table(conn, dashboard: str, time_range: tuple[str, str] = DAY, runs: tuple[str, ...] = ("R",),
+            modes: tuple[str, ...] = ("mode1",)) -> list[dict]:
+    """The rows of the Q table of `dashboard`, as {column: value}."""
+    raw = panel_sql(dashboard, Q_TABLES[dashboard])
+    cursor = conn.execute(as_grafana_sends_it(raw, *time_range, run=list(runs), mode=list(modes)))
+    return [dict(zip([c.name for c in cursor.description], row)) for row in cursor.fetchall()]
+
+
+def q_rows(chunks: int, steps: int, *, ring_downs: float, isotropy: float = 1.0,
+           noise_share: float = 0.0) -> list[tuple]:
+    """Rows (line power, noise PSD, drive, its noise part) of `chunks` chunks
+    that give the Q table these numbers. The rms of the line alternates
+    between 1 + e and 1 - e volts, so that every radial part of a step is
+    (2 e)^2 and the median line power 1 + e^2. The last `steps` chunks have
+    the drive d and the noise part noise_share * d, the others none (as the
+    first chunk of a file). e and d follow from the definitions in Q_SQL."""
+    assert chunks % 2 == 0  # the median of the line power is that of (1 - e)^2 and (1 + e)^2
+    c = isotropy * build.RADIAL_STEP_S * build.CHI_SQUARE_1_MEDIAN * (1 + noise_share) / (4 * LN2)  # e^2 / d
+    d = ring_downs / (chunks * Q_CHUNK_S / 2 * (1 + noise_share - noise_share * LN2) - ring_downs * c)
+    e = math.sqrt(c * d)
+    return [((1 + (-1) ** i * e) ** 2, None, *((d, noise_share * d) if i >= chunks - steps else (None, None)))
+            for i in range(chunks)]
+
+
+def q_expected(rows: list[tuple], f_hz: float) -> dict:
+    """tau, Q, Q (means) and P median / mean of `rows` (see q_rows) by the
+    definitions of the panel descriptions, in plain Python."""
+    p = [power - build.LINE_BINS * (noise or 0.0) / Q_CHUNK_S for power, noise, _d, _n in rows]
+    stepped = [(drive, noise) for _p, _psd, drive, noise in rows if drive is not None]
+    drive = (statistics.median(d + n for d, n in stepped) / LN2 - statistics.median(n for _d, n in stepped))
+    tau = 2 * statistics.median(p) / LN2 / drive
+    return {"tau (s)": tau, "Q": math.pi * f_hz * tau,
+            "Q (means)": 2 * math.pi * f_hz * statistics.fmean(p) / statistics.fmean(d for d, _n in stepped),
+            "P median / mean": statistics.median(p) / statistics.fmean(p)}
+
+
+def add_q_file(conn, path: str, levitation: str, start: datetime, rows: list[tuple], *,
+               mode: str = "mode1", f_hz: float = 3.0, every_s: float = Q_CHUNK_S) -> None:
+    """A file of chunks of Q_CHUNK_S, one every `every_s` from `start`, all in
+    lock, with `rows` (see q_rows) of `mode` at f_hz."""
+    times = [start + timedelta(seconds=every_s * i) for i in range(len(rows))]
+    conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, levitation,"
+                 " worker_version) VALUES (%s, %s, %s, 1, now(), %s, %s, 20.0, %s, 'test')",
+                 (path, *path.split("/"), start, times[-1] + timedelta(seconds=Q_CHUNK_S), levitation))
+    conn.execute("INSERT INTO spectra_low (path, df_hz, psd) VALUES (%s, %s, '{0}')", (path, 1 / Q_CHUNK_S))
+    cursor = conn.cursor()
+    cursor.executemany("INSERT INTO chunks (path, t, rms, n_jumps, flat_s) VALUES (%s, %s, 1.0, 0, 0.0)",
+                       [(path, t) for t in times])
+    cursor.executemany("INSERT INTO modes (path, t, mode, freq_hz, line_power_v2, noise_v2_hz, drive_v2_per_s,"
+                       " step_noise_v2_per_s) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                       [(path, t, mode, f_hz, *row) for t, row in zip(times, rows)])
+
+
+def add_bare_file(conn, path: str, levitation: str, at: datetime) -> None:
+    """A file of one chunk without modes, from `at`: the first file of a
+    levitation, at its lift-off, or a file that ends one."""
+    conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, levitation,"
+                 " worker_version) VALUES (%s, %s, %s, 1, now(), %s, %s, 20.0, %s, 'test')",
+                 (path, *path.split("/"), at, at + timedelta(seconds=Q_CHUNK_S), levitation))
+
+
+def add_q_levitations(conn, *levitations: tuple[str, datetime, float]) -> None:
+    """Levitations (name, since, f0 of its mode1)."""
+    for name, since, f0 in levitations:
+        conn.execute("INSERT INTO levitations (name, since) VALUES (%s, %s)", (name, since))
+        conn.execute("INSERT INTO mode_settings (levitation, name, f0_hz) VALUES (%s, 'mode1', %s)", (name, f0))
+
+
+# The rows of a mode that passes every gate (see q_rows), and the cases
+# below, each a change of it: one gate a little inside or outside its limit.
+# The limits are written out, so that a change of a gate shows here.
+Q_PASSES = {"chunks": 200, "steps": 199, "ring_downs": 20.0, "isotropy": 1.0, "noise_share": 0.1}
+NOT_RANDOM, TOO_WEAK = "steps not a random force", "line too weak for steps"
+# name: (change, the verdict; None for no row)
+Q_GATE_CASES = {
+    "ok": ({}, "ok"),
+    "short": ({"ring_downs": 9.6}, "9.6 tau in lock, 10 needed"),
+    # Rounded, 9.97 would read as the 10 it is short of.
+    "just short": ({"ring_downs": 9.97}, "9.9 tau in lock, 10 needed"),
+    "just long enough": ({"ring_downs": 10.4}, "ok"),
+    "radial part too small": ({"isotropy": 0.77}, NOT_RANDOM),
+    "radial part just large enough": ({"isotropy": 0.83}, "ok"),
+    "radial part just small enough": ({"isotropy": 1.2}, "ok"),
+    "radial part too large": ({"isotropy": 1.3}, NOT_RANDOM),
+    "too few chunks with a step": ({"steps": 96}, TOO_WEAK),
+    "just enough chunks with a step": ({"steps": 104}, "ok"),
+    "noise just small enough": ({"noise_share": 0.29}, "ok"),
+    "noise too large": ({"noise_share": 0.31}, TOO_WEAK),
+    "too few steps": ({"chunks": 100, "steps": 59}, None),
+    "just enough steps": ({"chunks": 100, "steps": 60}, "ok"),
+}
+
+
+@pytest.mark.parametrize(("change", "verdict"), list(Q_GATE_CASES.values()), ids=list(Q_GATE_CASES))
+def test_q_is_shown_only_where_every_gate_holds(pg, change, verdict):
+    """Q and tau are shown where the time in lock holds Q_MIN_RING_DOWNS
+    ring-down times, the steps are those of a random force and the line is
+    strong enough for steps; otherwise the verdict says why not. Fewer than
+    Q_MIN_STEPS steps give no row. Both tables judge alike (the levitation
+    began two days before, so the wall counts these chunks too, and it is
+    the only one: the wall shows its row, whether it gives a Q or not)."""
+    numbers = {**Q_PASSES, **change}
+    add_q_levitations(pg, ("L", NOW - timedelta(days=2), 3.0))
+    add_bare_file(pg, "R/lift_off.tdms", "L", NOW - timedelta(days=2))
+    rows = q_rows(**numbers)
+    add_q_file(pg, "R/a.tdms", "L", NOW - timedelta(hours=6), rows)
+    shown = q_table(pg, "signal")
+    if verdict is None:
+        assert shown == [] and q_table(pg, "precalibration") == []
+        return
+    (row,) = shown
+    assert (row["levitation"], row["mode"], row["f (Hz)"]) == ("L", "3.00 Hz (mode1)", 3.0)
+    assert row["verdict"] == verdict and row["steps"] == numbers["steps"]
+    assert row["time in lock / tau"] == pytest.approx(numbers["ring_downs"], rel=1e-9)
+    assert row["step isotropy"] == pytest.approx(numbers["isotropy"], rel=1e-9)
+    assert row["P median / mean"] == pytest.approx(1.0)
+    expected = q_expected(rows, 3.0)
+    assert expected["tau (s)"] == pytest.approx(numbers["chunks"] * Q_CHUNK_S / numbers["ring_downs"])
+    for column in ("tau (s)", "Q", "Q (means)"):
+        assert row[column] == (pytest.approx(expected[column], rel=1e-9) if verdict == "ok" else None)
+    assert q_table(pg, "precalibration") == [{key: row[key] for key in WALL_Q_COLUMNS}]
+
+
+def test_q_needs_neighbouring_chunks_in_lock(pg):
+    """Only chunks whose readout is in lock (inferred) count. The radial part
+    of a step needs the chunk before it: without neighbours the steps cannot
+    be judged, and Q is withheld (shown as a dash)."""
+    add_q_levitations(pg, ("L", NOW - timedelta(days=1), 3.0))
+    rows = q_rows(**Q_PASSES)
+    start = NOW - timedelta(hours=6)
+    # Fifty chunks more, with a line and steps a hundred times larger, out of lock.
+    add_q_file(pg, "R/a.tdms", "L", start, rows + [(100 * power, None, 100 * drive, 0.0)
+                                                   for power, _psd, drive, _n in rows[-50:]])
+    pg.execute("UPDATE chunks SET flat_s = %s WHERE t >= %s",
+               (build.OUT_OF_LOCK_FLAT_S, start + timedelta(seconds=Q_CHUNK_S * len(rows))))
+    (row,) = q_table(pg, "signal")
+    assert row["steps"] == Q_PASSES["steps"] and row["verdict"] == "ok"
+    assert row["Q"] == pytest.approx(q_expected(rows, 3.0)["Q"], rel=1e-9)
+    add_q_file(pg, "R/b.tdms", "L", NOW - timedelta(hours=20), rows, mode="mode2", every_s=2 * Q_CHUNK_S)
+    pg.execute("INSERT INTO mode_settings (levitation, name, f0_hz) VALUES ('L', 'mode2', 3.0)")
+    (row,) = q_table(pg, "signal", modes=("mode2",))
+    assert (row["step isotropy"], row["Q"], row["verdict"]) == (None, None, "steps cannot be judged")
+
+
+def test_without_the_length_of_the_chunks_the_time_in_lock_is_not_known(pg):
+    """The time in lock is the number of chunks over the frequency step of
+    their spectra (table spectra_low). Without it the number of ring-down
+    times is not known, and Q is withheld."""
+    add_q_levitations(pg, ("L", NOW - timedelta(days=2), 3.0))
+    add_bare_file(pg, "R/lift_off.tdms", "L", NOW - timedelta(days=2))
+    add_q_file(pg, "R/a.tdms", "L", NOW - timedelta(hours=6), q_rows(**Q_PASSES))
+    pg.execute("DELETE FROM spectra_low")
+    (row,) = q_table(pg, "signal")
+    assert (row["time in lock / tau"], row["Q"], row["verdict"]) == (None, None, "time in lock not known")
+    assert q_table(pg, "precalibration") == [{key: row[key] for key in WALL_Q_COLUMNS}]
+
+
+def test_a_mode_whose_steps_lie_within_the_detection_noise_has_no_row(pg):
+    """Where the median step is not above the median of the detection
+    noise's part of it, there is no drive to work out tau from: no row, in
+    either table."""
+    add_q_levitations(pg, ("L", NOW - timedelta(days=2), 3.0))
+    add_bare_file(pg, "R/lift_off.tdms", "L", NOW - timedelta(days=2))
+    # The worker takes the noise's expected part off each step, so a step
+    # within the noise leaves a drive below 0.
+    add_q_file(pg, "R/a.tdms", "L", NOW - timedelta(hours=6),
+               [(power, psd, drive and -0.4 * noise, noise) for power, psd, drive, noise in q_rows(**Q_PASSES)])
+    assert q_table(pg, "signal") == [] and q_table(pg, "precalibration") == []
+
+
+PUSHED = "pushes: Q may be 2x off"
+
+
+def with_pushes(every: int) -> list[tuple]:
+    """Rows (see q_rows) of 400 chunks, one in `every` pushed to 30 times the
+    line power, with a drive 30 times larger; noise in the line's bins of a
+    twentieth of the median line power, and step noise that differs from
+    chunk to chunk."""
+    return [(power * (30 if i % every == every - 1 else 1), 0.05 * Q_CHUNK_S / build.LINE_BINS,
+             drive and drive * (30 if i % every == every - 1 else 1), noise and noise * (1 + (i % 7) / 3))
+            for i, (power, _psd, drive, noise) in enumerate(q_rows(400, 399, ring_downs=30.0, noise_share=0.1))]
+
+
+@pytest.mark.parametrize(("every", "verdict"), [(5, PUSHED), (15, PUSHED), (20, "ok")])
+def test_q_comes_from_medians_less_the_detection_noise(pg, every, verdict):
+    """Medians over ln 2 for the means, so that pushes, which carry much
+    energy in few chunks, move Q little; the detection noise in the line's
+    bins and in the steps is taken off. 'P median / mean' below 0.5 says
+    that pushes carry energy: Q is still shown, with that warning."""
+    add_q_levitations(pg, ("L", NOW - timedelta(days=1), 3.0))
+    rows = with_pushes(every)
+    add_q_file(pg, "R/a.tdms", "L", NOW - timedelta(hours=10), rows)
+    (row,) = q_table(pg, "signal")
+    expected = q_expected(rows, 3.0)
+    assert row["verdict"] == verdict
+    assert row["P median / mean"] == pytest.approx(expected["P median / mean"], rel=1e-9)
+    assert (row["P median / mean"] < 0.5) == (verdict == PUSHED)
+    for column in ("tau (s)", "Q", "Q (means)"):
+        assert row[column] == pytest.approx(expected[column], rel=1e-9)
+
+
+def pushed(rows: list[tuple], times: float) -> list[tuple]:
+    """`rows` (see q_rows) with every step `times` as large: a short tau."""
+    return [(power, psd, drive and times * drive, noise and times * noise) for power, psd, drive, noise in rows]
+
+
+def drifting(rows: list[tuple], first: float, last: float) -> list[tuple]:
+    """`rows` (see q_rows) with the line power times `first` at the first
+    chunk, times `last` at the last and in between in proportion, so that
+    the medians change with every chunk left out or added."""
+    return [(power * (first + (last - first) * i / (len(rows) - 1)), *rest) for i, (power, *rest) in enumerate(rows)]
+
+
+def add_q_modes(conn, levitation: str, **f0: float | None) -> None:
+    """Modes of a levitation, by name, with their f0 (Hz; None: not known)."""
+    conn.cursor().executemany("INSERT INTO mode_settings (levitation, name, f0_hz) VALUES (%s, %s, %s)",
+                              [(levitation, name, f0_hz) for name, f0_hz in f0.items()])
+
+
+# Changes of Q_PASSES (see q_rows) that withhold Q, and their verdicts.
+SHORT, SHORT_VERDICT = {"ring_downs": 5.0}, "5.0 tau in lock, 10 needed"
+NOT_ISOTROPIC = {"isotropy": 1.3}
+WEAK = {"steps": 96}
+# Time ranges the wall's Q table does not follow: the last day, a day long
+# before the data, and all of it.
+TIME_RANGES = [DAY, ("2025-01-01T00:00:00Z", "2025-01-02T00:00:00Z"),
+               (fmt(NOW - timedelta(days=60)), fmt(NOW))]
+
+
+def wall_row(mode: str, levitation: str, rows: list[tuple] | None, verdict: str, f0: float) -> dict:
+    """The row the wall's Q table shows for `rows` (see q_rows) of a mode at
+    f0, measured at f0; `rows` None for a row whose Q is withheld."""
+    expected = q_expected(rows, f0) if rows else {"Q": None, "tau (s)": None}
+    return {"mode": f"{f0:.2f} Hz ({mode})", "levitation": levitation,
+            "Q": expected["Q"] and pytest.approx(expected["Q"], rel=1e-9),
+            "tau (s)": expected["tau (s)"] and pytest.approx(expected["tau (s)"], rel=1e-9), "verdict": verdict}
+
+
+def test_the_wall_shows_each_mode_from_the_newest_levitation_that_gives_its_q(pg):
+    """One row per mode: of the newest 3 levitations that have a file of the
+    chosen runs with times, the newest that gives a Q for the mode, else the
+    newest that has a row for it, whose verdict says why Q is withheld;
+    'levitation' says which. A Q with the verdict on pushes is a Q. A
+    fourth levitation is not looked at. A levitation without a file of the
+    chosen runs with times takes no place among the three. One younger than
+    36 hours takes one, but none of its chunks count yet. Newest is by
+    `since`, not by name. The time range does not matter."""
+    f0 = {"mode1": 3.0, "mode2": 4.0, "mode3": 5.0, "mode4": 6.0, "mode5": 7.0, "mode6": 8.0}
+    # Rows that give a Q, different for each levitation, so that Q tells
+    # which levitation it is from.
+    gives = {name: q_rows(200, 199, ring_downs=ring_downs)
+             for name, ring_downs in [("L5", 40.0), ("L4", 30.0), ("L3", 25.0), ("L2", 20.0), ("L1", 15.0)]}
+    withheld = {"short": q_rows(**{**Q_PASSES, **SHORT}), "not isotropic": q_rows(**{**Q_PASSES, **NOT_ISOTROPIC}),
+                "weak": q_rows(**{**Q_PASSES, **WEAK})}
+    pushes = with_pushes(5)
+    # Per levitation, the newest first, so that the order of their names is
+    # not that of time: days since it began, its run, and the rows of each
+    # mode (none: no row).
+    levitations = {
+        # Only run S has a file with times here; run R has one without.
+        "L1": (5, "S", {mode: gives["L1"] for mode in f0}),
+        "L2": (10, "R", {"mode1": gives["L2"], "mode2": withheld["short"], "mode3": withheld["weak"],
+                         "mode6": pushes}),
+        "L3": (20, "R", {"mode1": gives["L3"], "mode2": withheld["not isotropic"], "mode3": withheld["short"],
+                         "mode4": gives["L3"], "mode6": gives["L3"]}),
+        "L4": (30, "R", {"mode1": gives["L4"], "mode2": gives["L4"], "mode3": withheld["not isotropic"],
+                         "mode4": gives["L4"]}),
+        "L5": (40, "R", {"mode3": gives["L5"], "mode5": gives["L5"]}),
+    }
+    for name, (days, run, modes) in levitations.items():
+        since = NOW - timedelta(days=days)
+        pg.execute("INSERT INTO levitations (name, since) VALUES (%s, %s)", (name, since))
+        add_q_modes(pg, name, **f0)
+        add_bare_file(pg, f"{run}/{name}_lift_off.tdms", name, since)
+        # The chunks begin two days after the lift-off, after its first 36
+        # hours, and end long before the levitation's last 6 hours.
+        for mode, rows in modes.items():
+            add_q_file(pg, f"{run}/{name}_{mode}.tdms", name, since + timedelta(days=2), rows, mode=mode,
+                       f_hz=f0[mode])
+        add_bare_file(pg, f"{run}/{name}_end.tdms", name, since + timedelta(days=3))
+    pg.execute("INSERT INTO files (path, run, name, size_bytes, mtime, levitation, worker_version)"
+               " VALUES ('R/no_times.tdms', 'R', 'no_times.tdms', 1, %s, 'L1', 'test')", (NOW,))
+    modes = tuple(f0)
+
+    expected = [
+        wall_row("mode1", "L2", gives["L2"], "ok", f0["mode1"]),  # the newest gives Q
+        wall_row("mode2", "L4", gives["L4"], "ok", f0["mode2"]),  # the third newest gives Q
+        wall_row("mode3", "L2", None, TOO_WEAK, f0["mode3"]),  # only the fourth newest gives Q
+        wall_row("mode4", "L3", gives["L3"], "ok", f0["mode4"]),  # no row in the newest
+        # mode5: only the fourth newest has a row
+        wall_row("mode6", "L2", pushes, PUSHED, f0["mode6"]),  # the newest gives Q, with pushes
+    ]
+    for time_range in TIME_RANGES:
+        assert q_table(pg, "precalibration", time_range, modes=modes) == expected
+    # Run S alone: its only levitation, L1.
+    assert q_table(pg, "precalibration", runs=("S",), modes=modes) == [
+        wall_row(mode, "L1", gives["L1"], "ok", f0[mode]) for mode in modes]
+
+    # A levitation that began 12 hours ago: it is one of the newest three, so
+    # L4 is no longer looked at, but its chunks do not count yet.
+    young = NOW - timedelta(hours=12)
+    pg.execute("INSERT INTO levitations (name, since) VALUES ('L0', %s)", (young,))
+    add_q_modes(pg, "L0", **f0)
+    add_bare_file(pg, "R/L0_lift_off.tdms", "L0", young)
+    for mode in modes:
+        add_q_file(pg, f"R/L0_{mode}.tdms", "L0", young + timedelta(hours=1), gives["L2"], mode=mode, f_hz=f0[mode])
+    for time_range in TIME_RANGES:
+        assert q_table(pg, "precalibration", time_range, modes=modes) == [
+            expected[0], wall_row("mode2", "L2", None, SHORT_VERDICT, f0["mode2"]), *expected[2:]]
+
+
+def test_the_wall_counts_the_days_and_hours_of_each_levitation_from_its_own_files(pg):
+    """Of each levitation the wall counts the chunks of the chosen runs from 7
+    days before the end of its own newest file of those runs, but none of
+    the first 36 hours after the start of its own first file of any run (the
+    lift-off, not the time the levitation was set up) and, once a newer
+    levitation exists, none of the last 6 hours before the end of that
+    newest file, whatever the time range: the Q that Signal's table gives
+    over exactly that span."""
+    days, settle_hours, end_hours = 7, 36, 6  # Q_SPAN_DAYS, Q_SETTLE_HOURS and Q_END_HOURS, written out
+    # LA began long before the 7 days of its newest file of run R, and has
+    # ended: LB began after it. A file of run S ends a day after that file,
+    # and moves nothing; another lies within the span, with modes, and does
+    # not count.
+    a_since, a_end = NOW - timedelta(days=30), NOW - timedelta(days=12)
+    a_until = a_end - timedelta(hours=end_hours)
+    # LB began less than 7 days and 36 hours ago. It was set up six hours
+    # before its lift-off, which is a file of run S. Its modes ring down
+    # towards their level until just before the 36 hours are over, then rise
+    # slowly; it is the newest levitation, so its last hours count.
+    b_lift_off = NOW - timedelta(days=4)
+    b_settled = b_lift_off + timedelta(hours=settle_hours)
+    pg.execute("INSERT INTO levitations (name, since) VALUES ('LA', %s), ('LB', %s)",
+               (a_since, b_lift_off - timedelta(hours=6)))
+    add_q_modes(pg, "LA", mode1=3.0)
+    add_q_modes(pg, "LB", mode2=4.0)
+    add_bare_file(pg, "R/a_lift_off.tdms", "LA", a_since)
+    add_q_file(pg, "R/a_too_early.tdms", "LA", a_end - timedelta(days=days, minutes=200),
+               q_rows(200, 199, ring_downs=12.0, isotropy=0.9))
+    add_q_file(pg, "R/a_in_span.tdms", "LA", a_end - timedelta(days=days),
+               drifting(q_rows(200, 199, ring_downs=20.0), 1.4, 1.0))
+    add_q_file(pg, "S/a_other_run.tdms", "LA", a_end - timedelta(days=3), q_rows(200, 199, ring_downs=40.0))
+    # The newest file of LA: 7 hours, ending at a_end, in which the line
+    # grows threefold.
+    add_q_file(pg, "R/a_newest.tdms", "LA", a_end - timedelta(hours=7),
+               drifting(q_rows(420, 419, ring_downs=30.0), 1.0, 3.0))
+    add_bare_file(pg, "S/a_later.tdms", "LA", a_end + timedelta(days=1))
+    add_bare_file(pg, "S/b_lift_off.tdms", "LB", b_lift_off)
+    add_q_file(pg, "R/b_settling.tdms", "LB", b_settled - timedelta(minutes=200),
+               drifting(pushed(q_rows(200, 199, ring_downs=30.0), 5), 4.0, 1.0), mode="mode2", f_hz=4.0)
+    add_q_file(pg, "R/b_settled.tdms", "LB", b_settled, drifting(q_rows(200, 199, ring_downs=30.0), 1.0, 1.1),
+               mode="mode2", f_hz=4.0)
+    modes = ("mode1", "mode2")
+    second = timedelta(seconds=1)  # Signal's time range includes its end, the wall's span does not
+
+    def signal(levitation: str, time_from: datetime, time_to: datetime = NOW) -> dict:
+        (row,) = [row for row in q_table(pg, "signal", (fmt(time_from), fmt(time_to)), modes=modes)
+                  if row["levitation"] == levitation]
+        return row
+
+    in_span, settled = signal("LA", a_end - timedelta(days=days), a_until - second), signal("LB", b_settled)
+    assert (in_span["verdict"], in_span["steps"], settled["verdict"], settled["steps"]) == (
+        "ok", 199 + 59, "ok", 199)
+    # Moving the start or the end of either span moves Q.
+    for time_from in (a_end - timedelta(days=days, minutes=100), a_end - timedelta(days=days) + timedelta(hours=1)):
+        assert signal("LA", time_from, a_until - second)["Q"] != pytest.approx(in_span["Q"], rel=1e-6)
+    for time_to in (a_until - timedelta(hours=1), a_until + timedelta(hours=1), a_end):
+        assert signal("LA", a_end - timedelta(days=days), time_to)["Q"] != pytest.approx(in_span["Q"], rel=1e-6)
+    for time_from in (b_settled - timedelta(hours=1), b_settled + timedelta(hours=1)):
+        assert signal("LB", time_from)["Q"] != pytest.approx(settled["Q"], rel=1e-6)
+    for time_range in TIME_RANGES:
+        assert q_table(pg, "precalibration", time_range, modes=modes) == [
+            {key: row[key] if key in ("mode", "levitation", "verdict") else pytest.approx(row[key], rel=1e-9)
+             for key in WALL_Q_COLUMNS} for row in (in_span, settled)]
+
+
+def test_the_wall_orders_its_rows_by_the_frequency_of_each_rows_levitation(pg):
+    """The rows come in the order of the frequency setting f0 each row's own
+    levitation gives its mode, modes without one last, then by name."""
+    pg.execute("INSERT INTO levitations (name, since) VALUES ('L1', %s), ('L2', %s)",
+               (NOW - timedelta(days=20), NOW - timedelta(days=10)))
+    add_q_modes(pg, "L1", mode6=4.0)
+    add_q_modes(pg, "L2", mode1=5.0, mode2=3.0, mode3=None, mode4=3.0, mode6=1.0)
+    add_bare_file(pg, "R/L1_lift_off.tdms", "L1", NOW - timedelta(days=20))
+    add_bare_file(pg, "R/L1_end.tdms", "L1", NOW - timedelta(days=17))
+    add_bare_file(pg, "R/L2_lift_off.tdms", "L2", NOW - timedelta(days=10))
+    rows = q_rows(**Q_PASSES)
+    # mode6 gives no Q in L2, so its row is that of L1, at the f0 of L1.
+    add_q_file(pg, "R/L1_mode6.tdms", "L1", NOW - timedelta(days=18), rows, mode="mode6", f_hz=4.0)
+    for mode, f_hz in [("mode1", 5.0), ("mode3", 2.0), ("mode4", 3.0), ("mode2", 3.0), ("mode6", 1.0)]:
+        add_q_file(pg, f"R/L2_{mode}.tdms", "L2", NOW - timedelta(days=8),
+                   q_rows(**{**Q_PASSES, **SHORT}) if mode == "mode6" else rows, mode=mode, f_hz=f_hz)
+    shown = q_table(pg, "precalibration", modes=("mode1", "mode2", "mode3", "mode4", "mode6"))
+    assert [(row["mode"], row["levitation"]) for row in shown] == [
+        ("3.00 Hz (mode2)", "L2"), ("3.00 Hz (mode4)", "L2"), ("4.00 Hz (mode6)", "L1"),
+        ("5.00 Hz (mode1)", "L2"), ("f0 not known (mode3)", "L2")]
+
+
+# Grafana 13.3.2 on the wall's screen, 1920 px wide: a grid unit is
+# (1920 - 2 x 16 px of page padding - 23 x 8 px of gaps) / 24 = 71 px, and a
+# table is 2 x 8 px of padding and a 2 px border narrower than its panel. A
+# column without a width of its own gets an even share of the rest, but at
+# least COLUMN.DEFAULT_WIDTH (computeColWidths in TableNG/utils.ts; the
+# content-aware widths of feature toggle table.autoColumnWidths are off by
+# default). A cell takes 13 px of padding and border (CELL_HORIZONTAL_CHROME),
+# a character of the verdicts 7.0 to 7.2 px in Grafana's font (Inter, 14 px),
+# and one of a mode's name, mostly digits, up to 7.9 px, measured.
+SCREEN_PX, PAGE_PADDING_PX, GRID_GAP_PX, PANEL_CHROME_PX = 1920, 16, 8, 18
+AUTO_COLUMN_PX, CELL_CHROME_PX, VERDICT_CHAR_PX, LABEL_CHAR_PX = 150, 13, 7.5, 8.0
+WALL_TABLES = [(wall, panel["title"]) for wall in WALLS for panel in DASHBOARDS[wall]["panels"]
+               if panel["type"] == "table"]
+
+
+def column_widths(dashboard: str, title: str) -> tuple[float, dict[str, float]]:
+    """The width of the table of a panel on the wall's screen, and of each of
+    its columns (px)."""
+    panel = find_panel(dashboard, title)
+    unit = (SCREEN_PX - 2 * PAGE_PADDING_PX - (build.GRID_COLUMNS - 1) * GRID_GAP_PX) / build.GRID_COLUMNS
+    w = panel["gridPos"]["w"]
+    inner = w * unit + (w - 1) * GRID_GAP_PX - PANEL_CHROME_PX
+    fixed = {override["matcher"]["options"]: prop["value"] for override in panel["fieldConfig"]["overrides"]
+             for prop in override["properties"] if prop["id"] == "custom.width"}
+    columns = output_columns(parsed(panel["targets"][0]["rawSql"]), SCHEMA)
+    auto = [column for column in columns if column not in fixed]
+    share = (inner - sum(fixed.get(column, 0) for column in columns)) / max(len(auto), 1)
+    return inner, {column: fixed.get(column, max(AUTO_COLUMN_PX, share)) for column in columns}
+
+
+@pytest.mark.parametrize(("wall", "title"), WALL_TABLES, ids=[f"{wall}/{title}" for wall, title in WALL_TABLES])
+def test_the_columns_of_a_wall_table_fit_its_panel(wall, title):
+    """Nobody scrolls a wall sideways: a table's columns, as wide as Grafana
+    makes them, fit its panel."""
+    inner, widths = column_widths(wall, title)
+    assert sum(widths.values()) <= inner, widths
+
+
+# A verdict fits its line with room for this many characters more: the width
+# of a character differs a little from text to text and between browsers.
+VERDICT_SPARE_CHARS = 2
+
+
+def test_every_verdict_fits_one_line_of_the_wall():
+    """Nor is a cell cut: on the wall a verdict takes one line, so that six
+    modes fit without scrolling, and the longest fits its column with room
+    to spare; so do the mode's name and the header 'levitation' in theirs.
+    The verdicts are those of Signal's table too."""
+    title = Q_TABLES["precalibration"]
+    _inner, widths = column_widths("precalibration", title)
+    case = panel_sql("precalibration", title).split("END AS verdict")[0].rsplit("CASE WHEN NOT strong", 1)[1]
+    assert case in panel_sql("signal", Q_TABLES["signal"])
+    # %s is a number of ring-down times below Q_MIN_RING_DOWNS, to one
+    # decimal: at most as long as Q_MIN_RING_DOWNS itself so written.
+    verdicts = [text.replace("%s", f"{build.Q_MIN_RING_DOWNS:.1f}") for text in re.findall(r"'([^']*)'", case)]
+    assert len(verdicts) == 7 and "ok" in verdicts and "time in lock not known" in verdicts
+    longest = max(map(len, verdicts)) + VERDICT_SPARE_CHARS
+    assert longest * VERDICT_CHAR_PX + CELL_CHROME_PX <= widths["verdict"], verdicts
+    assert len("999.99 Hz (mode9)") * LABEL_CHAR_PX + CELL_CHROME_PX <= widths["mode"]
+    assert len("levitation") * VERDICT_CHAR_PX + CELL_CHROME_PX <= widths["levitation"]
+
+
+def test_both_q_tables_share_one_template():
+    """One SQL template, Q_SQL, with the scope as its parameter: on dashboard
+    signal the time range; on the wall the newest levitations, whatever the
+    time range. Q and tau in two digits, as 1.1e+6, a dash where withheld; a
+    verdict may take more than one line on Signal. On the wall the spans of
+    the levitations bound the time twice, the second time in a form the
+    planner can use where it reads table modes. The wall's table stands
+    right of the newest hour, as wide as it, and says why it is empty."""
+    for dashboard, scope in [("signal", build.Q_TIME_RANGE), ("precalibration", build.Q_NEWEST_LEVITATIONS)]:
+        title = Q_TABLES[dashboard]
+        assert panel_sql(dashboard, title).startswith(build.q_per_mode(scope) + "\nSELECT\n")
+        for column in ("Q", "tau (s)"):
+            assert override_value(dashboard, title, column, "unit") == "sci"
+            assert override_value(dashboard, title, column, "decimals") == 1
+            assert override_value(dashboard, title, column, "noValue") == "-"
+    assert override_value("signal", Q_TABLES["signal"], "verdict", "custom.wrapText") is True
+    assert "$__time" not in build.Q_NEWEST_LEVITATIONS
+    wall = " ".join(panel_sql("precalibration", Q_TABLES["precalibration"]).split())
+    spans = " ".join(build.Q_SPANS.split())
+    assert wall.count(spans) == 2 and f"AND m.t >= (SELECT min(since) FROM ( {spans} ) AS spans)" in wall
+    assert output_columns(parsed(panel_sql("signal", Q_TABLES["signal"])), SCHEMA) == [
+        "levitation", "mode", "f (Hz)", "tau (s)", "Q", "Q (means)", "verdict", "time in lock / tau",
+        "P median / mean", "step isotropy", "steps"]
+    assert output_columns(parsed(panel_sql("precalibration", Q_TABLES["precalibration"])), SCHEMA) == list(
+        WALL_Q_COLUMNS)
+    bottom = sorted((p for p in DASHBOARDS["precalibration"]["panels"] if p["gridPos"]["y"] == 21),
+                    key=lambda p: p["gridPos"]["x"])
+    assert [(p["title"], p["gridPos"]["w"]) for p in bottom] == [
+        ("Spectrogram", 8), ("Modes in the newest hour", 8), (Q_TABLES["precalibration"], 8)]
+    no_q = find_panel("precalibration", Q_TABLES["precalibration"])["fieldConfig"]["defaults"]["noValue"]
+    for needed in ("No chosen mode", f"{build.Q_MIN_STEPS} steps in lock", "in the chunks counted",
+                   "description"):
+        assert needed in no_q, needed
+
+
+def test_the_q_tables_say_what_q_is_and_when_it_is_shown():
+    """Both descriptions say how Q is worked out, that it is inferred, when it
+    is shown and where it can still be wrong; the wall's, what a row is,
+    which levitations and chunks it looks at and why (the end of a
+    levitation too), and that it does not follow the time range. Nothing in
+    them about a lab."""
+    low, high = build.Q_ISOTROPY
+    for dashboard, title in Q_TABLES.items():
+        panel = find_panel(dashboard, title)
+        for needed in ("volts alone", "tau = 2 <P> / <drive>", "Q = pi f tau", "INFERRED", "no feedback",
+                       f"{build.Q_MIN_RING_DOWNS} ring-down times", "of the tau found here",
+                       f"step isotropy {low:g} to {high:g}", f"{100 * build.Q_MIN_STEP_SHARE:g} % of its chunks",
+                       f"below {build.Q_MAX_NOISE_SHARE:g} of the drive", f"fewer than {build.Q_MIN_STEPS} steps",
+                       "'verdict' says why", "lift-off", "ring-down after a push", "several times too high",
+                       "far too low", "2 times or more", "clean ring-down"):
+            assert needed in panel["description"], (title, needed)
+        for text in texts_of(panel):
+            assert not re.search(r"(?<![\w.])/\w|\bRun\d|@|\b\d{1,3}(?:\.\d{1,3}){3}\b", text), text
+    wall = find_panel("precalibration", Q_TABLES["precalibration"])["description"]
+    for needed in ("One row per mode", "'levitation' says which levitation", "not today's",
+                   f"newest {build.Q_LEVITATIONS} levitations", "with a start and an end time",
+                   f"last {build.Q_SPAN_DAYS} days", "keeps the query fast", f"first {build.Q_SETTLE_HOURS} hours",
+                   "far from equilibrium", "has ended", f"last {build.Q_END_HOURS} hours",
+                   "does NOT follow the time range", "'Q per mode over the time range'"):
+        assert needed in wall, needed
+
+
+def test_the_numbers_of_q_are_those_of_the_worker():
+    """The line power holds the noise of 2 LINE_HALF_BINS + 1 bins; a chunk
+    of the default length follows the one before it within NEIGHBOUR_S;
+    CHI_SQUARE_1_MEDIAN is the median of the square of a normal variable.
+    RADIAL_STEP_S is a little below half the time over which the line power
+    sees a small random force, for the step the worker takes (STEP_TIME):
+    the simulated modes below pin it."""
+    from poldq import metrics
+    from poldq.config import Metrics
+
+    assert build.LINE_BINS == 2 * metrics.LINE_HALF_BINS + 1
+    assert build.NEIGHBOUR_S == Metrics.chunk_s + 1
+    assert build.CHI_SQUARE_1_MEDIAN == pytest.approx(statistics.NormalDist().inv_cdf(0.75) ** 2, abs=1e-4)
+    assert metrics.STEP_TIME == pytest.approx(2 * (1 / 3 + 5 / (8 * math.pi ** 2)))
+    radial_s = (1 / 3 + 245 / (288 * math.pi ** 2)) * Metrics.chunk_s
+    assert 0.95 * radial_s < build.RADIAL_STEP_S < radial_s
+
+
+# A record simulated through the worker's own code: SIM_FILES files of ten
+# minutes at SIM_FS of seven modes under white force noise, in equilibrium
+# from the start (driven_oscillator and at_rest of test_metrics.py), and
+# white detection noise. The worker's settings are its defaults but for the
+# search windows of the modes.
+SIM_FS, SIM_FILE_S, SIM_FILES = 20.0, 600, 150
+# 50 chunks: from about here on the step isotropy of a thermal mode is 1
+# (see RADIAL_STEP_S). The record holds 30 ring-down times.
+SIM_TAU_S = 3000.0
+SIM_LINE_V2 = 1e-4  # the mean line power of a strong mode
+SIM_NOISE_DB = 40.0  # a strong line over the detection noise in one bin
+SIM_MODULATION_S = 100.0
+# (name, f (Hz), the line over the detection noise in one bin (dB), depth of
+# a modulation of its amplitude)
+SIM_MODES = [
+    ("mode1", 2.2969, SIM_NOISE_DB, 0.0), ("mode2", 3.3187, SIM_NOISE_DB, 0.0),
+    ("mode3", 4.4906, SIM_NOISE_DB, 0.0), ("mode4", 5.6214, SIM_NOISE_DB, 0.0),
+    ("mode5", 7.6771, SIM_NOISE_DB, 0.2),  # 20 % up and down every SIM_MODULATION_S
+    ("mode6", 8.5043, 16.0, 0.0),  # a weak line: 10 to 30 % of the chunks have a step
+    ("mode7", 9.3328, 5.0, 0.0),  # hardly a line: (almost) no step
+]
+THERMAL = ["mode1", "mode2", "mode3", "mode4"]
+# Thermal modes simulated through the worker's code give Q to about
+# 1/sqrt(n) for n ring-down times in lock: +-30 % at 10, +-18 % at 30, +-8 %
+# at 100 (one standard deviation). Over 48 seeds of the thermal modes above,
+# Q / the Q put in of one mode was 0.82 to 1.23 (16 to 84 %; 0.59 to 1.75 at
+# the extremes), its mean over the four 0.95 to 1.11 (0.82 to 1.24); the
+# step isotropy of one mode 0.94 to 1.06 (0.82 to 1.13), its mean over the
+# four 0.97 to 1.03 (0.91 to 1.08). Hence the tolerances below, which each
+# of the 48 seeds meets; with them the mean step isotropy pins RADIAL_STEP_S
+# to the worker's step to about 10 %, well inside the gate Q_ISOTROPY.
+Q_RATIO = (0.5, 2.0)
+Q_MEAN_TOLERANCE = 0.3
+ISOTROPY_TOLERANCE = 0.2
+ISOTROPY_MEAN_TOLERANCE = 0.1
+SIM_END = NOW - timedelta(hours=1)
+
+
+def add_simulated_record(conn, seed: int) -> datetime:
+    """The record above, through metrics.compute, stored as the worker
+    stores it (but no band power: every chunk is in lock). Its levitation
+    began Q_SETTLE_HOURS before it, with a file without modes, so that the
+    wall counts all of it. Returns its start."""
+    import numpy as np
+    from poldq import metrics, store
+    from poldq.config import Metrics, Mode
+    from test_metrics import CONV, MASS, at_rest, driven_oscillator
+
+    rng = np.random.default_rng(seed)
+    seconds = SIM_FILES * SIM_FILE_S
+    t = np.arange(round(seconds * SIM_FS)) / SIM_FS
+    noise_v2_hz = SIM_LINE_V2 / 10 ** (SIM_NOISE_DB / 10) * Metrics.chunk_s  # one-sided PSD
+    x = rng.normal(size=t.size) * math.sqrt(noise_v2_hz * SIM_FS / 2)
+    for _name, f_hz, db, depth in SIM_MODES:
+        # The force noise that gives the line power wanted: <P> = S_F tau / (8 M^2 w^2).
+        line_v2 = noise_v2_hz / Metrics.chunk_s * 10 ** (db / 10)
+        force = line_v2 * 8 * (MASS * 2 * math.pi * f_hz * CONV) ** 2 / SIM_TAU_S
+        mode = driven_oscillator(force, f0=f_hz, tau=SIM_TAU_S, mass=MASS, fs=SIM_FS, seconds=seconds, rng=rng,
+                                 start=at_rest(force, f_hz, SIM_TAU_S, rng)) / CONV
+        x += mode * (1 + depth * np.sin(2 * math.pi * t / SIM_MODULATION_S))
+
+    start = SIM_END - timedelta(seconds=seconds)
+    lift_off = start - timedelta(hours=build.Q_SETTLE_HOURS)
+    conn.execute("INSERT INTO levitations (name, since) VALUES ('L', %s)", (lift_off,))
+    add_bare_file(conn, "R/lift_off.tdms", "L", lift_off)
+    conn.cursor().executemany("INSERT INTO mode_settings (levitation, name, f0_hz) VALUES ('L', %s, %s)",
+                              [(name, round(f_hz, 2)) for name, f_hz, *_ in SIM_MODES])
+    cfg = Metrics(modes=tuple(Mode(name, round(f_hz, 2), 0.1) for name, f_hz, *_ in SIM_MODES))
+    n = round(SIM_FILE_S * SIM_FS)
+    cursor = conn.cursor()
+    for k in range(SIM_FILES):
+        path, t_start = f"R/sim{k:03d}.tdms", start + timedelta(seconds=k * SIM_FILE_S)
+        m = metrics.compute(x[k * n:(k + 1) * n], SIM_FS, t_start, cfg)
+        cursor.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, levitation,"
+                       " worker_version) VALUES (%s, 'R', %s, 1, now(), %s, %s, %s, 'L', 'test')",
+                       (path, path[2:], t_start, t_start + timedelta(seconds=SIM_FILE_S), SIM_FS))
+        for table, rows_ in [("chunks", m.chunks), ("modes", m.modes),
+                             ("spectra_low", [{"df_hz": m.spectrum_low_df_hz, "psd": m.spectrum_low_psd}])]:
+            cursor.executemany(store.insert_sql(table),
+                               [list(store.prepare(table, {"path": path, **row}).values()) for row in rows_])
+    return start
+
+
+def test_q_of_simulated_modes(pg):
+    """Thermal modes simulated through the worker's code give back their Q,
+    and a step isotropy near 1: this pins RADIAL_STEP_S to the step the
+    worker takes. A modulated and a weak line are withheld, with the reason;
+    a line without steps has no row. The wall gives the same, whatever the
+    time range. 90 minutes are too few ring-down times; 50 minutes too few
+    steps."""
+    start = add_simulated_record(pg, seed=1)
+    names = [name for name, *_ in SIM_MODES]
+    label = {name: f"{round(f_hz, 2):.2f} Hz ({name})" for name, f_hz, *_ in SIM_MODES}
+    shown = {row["mode"]: row for row in q_table(pg, "signal", (fmt(start), fmt(SIM_END)), modes=names)}
+    assert list(shown) == [label[name] for name in names[:-1]]
+    ratios, isotropies = [], []
+    for name, f_hz, *_ in [mode for mode in SIM_MODES if mode[0] in THERMAL]:
+        row = shown[label[name]]
+        assert row["verdict"] == "ok" and row["f (Hz)"] == pytest.approx(f_hz, abs=1e-3)
+        assert row["tau (s)"] == pytest.approx(row["Q"] / (math.pi * row["f (Hz)"]), rel=1e-12)
+        ratios.append(row["Q"] / (math.pi * f_hz * SIM_TAU_S))
+        isotropies.append(row["step isotropy"])
+    assert all(Q_RATIO[0] < ratio < Q_RATIO[1] for ratio in ratios), ratios
+    assert statistics.fmean(ratios) == pytest.approx(1.0, abs=Q_MEAN_TOLERANCE)
+    assert isotropies == [pytest.approx(1.0, abs=ISOTROPY_TOLERANCE)] * len(THERMAL)
+    assert statistics.fmean(isotropies) == pytest.approx(1.0, abs=ISOTROPY_MEAN_TOLERANCE)
+    modulated, weak = shown[label["mode5"]], shown[label["mode6"]]
+    assert modulated["verdict"] == NOT_RANDOM
+    assert modulated["step isotropy"] > build.Q_ISOTROPY[1]
+    assert weak["verdict"] == TOO_WEAK
+    assert modulated["Q"] is None and weak["Q"] is None
+
+    assert q_table(pg, "precalibration", ("2025-01-01T00:00:00Z", "2025-01-02T00:00:00Z"), modes=names) == [
+        {key: row[key] for key in WALL_Q_COLUMNS} for row in shown.values()]
+    last = q_table(pg, "signal", (fmt(SIM_END - timedelta(minutes=90)), fmt(SIM_END)), modes=names)
+    assert all(row["Q"] is None for row in last)
+    for row in [row for row in last if row["mode"] in {label[name] for name in THERMAL}]:
+        assert re.fullmatch(rf"\d\.\d tau in lock, {build.Q_MIN_RING_DOWNS} needed", row["verdict"])
+    assert q_table(pg, "signal", (fmt(SIM_END - timedelta(minutes=50)), fmt(SIM_END)), modes=names) == []
+
+
+# --- the newest data: tile and rule agree ----------------------------------------------
+# Rule poldq-no-new-file fires when the newest data is older than a limit read
+# from the newest files, and the tile "Newest data" turns yellow and red by the
+# same limit. Both queries run on PostgreSQL; the tile's colour is worked out
+# from its rows as Grafana 13.3.2 does it.
+
+MINUTE = 60.0
+# Files the worker could not read, which have no times: more of them than the
+# limit is taken over, because ORDER BY t_end DESC puts them first.
+UNREADABLE = ("INSERT INTO files (path, run, name, size_bytes, mtime, processed_at, worker_version, error)"
+              " SELECT 'R/broken' || i || '.tdms', 'R', 'broken' || i || '.tdms', 1, now(), now(), 'test',"
+              f" 'not a TDMS file' FROM generate_series(0, {build.NO_NEW_FILE_FILES}) AS i")
+
+
+def add_file(conn, name: str, *, end_s: float, length_s: float, delay_s: float) -> None:
+    """A file of run R that ends `end_s` before now() and is processed
+    `delay_s` after its end."""
+    conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, processed_at,"
+                 " worker_version) VALUES (%s, 'R', %s, 1, now(), now() - make_interval(secs => %s),"
+                 " now() - make_interval(secs => %s), now() - make_interval(secs => %s), 'test')",
+                 (f"R/{name}", name, end_s + length_s, end_s, end_s - delay_s))
+
+
+def add_files(conn, files: list[tuple[float, float]], *, age_s: float, prefix: str = "f") -> None:
+    """Files back to back, newest first, as (length, delay) in seconds: the
+    newest ends `age_s` before now(), each ends where the one after it
+    starts, and each is processed `delay` after its end."""
+    end_s = age_s
+    for i, (length_s, delay_s) in enumerate(files):
+        add_file(conn, f"{prefix}{i}.tdms", end_s=end_s, length_s=length_s, delay_s=delay_s)
+        end_s += length_s
+
+
+@pytest.mark.parametrize("dashboard", ["overview", *WALLS])
+def test_the_newest_data_tile_shows_the_last_row(dashboard):
+    """The tile's query gives the limit, then the age: the tile reduces its
+    rows to the last value that is not null, the age, as tile_colour()
+    below reads them."""
+    reduce = find_panel(dashboard, "Newest data")["options"]["reduceOptions"]
+    assert reduce["calcs"] == ["lastNotNull"] and reduce["values"] is False
+
+
+def tile_colour(rows: list[tuple]) -> str:
+    """The colour of the tile "Newest data" for the rows of its query, as
+    Grafana 13.3.2 finds it: the tile shows the last value (lastNotNull);
+    thresholds in percent are of the field's range, from its min to its
+    largest value (calculateRange in fieldOverrides.ts, getScaleCalculator in
+    scale.ts); the colour is that of the last step the value reaches
+    (getActiveThreshold in thresholds.ts). Without a value, the tile's text."""
+    config = find_panel("overview", "Newest data")["fieldConfig"]
+    # The range ends at the largest value only while the field has no max of its own.
+    assert "max" not in {*config["defaults"], *(prop["id"] for o in config["overrides"] for prop in o["properties"])}
+    values = [value for (value,) in rows if value is not None]
+    if not values:
+        return config["defaults"]["noValue"]
+    low = override_value("overview", "Newest data", "age of newest data", "min")
+    percent = 100 * (values[-1] - low) / (max(values) - low)
+    base, *steps = override_value("overview", "Newest data", "age of newest data", "thresholds")["steps"]
+    return [base, *(step for step in steps if percent >= step["value"])][-1]["color"]
+
+
+def no_new_file_number(conn) -> float:
+    """The number of rule poldq-no-new-file now."""
+    ((_time, number),) = conn.execute(alert_rule("poldq-no-new-file")["data"][0]["model"]["rawSql"]).fetchall()
+    return number
+
+
+TEN, TWENTY, SIXTY, HUNDRED = 10 * MINUTE, 20 * MINUTE, 60 * MINUTE, 100 * MINUTE  # file lengths
+# Ages of the newest data around a limit of 29 minutes: below 80 % of it, between, above.
+AROUND_29 = [(22 * MINUTE, "green", False), (24 * MINUTE, "yellow", False), (30 * MINUTE, "red", True)]
+# (files newest first as (length, delay), SQL run after adding them, the limit,
+#  [(age of the newest data, colour of the tile, whether the rule fires)])
+NEWEST_DATA_CASES = {
+    # The examples of the texts: 2 x 20 + 5 + 5 minutes, 2 x 60 + 15 + 5.
+    "20-minute files": ([(TWENTY, 5 * MINUTE)] * 20, "", 50 * MINUTE,
+                        [(39 * MINUTE, "green", False), (41 * MINUTE, "yellow", False), (51 * MINUTE, "red", True)]),
+    "60-minute files": ([(SIXTY, 15 * MINUTE)] * 20, "", 140 * MINUTE,
+                        [(110 * MINUTE, "green", False), (115 * MINUTE, "yellow", False),
+                         (145 * MINUTE, "red", True)]),
+    # 2 x 10 + 4 + 5 minutes, 2 x 10 + 15 + 5.
+    "10-minute files": ([(TEN, 4 * MINUTE)] * 20, "", 29 * MINUTE, AROUND_29),
+    "15 minutes late": ([(TEN, 15 * MINUTE)] * 20, "", 40 * MINUTE,
+                        [(31 * MINUTE, "green", False), (35 * MINUTE, "yellow", False), (41 * MINUTE, "red", True)]),
+    # All but the newest processed again 5 minutes ago: their delays are long,
+    # the newest one shows the worker's pace.
+    "reprocessed": ([(TEN, 4 * MINUTE)] * 20,
+                    "UPDATE files SET processed_at = now() - interval '5 minutes' WHERE name <> 'f0.tdms'",
+                    29 * MINUTE, AROUND_29),
+    # The newest processed again just now: its delay is long, and the others
+    # show the worker's pace. The delay is the SMALLEST, not the newest file's.
+    "the newest reprocessed": ([(TEN, 4 * MINUTE)] * 20,
+                               "UPDATE files SET processed_at = now() WHERE name = 'f0.tdms'",
+                               29 * MINUTE, AROUND_29),
+    # The newest 20 processed a minute ago, after an outage, the older ones on
+    # time: the delay is that of the newest 20, and counts up to an hour.
+    "a backlog": ([(TEN, 0)] * 20 + [(TEN, 4 * MINUTE)] * 5,
+                  "UPDATE files SET processed_at = now() - interval '1 minute'"
+                  f" WHERE substring(name FROM '[0-9]+')::int < {build.NO_NEW_FILE_FILES}",
+                  (20 + 60 + 5) * MINUTE, [(70 * MINUTE, "yellow", False), (90 * MINUTE, "red", True)]),
+    # The median of the newest 20 files only: 14 of 10 minutes and 6 of 100.
+    "the newest 20": ([(TEN, 4 * MINUTE)] * 14 + [(HUNDRED, 4 * MINUTE)] * 36, "", 29 * MINUTE, AROUND_29),
+    "fewer than 20": ([(TEN, 4 * MINUTE), (3 * TEN, 4 * MINUTE)] * 2 + [(TEN, 4 * MINUTE)], "", 29 * MINUTE,
+                      AROUND_29),
+    # The last file of a run, cut short, does not count ...
+    "a short last file": ([(MINUTE, 4 * MINUTE)] + [(TEN, 4 * MINUTE)] * 19, "", 29 * MINUTE, AROUND_29),
+    # ... but the first of longer files does at once: the next one comes that
+    # much later (2 x 100 + 4 + 5 minutes).
+    "longer files": ([(HUNDRED, 4 * MINUTE)] + [(TEN, 4 * MINUTE)] * 19, "", 209 * MINUTE,
+                     [(160 * MINUTE, "green", False), (170 * MINUTE, "yellow", False), (210 * MINUTE, "red", True)]),
+    # Beside files the worker could not read, which have no times.
+    "one file": ([(TEN, 4 * MINUTE)], UNREADABLE, 29 * MINUTE, AROUND_29),
+    # The DAQ's clock ahead: the data end in the future and are processed now.
+    "clock ahead": ([(TEN, -10 * MINUTE)] * 20, "", (20 + 0 + 5) * MINUTE, [(-10 * MINUTE, "green", False)]),
+}
+
+
+@pytest.mark.parametrize(("files", "then", "limit_s", "ages"), list(NEWEST_DATA_CASES.values()),
+                         ids=list(NEWEST_DATA_CASES))
+def test_the_newest_data_tile_turns_red_where_the_rule_fires(pg, files, then, limit_s, ages):
+    """The tile's query gives the limit, then the age; the rule's number is
+    the age over the limit and fires above 1. The tile is green, yellow from
+    80 % of the limit, and red where the rule fires."""
+    for age_s, colour, fires in ages:
+        pg.execute("DELETE FROM files")
+        add_files(pg, files, age_s=age_s)
+        if then:
+            pg.execute(then)
+        rows = pg.execute(panel_sql("overview", "Newest data")).fetchall()
+        assert rows == [(pytest.approx(limit_s),), (pytest.approx(age_s),)]
+        number = no_new_file_number(pg)
+        assert number == pytest.approx(age_s / limit_s)
+        assert (tile_colour(rows), number > fires_above("poldq-no-new-file")) == (colour, fires), age_s
+
+
+def test_without_data_the_tile_says_so_and_the_rule_fires(pg):
+    """No file with times at all: the tile's query gives no row, so the tile
+    shows its text, and the rule fires ("no file has ever arrived" is also
+    "no new file")."""
+    pg.execute(UNREADABLE)
+    rows = pg.execute(panel_sql("overview", "Newest data")).fetchall()
+    assert rows == [] and tile_colour(rows) == "no data yet"
+    assert no_new_file_number(pg) > fires_above("poldq-no-new-file")
+
+
+# Two files that end at the same time, (length, delay) in seconds, the longer
+# first, with the files that end later and earlier (as in NEWEST_DATA_CASES),
+# and the limit.
+TIES = {
+    # The newest two: the longer starts first, so it is the newest file, and
+    # its length counts (2 x 100 + 4 + 5 minutes).
+    "the newest": ([], [(HUNDRED, 4 * MINUTE), (TEN, 4 * MINUTE)], [(TEN, 4 * MINUTE)] * 18, 209 * MINUTE),
+    # The 20th and 21st newest: the longer starts first, so it is among the
+    # newest 20, and its delay counts (2 x 10 + 1 + 5 minutes).
+    "the 20th": ([(TEN, 4 * MINUTE)] * 19, [(TWENTY, MINUTE), (TEN, 4 * MINUTE)], [(TEN, 4 * MINUTE)] * 5,
+                 26 * MINUTE),
+}
+
+
+def test_both_places_that_sort_the_newest_files_sort_them_alike():
+    """Among the newest files and for the newest file of all, files are sorted
+    by their end, then by their start, then by path, the same way in both
+    places. PostgreSQL hands the newest files to the second sort in the
+    order of the first, so the test below passes without the second
+    tie-break: only the text of the query shows it."""
+    orders = re.findall(r"ORDER BY (t_end DESC[^)\n]*)", build.no_new_file_sql())
+    assert orders == ["t_end DESC, t_start, path"] * 2
+
+
+@pytest.mark.parametrize("longer_first", [True, False], ids=["longer stored first", "longer stored last"])
+@pytest.mark.parametrize("case", list(TIES))
+def test_of_files_that_end_together_the_one_that_starts_first_is_the_newer(pg, case, longer_first):
+    """Files that end at the same time are sorted by their start, in both
+    places that sort them: among the newest files, and for the newest file
+    of all. So the limit does not depend on the order they were stored in."""
+    newer, pair, older, limit_s = TIES[case]
+    age_s = 5 * MINUTE
+    add_files(pg, newer, age_s=age_s)
+    end_s = age_s + sum(length_s for length_s, _delay_s in newer)
+    for name, (length_s, delay_s) in (zip(["longer", "shorter"], pair) if longer_first
+                                      else reversed(list(zip(["longer", "shorter"], pair)))):
+        add_file(pg, f"{name}.tdms", end_s=end_s, length_s=length_s, delay_s=delay_s)
+    add_files(pg, older, age_s=end_s + pair[0][0], prefix="older")
+    rows = pg.execute(panel_sql("overview", "Newest data")).fetchall()
+    assert rows == [(pytest.approx(limit_s),), (pytest.approx(age_s),)]
+    assert no_new_file_number(pg) == pytest.approx(age_s / limit_s)
+
+
+def test_the_texts_give_the_limits_of_the_cases_above():
+    """Tile and rule say in words what the cases '20-minute files' and
+    '60-minute files' above show."""
+    tile = find_panel("overview", "Newest data")["description"]
+    rule = alert_rule("poldq-no-new-file")["annotations"]
+    examples = ["50 minutes for 20-minute files processed 5 minutes after they end",
+                "2 hours 20 minutes for 60-minute files processed 15 minutes after they end"]
+    assert examples[0] in rule["summary"]
+    for text in (tile, rule["description"]):
+        assert all(example in text for example in examples), text
+    assert "Yellow from 80 % of its limit; red from the limit, which is when the alert fires." in tile
 
 
 @pytest.mark.skipif(not os.environ.get("POLDQ_TEST_DSN"), reason="POLDQ_TEST_DSN is not set")

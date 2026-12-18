@@ -1294,10 +1294,240 @@
     {
       "id": 13,
       "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 35
+      },
+      "type": "table",
+      "title": "Q per mode over the time range",
+      "description": "Per levitation and mode, over the time range, the chosen runs and modes: the quality factor Q and the ring-down time tau, with the numbers the gates below look at. Worked out from the volts alone, without a calibration: for a free mode in equilibrium with a random force, the power the force feeds into the mode (its drive, from the step of the line's complex amplitude from one chunk to the next) balances what the damping takes out, <P> = <drive> tau / 2. So tau = 2 <P> / <drive> is the ring-down time of the amplitude, and Q = pi f tau. P is the line power less the detection noise in its 5 bins, f the median measured frequency. Each mean is a median over ln 2, which leaves out pushes: P and the steps of a thermal mode are spread like an exponential distribution, whose median is ln 2 = 0.69 of its mean. The median of the detection noise's part of the steps is taken off. Only chunks whose readout is in lock (inferred) count. Q is INFERRED, not measured: it holds for a free mode with no feedback acting on it. It is shown only (1) for a time in lock of 10 ring-down times or more, as with fewer it scatters by more than 30 %; these are ring-down times of the tau found here, so a wrong tau can pass this gate; (2) for steps of a random force, whose radial part, the change of the rms amplitude, is half of the whole step (step isotropy 0.8 to 1.25; a modulated line, a second line near the mode or phase noise fall outside); and (3) for a line strong enough for steps: 50 % of its chunks or more have one, and the detection noise's part of them is below 0.3 of the drive. Otherwise 'verdict' says why Q is withheld; a mode with fewer than 60 steps has no row. Q from n ring-down times scatters by about 1/sqrt(n), hence two digits, and it can still be wrong. A range that starts at a lift-off, or during the ring-down after a push, is not in equilibrium, and the gates do not catch it: Q can read several times too high, or far too low (a mode still rising after a lift-off). When pushes carry energy (P median / mean well below 0.69; the verdict says so below 0.5) the medians read Q high, about 2 times or more where pushes carry most of the energy. Where a clean ring-down exists, pi f tau from a fit to it is the better number. 'Q (means)': the same from plain means: right when every push has its step, high when pushes lose their steps, far too low when a lift-off is in the range. 'time in lock / tau': the time in lock in ring-down times, of the tau found here. 'P median / mean': the median line power over its mean, ln 2 = 0.69 for a thermal mode. 'step isotropy': the mean radial part of a step, divided by the mean whole step per second and by 24.6 s (both means from medians, as above): 1 for a random force. 'steps': the chunks with a step.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH x AS (\n    SELECT\n        f.levitation, m.mode, s.f0_hz, m.freq_hz, l.df_hz,\n        coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS label,\n        m.line_power_v2 - 5 * coalesce(m.noise_v2_hz * l.df_hz, 0) AS p,\n        m.drive_v2_per_s AS drive,\n        m.step_noise_v2_per_s AS step_noise,\n        CASE WHEN m.drive_v2_per_s IS NOT NULL\n              AND lag(m.t) OVER w > m.t - interval '61 seconds'\n              AND m.line_power_v2 > 0\n              AND lag(m.line_power_v2) OVER w > 0\n             THEN (sqrt(m.line_power_v2) - sqrt(lag(m.line_power_v2) OVER w)) ^ 2\n        END AS radial\n    FROM modes m\n    JOIN files f USING (path)\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\n    LEFT JOIN spectra_low l ON l.path = m.path\n    JOIN readout_state r ON r.path = m.path AND r.t = m.t\n    WHERE $__timeFilter(m.t)\n      AND f.run IN (${run:sqlstring})\n      AND m.mode IN (${mode:sqlstring})\n      AND r.state = 'in lock'\n      AND m.line_power_v2 IS NOT NULL\n    WINDOW w AS (PARTITION BY m.path, m.mode ORDER BY m.t)\n),\nsums AS (\n    SELECT\n        levitation, mode, f0_hz, label,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY freq_hz) AS f,\n        count(*) / avg(df_hz) AS lock_s,\n        avg(p) AS p_mean,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY p) / ln(2.0::float8) AS p_med,\n        avg(drive) AS d_mean,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + step_noise) / ln(2.0::float8) AS step_med,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + step_noise) / ln(2.0::float8)\n            - percentile_cont(0.5) WITHIN GROUP (ORDER BY step_noise) AS d_med,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY radial) / 0.4549 AS radial_med,\n        count(drive) AS steps,\n        count(*) AS chunks,\n        avg(step_noise) / nullif(avg(drive), 0) AS noise_share\n    FROM x\n    GROUP BY levitation, mode, f0_hz, label\n),\nestimates AS (\n    SELECT\n        *,\n        2 * p_med / nullif(d_med, 0) AS tau,\n        lock_s * d_med / nullif(2 * p_med, 0) AS ring_downs,\n        radial_med / nullif(step_med, 0) / 24.6 AS isotropy,\n        p_med * ln(2.0::float8) / nullif(p_mean, 0) AS p_ratio\n    FROM sums\n    WHERE steps >= 60\n      AND d_med > 0\n),\ngates AS (\n    SELECT\n        *,\n        coalesce(steps >= 0.5 * chunks AND noise_share < 0.3, false) AS strong,\n        coalesce(ring_downs >= 10, false) AS long,\n        coalesce(isotropy BETWEEN 0.8 AND 1.25, false) AS isotropic\n    FROM estimates\n),\nq AS (\n    SELECT\n        levitation, mode, f0_hz, label, f, ring_downs, p_ratio, isotropy, steps,\n        CASE WHEN strong AND long AND isotropic THEN tau END AS tau,\n        CASE WHEN strong AND long AND isotropic THEN pi() * f * tau END AS q,\n        CASE WHEN strong AND long AND isotropic THEN 2 * pi() * f * p_mean / nullif(d_mean, 0) END AS q_means,\n        CASE WHEN NOT strong THEN 'line too weak for steps'\n             WHEN ring_downs IS NULL THEN 'time in lock not known'\n             WHEN NOT long THEN format('%s tau in lock, 10 needed',\n                                      least(round(ring_downs::numeric, 1), 10 - 0.1))\n             WHEN isotropy IS NULL THEN 'steps cannot be judged'\n             WHEN NOT isotropic THEN 'steps not a random force'\n             WHEN p_ratio < 0.5 THEN 'pushes: Q may be 2x off'\n             ELSE 'ok'\n        END AS verdict\n    FROM gates\n)\nSELECT\n    levitation,\n    label AS mode,\n    f AS \"f (Hz)\",\n    tau AS \"tau (s)\",\n    q AS \"Q\",\n    q_means AS \"Q (means)\",\n    verdict,\n    ring_downs AS \"time in lock / tau\",\n    p_ratio AS \"P median / mean\",\n    isotropy AS \"step isotropy\",\n    steps\nFROM q\nORDER BY levitation, f0_hz NULLS LAST, q.mode"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "levitation"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mode"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 150
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f (Hz)"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 4
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "tau (s)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Q"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Q (means)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "verdict"
+            },
+            "properties": [
+              {
+                "id": "custom.wrapText",
+                "value": true
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "time in lock / tau"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 135
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P median / mean"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 135
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "step isotropy"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 2
+              },
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "steps"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 60
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 14,
+      "gridPos": {
         "h": 10,
         "w": 14,
         "x": 0,
-        "y": 35
+        "y": 43
       },
       "type": "heatmap",
       "title": "Spectrogram",
@@ -1368,12 +1598,12 @@
       "maxDataPoints": 300
     },
     {
-      "id": 14,
+      "id": 15,
       "gridPos": {
         "h": 10,
         "w": 10,
         "x": 14,
-        "y": 35
+        "y": 43
       },
       "type": "xychart",
       "title": "Amplitude spectrum of one file",
@@ -1483,12 +1713,12 @@
       }
     },
     {
-      "id": 15,
+      "id": 16,
       "gridPos": {
         "h": 9,
         "w": 14,
         "x": 0,
-        "y": 45
+        "y": 53
       },
       "type": "xychart",
       "title": "Low-frequency spectrum of one file",
@@ -1604,12 +1834,12 @@
       }
     },
     {
-      "id": 16,
+      "id": 17,
       "gridPos": {
         "h": 9,
         "w": 10,
         "x": 14,
-        "y": 45
+        "y": 53
       },
       "type": "timeseries",
       "title": "Detection noise beside each mode (pm/\u221aHz)",
@@ -1760,12 +1990,12 @@
       "interval": "2m"
     },
     {
-      "id": 17,
+      "id": 18,
       "gridPos": {
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 54
+        "y": 62
       },
       "type": "timeseries",
       "title": "Detected lines",
@@ -1821,12 +2051,12 @@
       }
     },
     {
-      "id": 18,
+      "id": 19,
       "gridPos": {
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 71
       },
       "type": "table",
       "title": "Mode settings",
@@ -1958,12 +2188,12 @@
       }
     },
     {
-      "id": 19,
+      "id": 20,
       "gridPos": {
         "h": 11,
         "w": 7,
         "x": 12,
-        "y": 63
+        "y": 71
       },
       "type": "volkovlabs-form-panel",
       "title": "Edit mode settings",
@@ -2204,12 +2434,12 @@
       }
     },
     {
-      "id": 20,
+      "id": 21,
       "gridPos": {
         "h": 11,
         "w": 5,
         "x": 19,
-        "y": 63
+        "y": 71
       },
       "type": "volkovlabs-form-panel",
       "title": "Begin a levitation",

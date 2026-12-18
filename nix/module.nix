@@ -437,6 +437,9 @@ let
       lockPref("startup.homepage_welcome_url", "");
       lockPref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
       lockPref("datareporting.policy.firstRunURL", "");
+      // A link that would open a new tab (the rule links of the list of
+      // alerts) opens in this one: kiosk mode shows no tabs to go back to.
+      lockPref("browser.link.open_newwindow", 1);
     '';
   };
 

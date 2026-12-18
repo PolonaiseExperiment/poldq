@@ -175,7 +175,7 @@
       "id": 1,
       "gridPos": {
         "h": 3,
-        "w": 4,
+        "w": 3,
         "x": 0,
         "y": 0
       },
@@ -230,8 +230,8 @@
       "id": 2,
       "gridPos": {
         "h": 3,
-        "w": 8,
-        "x": 4,
+        "w": 6,
+        "x": 3,
         "y": 0
       },
       "type": "state-timeline",
@@ -324,12 +324,12 @@
       "gridPos": {
         "h": 3,
         "w": 3,
-        "x": 12,
+        "x": 9,
         "y": 0
       },
       "type": "stat",
       "title": "Newest data",
-      "description": "Time since the end of the newest data in the database, of all runs. Current state: not affected by the time range or the run. Normally up to about 2 hours at 5 kHz: a file is 100 minutes long and is processed about 20 minutes after it ends. Yellow from 2.5 hours; red from 3 hours, which is when the alert fires. A negative age means the clock of the DAQ PC is ahead. When it is red: if 'Worker' is red too, start there. Otherwise files may be waiting ('files pending' in 'Worker'), the new run folder may be outside the worker's scope (archive.runs and archive.ignore_file in its configuration), or the DAQ stopped writing files.",
+      "description": "Time since the end of the newest data in the database, of all runs. Current state: not affected by the time range or the run. Yellow from 80 % of its limit; red from the limit, which is when the alert fires. A negative age means the clock of the DAQ PC is ahead. When it is red: if 'Worker' is yellow or red, or its heartbeat is more than a few minutes old, start there (with short files, a worker that stopped turns this tile red first). Otherwise files may be waiting ('files pending' in 'Worker'), the new run folder may be outside the worker's scope (archive.runs and archive.ignore_file in its configuration), or the DAQ stopped writing files. The limit is 2 times the usual length of a file plus the usual delay of the worker plus 5 minutes, both read from the newest 20 files, because the worker's settings are not in the database. The usual length is the median of their lengths, or the length of the newest file if that is longer. The usual delay is the shortest time from the end of one of them to its processing, at most 1 hour: a file processed again later, after an outage or in a reprocess, has a far longer delay. For example, the limit is 50 minutes for 20-minute files processed 5 minutes after they end and 2 hours 20 minutes for 60-minute files processed 15 minutes after they end.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -345,7 +345,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT extract(epoch FROM now() - max(t_end))::float8 AS \"age of newest data\"\nFROM files"
+          "rawSql": "WITH newest AS (\n    SELECT\n        path,\n        t_start,\n        t_end,\n        extract(epoch FROM t_end - t_start)::float8 AS length_s,\n        extract(epoch FROM processed_at - t_end)::float8 AS delay_s\n    FROM files\n    WHERE t_start IS NOT NULL\n      AND t_end IS NOT NULL\n    ORDER BY t_end DESC, t_start, path\n    LIMIT 20\n),\nusual AS (\n    SELECT\n        max(t_end) AS newest_end,\n        greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY length_s),\n                 (array_agg(length_s ORDER BY t_end DESC, t_start, path))[1]) AS length_s,\n        least(greatest(min(delay_s), 0), 3600) AS delay_s\n    FROM newest\n),\nnewest_data AS (\n    SELECT\n        extract(epoch FROM now() - newest_end)::float8 AS age_s,\n        (2 * length_s + delay_s + 300)::float8 AS limit_s\n    FROM usual\n)\nSELECT r.age AS \"age of newest data\"\nFROM newest_data d\nCROSS JOIN LATERAL unnest(ARRAY[d.limit_s, d.age_s]) WITH ORDINALITY AS r (age, n)\nWHERE d.age_s IS NOT NULL\nORDER BY r.n"
         }
       ],
       "fieldConfig": {
@@ -368,6 +368,10 @@
                 "value": "s"
               },
               {
+                "id": "min",
+                "value": 0
+              },
+              {
                 "id": "color",
                 "value": {
                   "mode": "thresholds"
@@ -376,7 +380,7 @@
               {
                 "id": "thresholds",
                 "value": {
-                  "mode": "absolute",
+                  "mode": "percentage",
                   "steps": [
                     {
                       "color": "green",
@@ -384,11 +388,11 @@
                     },
                     {
                       "color": "yellow",
-                      "value": 9000
+                      "value": 80.0
                     },
                     {
                       "color": "red",
-                      "value": 10800
+                      "value": 100
                     }
                   ]
                 }
@@ -418,7 +422,7 @@
       "gridPos": {
         "h": 3,
         "w": 5,
-        "x": 15,
+        "x": 12,
         "y": 0
       },
       "type": "stat",
@@ -567,8 +571,8 @@
       "id": 5,
       "gridPos": {
         "h": 3,
-        "w": 4,
-        "x": 20,
+        "w": 3,
+        "x": 17,
         "y": 0
       },
       "type": "stat",
@@ -645,6 +649,38 @@
     },
     {
       "id": 6,
+      "gridPos": {
+        "h": 3,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "type": "alertlist",
+      "title": "Alerts",
+      "description": "The alert rules of this system that fire now, or will fire if their condition holds a little longer (pending): each with its name, its state and how long it has been in it. Where a contact point is set up, Grafana also sends their alert messages to it. 'No alerts matching filters' (Grafana's words) means that none of them fires or is pending. The tile has room for one rule, the first by name: all of them, with their texts, are in Grafana's menu under Alerting, Alert rules. A rule whose query fails is listed only if it fires: the rule on the worker fires then, the others keep their last state.",
+      "pluginVersion": "13.3.1",
+      "options": {
+        "viewMode": "list",
+        "groupMode": "default",
+        "groupBy": [],
+        "maxItems": 4,
+        "sortOrder": 1,
+        "dashboardAlerts": false,
+        "alertName": "",
+        "alertInstanceLabelFilter": "{service=\"poldq\"}",
+        "showInactiveAlerts": false,
+        "stateFilter": {
+          "firing": true,
+          "pending": true,
+          "recovering": true,
+          "noData": false,
+          "error": false,
+          "normal": false
+        }
+      }
+    },
+    {
+      "id": 7,
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -800,7 +836,7 @@
       "interval": "2m"
     },
     {
-      "id": 7,
+      "id": 8,
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -1134,7 +1170,7 @@
       }
     },
     {
-      "id": 8,
+      "id": 9,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1286,7 +1322,7 @@
       "interval": "2m"
     },
     {
-      "id": 9,
+      "id": 10,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1351,7 +1387,7 @@
       "interval": "2m"
     },
     {
-      "id": 10,
+      "id": 11,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1472,10 +1508,10 @@
       }
     },
     {
-      "id": 11,
+      "id": 12,
       "gridPos": {
         "h": 8,
-        "w": 14,
+        "w": 8,
         "x": 0,
         "y": 21
       },
@@ -1548,11 +1584,11 @@
       "maxDataPoints": 300
     },
     {
-      "id": 12,
+      "id": 13,
       "gridPos": {
         "h": 8,
-        "w": 10,
-        "x": 14,
+        "w": 8,
+        "x": 8,
         "y": 21
       },
       "type": "table",
@@ -1635,6 +1671,125 @@
               {
                 "id": "custom.width",
                 "value": 85
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 14,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 21
+      },
+      "type": "table",
+      "title": "Q per mode (newest levitation that gives one)",
+      "description": "One row per mode: the quality factor Q and the ring-down time tau (s) of the newest levitation that gives a Q for that mode. Where none gives one, the row of the newest levitation that has a row for the mode, whose verdict says why Q is withheld. 'levitation' says which levitation a row is from: a Q of an earlier levitation is the Q the mode had then, not today's. The table looks at the newest 3 levitations that have a file of the chosen runs with a start and an end time, as a mode often needs days in lock before it gives a Q. Of each, it counts the chunks of the last 7 days up to the end of its newest file, which keeps the query fast, but none of the first 36 hours after the start of its first file: after a lift-off the modes are far from equilibrium for a day or more. Of a levitation that has ended (a newer one exists), it also leaves out the last 6 hours: a levitation ends when the particle is lost or let down, and the hours before are often out of equilibrium too. This table does NOT follow the time range: Q needs a time in lock of many ring-down times, often more than the wall's day. Worked out from the volts alone, without a calibration: for a free mode in equilibrium with a random force, the power the force feeds into the mode (its drive, from the step of the line's complex amplitude from one chunk to the next) balances what the damping takes out, <P> = <drive> tau / 2. So tau = 2 <P> / <drive> is the ring-down time of the amplitude, and Q = pi f tau. P is the line power less the detection noise in its 5 bins, f the median measured frequency. Each mean is a median over ln 2, which leaves out pushes: P and the steps of a thermal mode are spread like an exponential distribution, whose median is ln 2 = 0.69 of its mean. The median of the detection noise's part of the steps is taken off. Only chunks whose readout is in lock (inferred) count. Q is INFERRED, not measured: it holds for a free mode with no feedback acting on it. It is shown only (1) for a time in lock of 10 ring-down times or more, as with fewer it scatters by more than 30 %; these are ring-down times of the tau found here, so a wrong tau can pass this gate; (2) for steps of a random force, whose radial part, the change of the rms amplitude, is half of the whole step (step isotropy 0.8 to 1.25; a modulated line, a second line near the mode or phase noise fall outside); and (3) for a line strong enough for steps: 50 % of its chunks or more have one, and the detection noise's part of them is below 0.3 of the drive. Otherwise 'verdict' says why Q is withheld; a mode with fewer than 60 steps has no row. Q from n ring-down times scatters by about 1/sqrt(n), hence two digits, and it can still be wrong. A range that starts at a lift-off, or during the ring-down after a push, is not in equilibrium, and the gates do not catch it: Q can read several times too high, or far too low (a mode still rising after a lift-off). When pushes carry energy (P median / mean well below 0.69; the verdict says so below 0.5) the medians read Q high, about 2 times or more where pushes carry most of the energy. Where a clean ring-down exists, pi f tau from a fit to it is the better number. The table 'Q per mode over the time range' on dashboard POLONAISE DQ - Signal gives Q for any time range, with the numbers the gates look at.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH x AS (\n    SELECT\n        f.levitation, m.mode, s.f0_hz, m.freq_hz, l.df_hz,\n        coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS label,\n        m.line_power_v2 - 5 * coalesce(m.noise_v2_hz * l.df_hz, 0) AS p,\n        m.drive_v2_per_s AS drive,\n        m.step_noise_v2_per_s AS step_noise,\n        CASE WHEN m.drive_v2_per_s IS NOT NULL\n              AND lag(m.t) OVER w > m.t - interval '61 seconds'\n              AND m.line_power_v2 > 0\n              AND lag(m.line_power_v2) OVER w > 0\n             THEN (sqrt(m.line_power_v2) - sqrt(lag(m.line_power_v2) OVER w)) ^ 2\n        END AS radial\n    FROM modes m\n    JOIN files f USING (path)\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\n    LEFT JOIN spectra_low l ON l.path = m.path\n    JOIN readout_state r ON r.path = m.path AND r.t = m.t\n    JOIN (\n        SELECT\n            v.name AS levitation,\n            greatest(max(lf.t_end) FILTER (WHERE lf.run IN (${run:sqlstring})) - interval '7 days',\n                     min(lf.t_start) + interval '36 hours') AS since,\n            CASE WHEN v.since < (SELECT max(since) FROM levitations)\n                 THEN max(lf.t_end) FILTER (WHERE lf.run IN (${run:sqlstring})) - interval '6 hours'\n                 ELSE 'infinity'\n            END AS until\n        FROM levitations v\n        JOIN files lf ON lf.levitation = v.name\n        GROUP BY v.name, v.since\n        HAVING max(lf.t_end) FILTER (WHERE lf.run IN (${run:sqlstring})) IS NOT NULL\n        ORDER BY v.since DESC\n        LIMIT 3\n    ) AS span ON span.levitation = f.levitation\n    WHERE m.t >= span.since\n      AND m.t < span.until\n      AND m.t >= (SELECT min(since) FROM (\n        SELECT\n            v.name AS levitation,\n            greatest(max(lf.t_end) FILTER (WHERE lf.run IN (${run:sqlstring})) - interval '7 days',\n                     min(lf.t_start) + interval '36 hours') AS since,\n            CASE WHEN v.since < (SELECT max(since) FROM levitations)\n                 THEN max(lf.t_end) FILTER (WHERE lf.run IN (${run:sqlstring})) - interval '6 hours'\n                 ELSE 'infinity'\n            END AS until\n        FROM levitations v\n        JOIN files lf ON lf.levitation = v.name\n        GROUP BY v.name, v.since\n        HAVING max(lf.t_end) FILTER (WHERE lf.run IN (${run:sqlstring})) IS NOT NULL\n        ORDER BY v.since DESC\n        LIMIT 3\n      ) AS spans)\n      AND f.run IN (${run:sqlstring})\n      AND m.mode IN (${mode:sqlstring})\n      AND r.state = 'in lock'\n      AND m.line_power_v2 IS NOT NULL\n    WINDOW w AS (PARTITION BY m.path, m.mode ORDER BY m.t)\n),\nsums AS (\n    SELECT\n        levitation, mode, f0_hz, label,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY freq_hz) AS f,\n        count(*) / avg(df_hz) AS lock_s,\n        avg(p) AS p_mean,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY p) / ln(2.0::float8) AS p_med,\n        avg(drive) AS d_mean,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + step_noise) / ln(2.0::float8) AS step_med,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + step_noise) / ln(2.0::float8)\n            - percentile_cont(0.5) WITHIN GROUP (ORDER BY step_noise) AS d_med,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY radial) / 0.4549 AS radial_med,\n        count(drive) AS steps,\n        count(*) AS chunks,\n        avg(step_noise) / nullif(avg(drive), 0) AS noise_share\n    FROM x\n    GROUP BY levitation, mode, f0_hz, label\n),\nestimates AS (\n    SELECT\n        *,\n        2 * p_med / nullif(d_med, 0) AS tau,\n        lock_s * d_med / nullif(2 * p_med, 0) AS ring_downs,\n        radial_med / nullif(step_med, 0) / 24.6 AS isotropy,\n        p_med * ln(2.0::float8) / nullif(p_mean, 0) AS p_ratio\n    FROM sums\n    WHERE steps >= 60\n      AND d_med > 0\n),\ngates AS (\n    SELECT\n        *,\n        coalesce(steps >= 0.5 * chunks AND noise_share < 0.3, false) AS strong,\n        coalesce(ring_downs >= 10, false) AS long,\n        coalesce(isotropy BETWEEN 0.8 AND 1.25, false) AS isotropic\n    FROM estimates\n),\nq AS (\n    SELECT\n        levitation, mode, f0_hz, label, f, ring_downs, p_ratio, isotropy, steps,\n        CASE WHEN strong AND long AND isotropic THEN tau END AS tau,\n        CASE WHEN strong AND long AND isotropic THEN pi() * f * tau END AS q,\n        CASE WHEN strong AND long AND isotropic THEN 2 * pi() * f * p_mean / nullif(d_mean, 0) END AS q_means,\n        CASE WHEN NOT strong THEN 'line too weak for steps'\n             WHEN ring_downs IS NULL THEN 'time in lock not known'\n             WHEN NOT long THEN format('%s tau in lock, 10 needed',\n                                      least(round(ring_downs::numeric, 1), 10 - 0.1))\n             WHEN isotropy IS NULL THEN 'steps cannot be judged'\n             WHEN NOT isotropic THEN 'steps not a random force'\n             WHEN p_ratio < 0.5 THEN 'pushes: Q may be 2x off'\n             ELSE 'ok'\n        END AS verdict\n    FROM gates\n)\nSELECT\n    label AS mode,\n    levitation,\n    q AS \"Q\",\n    tau AS \"tau (s)\",\n    verdict\nFROM (\n    SELECT DISTINCT ON (q.mode)\n        q.mode, q.f0_hz, q.label, q.levitation, q.q, q.tau, q.verdict\n    FROM q\n    JOIN levitations v ON v.name = q.levitation\n    ORDER BY q.mode, (q.q IS NOT NULL) DESC, v.since DESC\n) AS best\nORDER BY f0_hz NULLS LAST, best.mode"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "noValue": "No chosen mode has 60 steps in lock in the chunks counted (see the description)"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mode"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 150
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "levitation"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Q"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 60
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "tau (s)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 65
               }
             ]
           }
