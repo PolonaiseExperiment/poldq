@@ -222,9 +222,10 @@ pkgs.testers.runNixOSTest {
         kiosk.enable = true;
         kiosk.dashboard = "poldq-modes";
       };
-      # The same machine with another dashboard on the wall. The test
-      # switches to it at the end.
-      specialisation.overview.configuration.services.poldq.kiosk.dashboard = lib.mkForce "poldq-overview";
+      # The same machine with the other wall dashboard, the one for a run
+      # without calibration. The test switches to it at the end.
+      specialisation.precalibration.configuration.services.poldq.kiosk.dashboard =
+        lib.mkForce "poldq-precalibration";
 
       networking.firewall.interfaces.wg0.allowedTCPPorts = [ 3000 ];
       networking.wireguard.interfaces.wg0 = {
@@ -304,7 +305,7 @@ pkgs.testers.runNixOSTest {
     GRAFANA = "http://127.0.0.1:3000"
     WALL_GRAFANA = "http://${wallVpn}:3000"
     KIOSK_PICTURE = "/var/lib/poldq-kiosk/screen.png"
-    OVERVIEW_WALL = "${nodes.wall.system.build.toplevel}/specialisation/overview"
+    PRECALIBRATION_WALL = "${nodes.wall.system.build.toplevel}/specialisation/precalibration"
     CURL = "curl --silent --show-error --fail-with-body --user admin:${adminPassword}"
     # poldq as an operator types it, with the configuration the units use.
     POLDQ = "cd /tmp && sudo -u poldq poldq --config /etc/poldq/poldq.toml"
@@ -312,7 +313,8 @@ pkgs.testers.runNixOSTest {
     N_FILES = 10
     # Files 2 to 6 of the archive, in this order; the other five are good.
     BAD = ["constant", "trailing_zeros", "short", "pause", "spiky"]
-    DASHBOARD_UIDS = ["poldq-overview", "poldq-signal", "poldq-timeline", "poldq-storage", "poldq-modes"]
+    DASHBOARD_UIDS = [
+        "poldq-overview", "poldq-signal", "poldq-timeline", "poldq-storage", "poldq-modes", "poldq-precalibration"]
     RULE_UIDS = ["poldq-bad-file", "poldq-heartbeat", "poldq-no-new-file", "poldq-readout"]
 
 
@@ -846,7 +848,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("permission denied", result.get("error", ""))
         remove_test_mode()
 
-    with subtest("Grafana: the five dashboards are in folder POLONAISE"):
+    with subtest("Grafana: the six dashboards are in folder POLONAISE"):
         folder_uids = set()
         for uid in DASHBOARD_UIDS:
             machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/dashboards/uid/{uid}", timeout=120)
@@ -1132,12 +1134,12 @@ pkgs.testers.runNixOSTest {
         wall.succeed("/run/current-system/bin/switch-to-configuration test")
         t.assertEqual(cage_unit("MainPID"), pid, "a switch that changes nothing restarted the wall display")
         # One that changes the dashboard shows the new one.
-        wall.succeed(f"{OVERVIEW_WALL}/bin/switch-to-configuration test")
-        wall.wait_until_succeeds("pgrep -u poldq-kiosk -f 'firefox.*/d/poldq-overview'", timeout=300)
+        wall.succeed(f"{PRECALIBRATION_WALL}/bin/switch-to-configuration test")
+        wall.wait_until_succeeds("pgrep -u poldq-kiosk -f 'firefox.*/d/poldq-precalibration'", timeout=300)
         t.assertEqual(cage_unit("ActiveState"), "active")
         wall.fail("systemctl is-active getty@tty1.service")
-        # For a person to look at. (Not read by the test: this dashboard has so
-        # much small text that the text recognition takes many minutes.)
+        # For a person to look at. (Not read by the test: the text
+        # recognition of a whole dashboard takes many minutes.)
         wall.sleep(30)
         wall.screenshot("wall-after-switch")
   '';

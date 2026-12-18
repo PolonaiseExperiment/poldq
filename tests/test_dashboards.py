@@ -54,7 +54,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 BUILD = PROJECT / "grafana" / "build.py"
 DASHBOARD_DIR = PROJECT / "grafana" / "dashboards"
 RULES_FILE = PROJECT / "grafana" / "alerting" / "rules.json"
-DASHBOARD_NAMES = ["overview", "signal", "timeline", "storage", "modes"]
+DASHBOARD_NAMES = ["overview", "signal", "timeline", "storage", "modes", "precalibration"]
+# The wall displays: modes, and precalibration for a run without calibration.
+WALLS = ["modes", "precalibration"]
 CORE_PANELS = {"stat", "timeseries", "table", "state-timeline", "heatmap", "xychart", "barchart"}
 
 _spec = importlib.util.spec_from_file_location("grafana_build", BUILD)
@@ -66,16 +68,16 @@ _spec.loader.exec_module(build)
 # a decision: say why in its description.
 NOT_TIME_RANGED = {("overview", "Worker"), ("overview", "Worker status"),
                    ("overview", "Newest data"), ("signal", "Mode settings"),
-                   ("modes", "Worker"), ("modes", "Newest data")}
+                   *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Panels that do not use the Run variable: those about the worker and the
-# newest data cover all runs (the wall display, dashboard modes, shows the
-# overview's tiles), the mode settings hold for every run, and the spectrum
-# is that of one file, which the File variable picks among the chosen runs.
+# newest data cover all runs (the wall displays show the overview's tiles),
+# the mode settings hold for every run, and the spectra of dashboard signal
+# are those of one file, which the File variable picks among the chosen runs.
 # Every other panel must filter by run.
 NOT_RUN_FILTERED = {("overview", "Worker"), ("overview", "Worker status"),
                     ("overview", "Newest data"), ("signal", "Amplitude spectrum of one file"),
-                    ("signal", "Low-frequency spectrum of one file"),
-                    ("signal", "Mode settings"), ("modes", "Worker"), ("modes", "Newest data")}
+                    ("signal", "Low-frequency spectrum of one file"), ("signal", "Mode settings"),
+                    *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Template variables: name -> multi-value.
 VARIABLES_WANTED = {"run": True, "mode": True, "file": False}
 # Grafana reads at most this many rows from one SQL query (row_limit in the
@@ -373,6 +375,7 @@ def test_panel_basics(name, panel):
     assert panel["title"] and panel["description"]
     # Without a version Grafana may "migrate" the options as if they were old.
     assert panel["pluginVersion"]
+    assert len({query["refId"] for query in panel["targets"]}) == len(panel["targets"])
     for query in panel["targets"]:
         assert query["rawSql"].strip()
         assert query["rawQuery"] is True
@@ -405,6 +408,8 @@ def test_columns_named_in_the_panel_exist_in_its_query(name, panel):
             assert len(columns) == 3, "the metric form needs exactly three columns"
             columns = []
 
+    # A second query of the panel brings columns of its own.
+    columns += [c for other in panel["targets"][1:] for c in output_columns(parsed(other["rawSql"]), SCHEMA)]
     named = [o["matcher"]["options"] for o in panel["fieldConfig"]["overrides"]
              if o["matcher"]["id"] == "byName"]
     options = panel["options"]
@@ -440,9 +445,11 @@ def test_columns_named_in_the_panel_exist_in_its_query(name, panel):
     if panel["type"] == "xychart":
         # The XY chart needs the table format. The panel names its x column;
         # it is also the first numeric column, which is x when none is named.
-        assert query["format"] == "table"
+        # Every query is drawn against it.
         (series,) = options["series"]
-        assert columns[0] == series["x"]["matcher"]["options"]
+        for each in panel["targets"]:
+            assert each["format"] == "table"
+            assert output_columns(parsed(each["rawSql"]), SCHEMA)[0] == series["x"]["matcher"]["options"]
 
 
 @pytest.mark.parametrize(("name", "panel"), PANELS, ids=PANEL_IDS)
@@ -1178,7 +1185,7 @@ def test_heartbeat_alert_fires_for_an_old_a_missing_and_a_failed_heartbeat():
     assert number((ago(minutes=2), False), (ago(hours=5), True)) > limit
 
 
-@pytest.mark.parametrize("dashboard", ["overview", "modes"])
+@pytest.mark.parametrize("dashboard", ["overview", *WALLS])
 def test_overview_tiles_turn_red_where_the_alerts_fire(dashboard):
     def red_from(title: str, column: str) -> float:
         steps = override_value(dashboard, title, column, "thresholds")["steps"]
@@ -1189,11 +1196,12 @@ def test_overview_tiles_turn_red_where_the_alerts_fire(dashboard):
     assert red_from("Newest data", "age of newest data") == fires_above("poldq-no-new-file")
 
 
+@pytest.mark.parametrize("wall_name", WALLS)
 @pytest.mark.parametrize("title", ["Worker", "Newest data"])
-def test_the_wall_shows_the_overview_tiles(title):
-    """The wall display (dashboard modes) shows the overview's tiles: the same
-    query, the same colours and texts. Only the layout of the tile differs."""
-    overview, wall = find_panel("overview", title), find_panel("modes", title)
+def test_the_wall_shows_the_overview_tiles(title, wall_name):
+    """The wall displays show the overview's tiles: the same query, the same
+    colours and texts. Only the layout of the tile differs."""
+    overview, wall = find_panel("overview", title), find_panel(wall_name, title)
     assert wall["targets"] == overview["targets"]
     assert wall["fieldConfig"] == overview["fieldConfig"]
     assert wall["description"] == overview["description"]
@@ -1553,7 +1561,8 @@ def test_the_table_of_copies_not_kept_shows_first_what_needs_a_look():
     assert "flac_copy" in find_panel("storage", "Skipped and failed compressions")["description"]
 
 
-def test_the_wall_names_the_runs_it_shows():
+@pytest.mark.parametrize("wall", WALLS)
+def test_the_wall_names_the_runs_it_shows(wall):
     """The wall display has no room for a table of runs: one tile names the
     runs with data in the time range, newest first. A file that runs into
     the range counts; a run whose files all ended before it does not."""
@@ -1566,7 +1575,7 @@ def test_the_wall_names_the_runs_it_shows():
     ]:
         con.execute("INSERT INTO files (path, run, t_start, t_end) VALUES (?, ?, ?, ?)",
                     (path, run, t_start, t_end))
-    tile = find_panel("modes", "Runs shown")
+    tile = find_panel(wall, "Runs shown")
     raw = tile["targets"][0]["rawSql"]
     assert rows(con, as_grafana_sends_it(raw, *DAY, run=["A", "B", "C"])) == [("A, B",)]
     # Without data the tile says so, instead of an empty text.
@@ -1608,14 +1617,15 @@ def test_readout_states_are_those_of_the_view():
     assert [shown[s] for s in ("in lock", "jump", "out of lock")] == [
         ("in lock (inferred)", "green"), ("jump (inferred)", "yellow"), ("out of lock (inferred)", "red")]
     assert shown["no data"][1] == shown["unknown"][1] == build.VERDICT_COLORS["unknown"]
-    for dashboard in ("overview", "modes"):
+    for dashboard in ("overview", *WALLS):
         panel = find_panel(dashboard, "SQUID readout (inferred)")
         (mapping,) = panel["fieldConfig"]["defaults"]["mappings"]
         assert {number: (m["text"], m["color"]) for number, m in mapping["options"].items()} == {
             str(n): (text, color) for n, (_state, text, color) in enumerate(build.READOUT_STATES, 1)}
         for n, (state, _text, _color) in enumerate(build.READOUT_STATES, 1):
             assert f"WHEN '{state}' THEN {n}\n" in panel["targets"][0]["rawSql"]
-    assert panel_sql("overview", "SQUID readout (inferred)") == panel_sql("modes", "SQUID readout (inferred)")
+    for wall in WALLS:
+        assert panel_sql("overview", "SQUID readout (inferred)") == panel_sql(wall, "SQUID readout (inferred)")
 
 
 def test_readout_thresholds_are_those_of_the_view_and_the_worker():
@@ -1661,12 +1671,17 @@ def test_the_lock_is_always_said_to_be_inferred():
         assert "inferred" in text.lower(), text
 
 
-def test_the_wall_fits_its_screen():
-    """Dashboard modes is the wall display: a monitor of 1920 x 1200 in kiosk
-    mode, read from a few metres, without scrolling. The rows add up to 29
-    grid units, under the row of the time picker (see modes() in build.py),
-    each as wide as the screen."""
-    panels = DASHBOARDS["modes"]["panels"]
+@pytest.mark.parametrize(("wall", "plots"), [
+    ("modes", {"Mode amplitude (rms of the line, volts)", "Mode temperature (equipartition, kelvin)",
+               "Force noise on each mode (aN/\u221aHz)"}),
+    ("precalibration", {"Mode amplitude (rms of the line, volts)", "Amplitude spectrum of the newest file",
+                        "Calibration"})])
+def test_the_wall_fits_its_screen(wall, plots):
+    """A wall display is a monitor of 1920 x 1200 in kiosk mode, read from a
+    few metres, without scrolling. The rows add up to 29 grid units, under
+    the row of the time picker (see modes() in build.py), each as wide as
+    the screen."""
+    panels = DASHBOARDS[wall]["panels"]
     rows_ = {}
     for panel in panels:
         grid = panel["gridPos"]
@@ -1677,17 +1692,16 @@ def test_the_wall_fits_its_screen():
     # The plots it is for keep their titles (the VM test reads them on the
     # screen), and the run shown is on the screen.
     titles = {panel["title"] for panel in panels}
-    assert {"Mode amplitude (rms of the line, volts)", "Mode temperature (equipartition, kelvin)",
-            "Force noise on each mode (aN/\u221aHz)", "Runs shown", "SQUID readout (inferred)",
-            "Worker", "Newest data"} <= titles
+    assert plots | {"Runs shown", "SQUID readout (inferred)", "Worker", "Newest data"} <= titles
     # Every panel of the wall tells how to read it.
     assert all(len(panel["description"]) > 150 for panel in panels)
 
 
-def test_the_wall_and_the_readout_alert_hold_no_lab_details():
-    """The code repository is public. The texts of the wall display and of
+@pytest.mark.parametrize("wall", WALLS)
+def test_the_wall_and_the_readout_alert_hold_no_lab_details(wall):
+    """The code repository is public. The texts of the wall displays and of
     rule poldq-readout are generic: no address, path, run name or person."""
-    texts = [text for panel in DASHBOARDS["modes"]["panels"] for text in texts_of(panel)]
+    texts = [text for panel in DASHBOARDS[wall]["panels"] for text in texts_of(panel)]
     texts += texts_of(alert_rule("poldq-readout"))
     for text in texts:
         assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text), text  # an IP address
@@ -1747,6 +1761,94 @@ def test_readout_alert_counts_files_out_of_lock_by_the_time_they_were_checked():
     assert readout_alert_rows(con) == [(ago(), 2)]
     con.execute("UPDATE files SET processed_at = ?", (ago(hours=3),))
     assert readout_alert_rows(con) == [(ago(), 0)]
+
+
+# --- the pre-calibration wall ----------------------------------------------------------
+# Dashboard precalibration is the wall for a run whose calibration is not
+# known yet: everything on it is in volts and hertz.
+
+
+@pytest.mark.parametrize(("dashboard", "title"), [
+    ("modes", "Runs shown"), ("modes", "SQUID readout (inferred)"), ("modes", "Newest data"), ("modes", "Worker"),
+    ("modes", "Mode amplitude (rms of the line, volts)"), ("modes", "Mass-spring bands (rms in each band, volts)"),
+    ("signal", "Spectrogram")])
+def test_the_precalibration_wall_shows_the_panels_of_the_others(dashboard, title):
+    """One definition each in build.py: the same query, colours and texts;
+    only the place on the page differs."""
+    def without_place(panel: dict) -> dict:
+        return {key: value for key, value in panel.items() if key not in ("id", "gridPos")}
+
+    assert without_place(find_panel("precalibration", title)) == without_place(find_panel(dashboard, title))
+    assert DASHBOARDS["precalibration"]["annotations"] == DASHBOARDS["modes"]["annotations"]
+
+
+def test_the_precalibration_spectra_are_those_of_the_signal_dashboard_for_the_newest_file():
+    """The wall's spectra are Signal's queries with the newest file of the
+    chosen runs in place of the File variable."""
+    def with_file_variable(raw: str) -> str:
+        return re.sub(r"IN \(\n\s*SELECT n\.path\n.*?LIMIT 1\n\s*\)", "IN (${file:sqlstring})", raw, flags=re.DOTALL)
+
+    low = find_panel("precalibration", "Low-frequency spectrum of the newest file")
+    assert with_file_variable(low["targets"][0]["rawSql"]) == panel_sql("signal", "Low-frequency spectrum of one file")
+    assert low["fieldConfig"] == find_panel("signal", "Low-frequency spectrum of one file")["fieldConfig"]
+    # The amplitude spectrum and its median, up to where the wall cuts it.
+    signal_start = panel_sql("signal", "Amplitude spectrum of one file").split("\nSELECT\n")[0]
+    for query in find_panel("precalibration", "Amplitude spectrum of the newest file")["targets"]:
+        assert with_file_variable(query["rawSql"]).startswith(signal_start + ",\ntop AS (")
+
+
+def test_the_calibration_tile_counts_the_modes_of_the_newest_levitation():
+    """A mode temperature needs conv_per_v and modal_mass. The tile counts the
+    modes of the levitation of the newest file that starts in the time range,
+    and those that have both, in the text colour: it is no verdict."""
+    con = stand_in()
+    for path, levitation, started in [("R/old.tdms", "L1", ago(hours=20)), ("R/new.tdms", "L2", ago(hours=3)),
+                                      ("S/newer.tdms", "L3", ago(hours=1))]:
+        con.execute("INSERT INTO files (path, run, t_start, levitation) VALUES (?, ?, ?, ?)",
+                    (path, path.split("/")[0], started, levitation))
+    con.executemany("INSERT INTO mode_settings (levitation, name, conv_per_v, modal_mass, q) VALUES (?, ?, ?, ?, ?)", [
+        ("L1", "mode1", 1e-7, 1e-6, None), ("L1", "mode2", 1e-7, 1e-6, None),
+        ("L2", "mode1", 1e-7, 1e-6, 1e6), ("L2", "mode2", 1e-7, None, None), ("L2", "mode3", None, None, 1e6)])
+    tile = find_panel("precalibration", "Calibration")
+    raw = tile["targets"][0]["rawSql"]
+    assert rows(con, as_grafana_sends_it(raw, *DAY, run=["R"])) == [(3, 1)]
+    assert rows(con, as_grafana_sends_it(raw, *DAY, run=["S"])) == [(0, 0)]  # a levitation without modes
+    assert rows(con, as_grafana_sends_it(raw, *DAY, run=["T"])) == []  # no file: the tile's text instead
+    assert tile["fieldConfig"]["defaults"]["noValue"] == "no file in range"
+    assert tile["fieldConfig"]["defaults"]["color"] == build.fixed(build.NEUTRAL)
+    assert {"thresholds", "mappings"}.isdisjoint(
+        p["id"] for o in tile["fieldConfig"]["overrides"] for p in o["properties"])
+    for needed in ("conv_per_v", "modal_mass", "quality factor Q", "'Edit mode settings'",
+                   DASHBOARDS["modes"]["title"]):
+        assert needed in tile["description"]
+
+
+def test_the_precalibration_table_needs_no_calibration():
+    """Every column of the wall's table is in volts, hertz or decibels, and
+    none comes from view mode_temperature or the calibration of a mode."""
+    raw = panel_sql("precalibration", "Modes in the newest hour")
+    assert output_columns(parsed(raw), SCHEMA) == ["mode", "levitation", "f (Hz)", "rms (V)", "SNR (dB)"]
+    names = {node.relname for node in every_node(parsed(raw)) if isinstance(node, ast.RangeVar)}
+    names |= {node.fields[-1].sval for node in every_node(parsed(raw))
+              if isinstance(node, ast.ColumnRef) and isinstance(node.fields[-1], ast.String)}
+    assert names.isdisjoint({"mode_temperature", "conv_per_v", "modal_mass", "q"})
+
+
+def test_the_precalibration_wall_uses_the_numbers_of_the_worker():
+    """A line is there from MIN_STEP_SNR_DB on, where the worker takes the
+    steps of the force noise; without any f0 the spectrum reaches to the top
+    of the band in which the worker looks for lines."""
+    from poldq import metrics
+    from poldq.config import Metrics
+
+    assert build.LINE_SNR_DB == metrics.MIN_STEP_SNR_DB
+    assert f"AND m.snr_db >= {build.LINE_SNR_DB:g}\n" in panel_sql("precalibration",
+                                                                  "Mode frequency, deviation from median")
+    for dashboard, title in [("precalibration", "Mode frequency, deviation from median"),
+                             ("precalibration", "Modes in the newest hour"),
+                             ("modes", "Force noise on each mode (aN/\u221aHz)")]:
+        assert f"{build.LINE_SNR_DB:g} dB" in find_panel(dashboard, title)["description"]
+    assert build.SPECTRUM_TOP_HZ == Metrics.detect_band_hz[1] == EXAMPLE_CONFIG["metrics"]["detect_band_hz"][1]
 
 
 # --- what the views return -------------------------------------------------------------
@@ -2534,6 +2636,131 @@ def test_readout_and_band_panels_on_postgresql():
             assert n_files() == 2
         finally:
             conn.rollback()
+
+
+@pytest.fixture
+def pg():
+    """PostgreSQL with schema.sql, in a schema of its own and in one
+    transaction that is rolled back afterwards, as in the tests above."""
+    if not os.environ.get("POLDQ_TEST_DSN"):
+        pytest.skip("POLDQ_TEST_DSN is not set")
+    import psycopg
+
+    with psycopg.connect(os.environ["POLDQ_TEST_DSN"]) as conn:
+        try:
+            schema = f"poldq_test_{uuid.uuid4().hex[:12]}"
+            conn.execute(f"CREATE SCHEMA {schema}")
+            conn.execute(f"SET LOCAL search_path TO {schema}")
+            conn.execute((PROJECT / "src" / "poldq" / "schema.sql").read_text())
+            conn.execute("SET LOCAL TimeZone = 'UTC'")
+            yield conn
+        finally:
+            conn.rollback()
+
+
+def add_levitations(conn, files: list[tuple[str, str, str]], modes: list[tuple[str, str, float | None]]) -> None:
+    """Levitation L1 from three days before NOW, L2 from twelve hours before;
+    files (path, levitation, start), ten minutes long; their modes
+    (levitation, name, f0)."""
+    conn.execute("INSERT INTO levitations (name, since) VALUES ('L1', %s), ('L2', %s)", (ago(days=3), ago(hours=12)))
+    for path, levitation, started in files:
+        conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, levitation,"
+                     " worker_version) VALUES (%s, %s, %s, 1, now(), %s, %s::timestamptz + interval '10 minutes',"
+                     " 5000.0, %s, 'test')", (path, *path.split("/"), started, started, levitation))
+    conn.cursor().executemany("INSERT INTO mode_settings (levitation, name, f0_hz) VALUES (%s, %s, %s)", modes)
+
+
+def test_the_newest_spectrum_marks_the_modes_of_its_levitation(pg):
+    """The wall shows the spectrum of the newest file of the chosen runs that
+    starts in the time range and has a spectrum, from 0 Hz to 1.3 times the
+    highest f0 of that file's levitation rounded up to 50 Hz, the median of
+    the time range behind it, and a dashed vertical line from the lowest to
+    the highest value drawn at the f0 of each numbered mode, in its colour."""
+    add_levitations(pg, [("R/old.tdms", "L1", ago(hours=20)), ("R/newest.tdms", "L2", ago(hours=3)),
+                         ("R/no_spectrum.tdms", "L2", ago(hours=2)), ("R/other_rate.tdms", "L2", ago(hours=4)),
+                         ("S/other_run.tdms", "L2", ago(hours=1))], [
+        ("L1", "mode1", 30.0),
+        ("L2", "mode1", 41.3125), ("L2", "mode2", 64.1875), ("L2", "mode3", 89.5625),
+        ("L2", "mode4", None), ("L2", "mode12", 70.0), ("L2", "pulse_tube", 50.0)])
+    pg.execute("UPDATE files SET fs_hz = 50000.0 WHERE path = 'R/other_rate.tdms'")
+    bins = [0.0, 10.0, 41.3125, 60.0, 100.0, 150.0, 400.0]
+    for path, psd in [("R/old.tdms", [16.0] * 7), ("R/newest.tdms", [4.0, 4.0, 4.0, 0.0, 4.0, 4.0, 4.0]),
+                      ("R/other_rate.tdms", [1e6] * 7), ("S/other_run.tdms", [1.0] * 7)]:
+        pg.execute("INSERT INTO spectra (path, freq_hz, psd) VALUES (%s, %s, %s)", (path, bins, psd))
+    panel = find_panel("precalibration", "Amplitude spectrum of the newest file")
+    spectrum, markers = panel["targets"]
+    assert (spectrum["refId"], markers["refId"], markers["format"]) == ("A", "B", "table")
+
+    def drawn(query: dict, *runs: str) -> list[tuple]:
+        return pg.execute(as_grafana_sends_it(query["rawSql"], *DAY, run=list(runs))).fetchall()
+
+    # Up to ceil(1.3 x 89.5625 / 50) x 50 = 150 Hz; neither 0 Hz nor a zero on
+    # the log axis. The median of old and newest, then newest.
+    median = math.sqrt((16.0 + 4.0) / 2)
+    assert drawn(spectrum, "R") == [(f, pytest.approx(median), 2.0) for f in (10.0, 41.3125, 100.0, 150.0)]
+    # Two rows per numbered mode with an f0, each in the column of its number.
+    columns = output_columns(parsed(markers["rawSql"]), SCHEMA)
+    assert columns[0] == "freq_hz" and len(columns) == 1 + len(build.MODE_COLORS)
+    expected = []
+    for n, f0 in [(1, 41.3125), (2, 64.1875), (3, 89.5625)]:
+        for y in (2.0, median):
+            row = [f0] + [None] * len(build.MODE_COLORS)
+            row[n] = pytest.approx(y)
+            expected.append(tuple(row))
+    assert drawn(markers, "R") == expected
+    # Column N has the colour of the N-th mode, by the rule of every other
+    # plot, and stays out of the legend.
+    for n, column in enumerate(columns[1:], 1):
+        def value(property_id: str):
+            return override_value("precalibration", panel["title"], column, property_id)
+
+        assert value("color") == build.fixed(build.MODE_COLORS[n - 1])
+        assert value("custom.lineStyle")["fill"] == "dash"
+        assert value("custom.hideFrom")["legend"] is True
+        assert [k for k, o in enumerate(build.mode_colors(), 1)
+                if re.search(o["matcher"]["options"][1:-1], column)] == [n]
+    assert override_value("precalibration", panel["title"], "freq_hz", "custom.scaleDistribution") == {"type": "linear"}
+    assert override_value("precalibration", panel["title"], "freq_hz", "min") == 0
+    # Another chosen run with a newer file: that file, alone in its median.
+    assert drawn(spectrum, "R", "S") == [(f, 1.0, 1.0) for f in (10.0, 41.3125, 60.0, 100.0, 150.0)]
+    # No f0 known: up to the top of the band of the detected lines, no markers.
+    pg.execute("UPDATE mode_settings SET f0_hz = NULL WHERE levitation = 'L2'")
+    assert [row[0] for row in drawn(spectrum, "R")] == [10.0, 41.3125, 100.0, 150.0, 400.0]
+    assert drawn(markers, "R") == []
+
+
+def test_the_precalibration_wall_shows_frequencies_per_levitation_without_weak_lines(pg):
+    """A new levitation moves every mode by a large step, also one whose f0
+    stays: the frequency of a mode is drawn as its deviation from the median
+    of its own levitation. A chunk whose line is weak holds the noise of the
+    search window and is left out. The table shows the newest hour of each
+    levitation, the newest levitation first, then by frequency."""
+    add_levitations(pg, [("R/a0.tdms", "L1", ago(hours=23)), ("R/a.tdms", "L1", ago(hours=20)),
+                         ("R/b.tdms", "L2", ago(hours=3))], [
+        ("L1", "mode1", 41.3125), ("L2", "mode1", 41.3125), ("L2", "mode2", 20.0)])
+    snr = build.LINE_SNR_DB
+    chunks = [("R/a0.tdms", "mode1", 40.0, 30.0), ("R/a0.tdms", "mode1", 40.5, 30.0),  # before L1's newest hour
+              ("R/a.tdms", "mode1", 41.0, snr), ("R/a.tdms", "mode1", 41.25, snr + 5),
+              ("R/a.tdms", "mode1", 41.5, 30.0),
+              ("R/b.tdms", "mode1", 41.25, 20.0), ("R/b.tdms", "mode1", 41.5, 20.0),
+              ("R/b.tdms", "mode1", 44.0, snr - 0.5),  # a weak line: the noise of the window
+              ("R/b.tdms", "mode2", 20.0, 20.0)]
+    for i, (path, mode, freq_hz, snr_db) in enumerate(chunks):
+        pg.execute("INSERT INTO modes (path, t, mode, freq_hz, snr_db, line_power_v2)"
+                   " SELECT path, t_start + %s * interval '1 minute', %s, %s, %s, 4e-6 FROM files WHERE path = %s",
+                   (i, mode, freq_hz, snr_db, path))
+    raw = panel_sql("precalibration", "Mode frequency, deviation from median").replace("$__interval", "'1m'")
+    got = pg.execute(as_grafana_sends_it(raw, *DAY, run=["R"], mode=["mode1", "mode2"])).fetchall()
+    # L1 around its median 41.0, L2 around 41.375 (a median over both: 41.25).
+    assert sorted((name, round(deviation, 6)) for _t, name, deviation in got) == [
+        ("  20.00 Hz (mode2)", 0.0),
+        *(("  41.31 Hz (mode1)", d) for d in (-1.0, -0.5, -0.125, 0.0, 0.125, 0.25, 0.5))]
+    raw = panel_sql("precalibration", "Modes in the newest hour")
+    table_ = pg.execute(as_grafana_sends_it(raw, *DAY, run=["R"], mode=["mode1", "mode2"])).fetchall()
+    # L1 without its first file (over the whole range: 41.0); L2 with its weak line.
+    assert [(mode, levitation, f_hz) for mode, levitation, f_hz, _rms, _snr in table_] == [
+        ("20.00 Hz (mode2)", "L2", 20.0), ("41.31 Hz (mode1)", "L2", 41.5), ("41.31 Hz (mode1)", "L1", 41.25)]
+    assert [rms for _m, _l, _f, rms, _snr in table_] == [pytest.approx(2e-3)] * 3
 
 
 @pytest.mark.skipif(not os.environ.get("POLDQ_TEST_DSN"), reason="POLDQ_TEST_DSN is not set")

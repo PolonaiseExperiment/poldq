@@ -52,10 +52,10 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   once it has matched the raw samples bit for bit. A copy that is not kept
   (copies off, a small file, a wrong clock, no room) is made in a scratch
   directory and deleted afterwards.
-- **Shows it in Grafana:** five dashboards (Overview, Signal, Timeline,
-  Storage, Modes) and four alert rules (worker stopped, bad file, no new
-  data, SQUID readout out of lock as inferred from the signal). Times are
-  stored in UTC and shown in Central European time.
+- **Shows it in Grafana:** six dashboards (Overview, Signal, Timeline,
+  Storage, Modes, Pre-calibration) and four alert rules (worker stopped, bad
+  file, no new data, SQUID readout out of lock as inferred from the signal).
+  Times are stored in UTC and shown in Central European time.
 - **Runs as NixOS services** (`services.poldq`): worker, PostgreSQL and
   Grafana, with no need for the internet. Options add a wall display (one
   dashboard full screen on the machine's monitor), a replay of old data as

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate every Grafana file of poldq: five dashboards and the alert rules.
+"""Generate every Grafana file of poldq: six dashboards and the alert rules.
 
     python grafana/build.py           write the files
     python grafana/build.py --check   exit 1 if the committed files are stale
@@ -11,6 +11,8 @@ Output (committed; never edit by hand, edit this file and re-run):
     grafana/dashboards/timeline.json   uid poldq-timeline   gaps, segments, live time, flags
     grafana/dashboards/storage.json    uid poldq-storage    compression
     grafana/dashboards/modes.json      uid poldq-modes      the wall display: modes, readout
+    grafana/dashboards/precalibration.json  uid poldq-precalibration
+                                       the wall display before a calibration
     grafana/alerting/rules.json        four alert rules, group "poldq"
 
 Standard library only. All table and column names come from
@@ -55,6 +57,7 @@ import json
 import sys
 import textwrap
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 DASHBOARD_DIR = HERE / "dashboards"
@@ -79,6 +82,7 @@ DASHBOARDS = {
     "timeline": ("poldq-timeline", "POLONAISE DQ - Timeline"),
     "storage": ("poldq-storage", "POLONAISE DQ - Storage"),
     "modes": ("poldq-modes", "POLONAISE DQ - Modes"),
+    "precalibration": ("poldq-precalibration", "POLONAISE DQ - Pre-calibration"),
 }
 
 # --- Grafana facts (see the module docstring) --------------------------------
@@ -134,6 +138,14 @@ SPECTROGRAM_BUCKETS = 300
 # [metrics]; 1153 at 5 kHz), so the database sorts at most 270,000 values
 # whatever the time range. Without a limit a year at 50 kHz is 70 million.
 MEDIAN_SPECTRUM_FILES = 200
+# The spectrum on the pre-calibration wall reaches from 0 Hz to 1.3 times the
+# highest f0 of the levitation, rounded up to a multiple of 50 Hz, so that
+# every mode stands well inside it. Without any f0 it reaches to the top of
+# the band the worker looks for lines in (metrics.detect_band_hz, 500 Hz by
+# default; a test compares them).
+SPECTRUM_HEADROOM = 1.3
+SPECTRUM_STEP_HZ = 50
+SPECTRUM_TOP_HZ = 500
 
 # Status colours are used for a verdict (on a file, on the worker's last pass,
 # on FLAC copies that failed) and nothing else. Ordinary series are blue so
@@ -207,6 +219,12 @@ KICK_RATIO = 20
 # work in the same minute: by chance one chunk in 150 does. A knock moves
 # several modes, but not all of them far.
 KICK_ALSO = 5
+# A line stands clearly above the noise from this SNR on (modes.snr_db, the
+# peak over the median PSD of its search window; pure noise reads about 8
+# dB): below it the strongest bin of the window can be noise. The worker
+# takes no step of the force there (MIN_STEP_SNR_DB of src/poldq/metrics.py,
+# a test compares them), and the pre-calibration wall draws no frequency.
+LINE_SNR_DB = 15.0
 
 
 def sql(text: str) -> str:
@@ -229,11 +247,11 @@ def local_time(column: str) -> str:
 # =============================================================================
 
 
-def target(query: str, fmt: str) -> dict:
+def target(query: str, fmt: str, ref_id: str = "A") -> dict:
     """One query. `fmt` is "table" or "time_series" (never left to default)."""
     assert fmt in ("table", "time_series")
     return {
-        "refId": "A",
+        "refId": ref_id,
         "datasource": DATASOURCE,
         "editorMode": "code",
         "rawQuery": True,
@@ -357,7 +375,7 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
                style: str = "points", log_y: bool = False, axis_label: str = "",
                y_min: float | None = None, y_max: float | None = None,
                color: dict | None = None, line_at: float | None = None,
-               min_interval: str | None = None,
+               min_interval: str | None = None, legend: bool = True,
                overrides: list[dict] | None = None) -> dict:
     """Values over time. `style` is one of
 
@@ -371,6 +389,7 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
     "stacked_bars"  One bar from each time stamp to the next.
 
     `min_interval` is the smallest $__interval the panel asks for.
+    `legend` False leaves the legend out.
     """
     if style == "points":
         custom = {"drawStyle": "points", "pointSize": 3, "showPoints": "always"}
@@ -399,7 +418,7 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
         # One dashed reference line. The base step is transparent on purpose.
         defaults["thresholds"] = thresholds(("transparent", None), (NEUTRAL, line_at))
         custom["thresholdsStyle"] = {"mode": "dashed"}
-    options = {"legend": LEGEND_ON, "tooltip": {"mode": "multi", "sort": "none"}}
+    options = {"legend": LEGEND_ON if legend else LEGEND_OFF, "tooltip": {"mode": "multi", "sort": "none"}}
     extra = {"interval": min_interval} if min_interval else {}
     return panel("timeseries", title, description, w, query, "time_series",
                  defaults, overrides or [], options, **extra)
@@ -476,7 +495,7 @@ def heatmap(title: str, query: str, *, w: int, description: str,
 
 def xychart(title: str, query: str, *, w: int, description: str, x: str,
             x_unit: str, x_label: str, y_unit: str, y_label: str,
-            colors: dict[str, str], log_x: bool = True) -> dict:
+            colors: dict[str, str], log_x: bool = True, x_min: float | None = None) -> dict:
     """Lines of y against x, y on a log axis. Table query, one row per point;
     column `x` is the x axis, every other numeric column is one line.
     `colors` gives the colour of each y column."""
@@ -490,7 +509,8 @@ def xychart(title: str, query: str, *, w: int, description: str, x: str,
         },
     }
     overrides = [override(x, {"unit": x_unit, "custom.axisLabel": x_label, **(
-        {} if log_x else {"custom.scaleDistribution": {"type": "linear"}})})]
+        {} if log_x else {"custom.scaleDistribution": {"type": "linear"}}), **(
+        {} if x_min is None else {"min": x_min})})]
     overrides += [override(column, {"color": fixed(color)}) for column, color in colors.items()]
     options = {
         "mapping": "auto",
@@ -1521,6 +1541,174 @@ CHUNK_SQL = """
 """
 
 
+# The spectra and the spectrogram are on the pre-calibration wall too. A
+# spectrum shows one file, picked in one of two ways.
+class FileChoice(NamedTuple):
+    """How a spectrum panel picks its file: `paths` is SQL for the list in
+    "path IN (...)", `name` goes into the title and `words` into the description."""
+    paths: str
+    name: str
+    words: str
+
+
+FILE_VARIABLE = FileChoice("${file:sqlstring}", "one file", "the file chosen with the File variable")
+# Among the files that start in the time range, of the chosen runs, the
+# newest that has a spectrum: on the wall nobody chooses a file. Its lines
+# are indented to stand inside "IN (...)" of the queries below, which are
+# written at the left margin of this file so that they all take it alike.
+NEWEST_FILE = FileChoice(
+    """
+            SELECT n.path
+            FROM files n
+            JOIN spectra USING (path)
+            WHERE $__timeFilter(n.t_start)
+              AND n.run IN (${run:sqlstring})
+            ORDER BY n.t_start DESC
+            LIMIT 1
+        """,
+    "the newest file",
+    "the newest file that starts in the time range, among the chosen runs")
+
+# The CTEs of a whole-file spectrum, from WITH to `med`: `sel` is the
+# spectrum of the file (freq_hz, psd), `med` the median of the time range.
+# The median is over files that start in the time range, and over no more
+# than MEDIAN_SPECTRUM_FILES of them: every point of every one of these
+# spectra is read and sorted, so without the limit the cost grows with the
+# time range (see the constant). `newest` picks the files from table files
+# alone; only their spectra are then read.
+# It is taken over files with the run and sample rate of the shown file only
+# (`chosen`). Files share a frequency grid when they share a sample rate, so
+# the join on freq_hz matches bin for bin. Files with another rate have
+# another grid, but a few hundred bins are the same numbers on both (from
+# 0.1 Hz up, where every bin is kept), and there the median would mix the two
+# rates. round() as in view run_reference.
+FILE_SPECTRUM_SQL = """
+    WITH chosen AS (
+        SELECT run, round(fs_hz) AS fs
+        FROM files
+        WHERE path IN ({paths})
+    ),
+    sel AS (
+        SELECT freq_hz, psd
+        FROM spectra_long
+        WHERE path IN ({paths})
+    ),
+    newest AS (
+        SELECT f.path
+        FROM files f
+        JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)
+        WHERE $__timeFilter(f.t_start)
+        ORDER BY f.t_start DESC
+        LIMIT {files}
+    ),
+    med AS (
+        SELECT
+            s.freq_hz,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd
+        FROM newest
+        JOIN spectra_long s USING (path)
+        GROUP BY s.freq_hz
+    )
+"""
+
+
+def file_spectrum(file: FileChoice) -> str:
+    """The CTEs above for `file`; a query goes on after a comma or with its SELECT."""
+    return sql(FILE_SPECTRUM_SQL.format(paths=file.paths, files=MEDIAN_SPECTRUM_FILES))
+
+
+LOW_SPECTRUM_SQL = """
+    WITH chosen AS (
+        SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd
+        FROM files f
+        JOIN spectra_low l USING (path)
+        WHERE f.path IN ({paths})
+    ),
+    newest AS (
+        SELECT l.psd
+        FROM files f
+        JOIN spectra_low l USING (path)
+        JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz
+        WHERE $__timeFilter(f.t_start)
+        ORDER BY f.t_start DESC
+        LIMIT 100
+    ),
+    med AS (
+        SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd
+        FROM newest n
+        CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)
+        GROUP BY u.i
+    )
+    SELECT
+        (u.i - 1) * c.df_hz AS freq_hz,
+        sqrt(nullif(u.psd, 0)) AS "this file",
+        sqrt(nullif(med.psd, 0)) AS "run median"
+    FROM chosen c
+    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)
+    LEFT JOIN med USING (i)
+    WHERE (u.i - 1) * c.df_hz >= 0.2
+    ORDER BY u.i
+"""
+
+
+def low_frequency_spectrum(*, w: int, file: FileChoice) -> dict:
+    return xychart(
+        f"Low-frequency spectrum of {file.name}",
+        w=w,
+        x="freq_hz",
+        x_unit="hertz",
+        x_label="frequency",
+        y_unit="sci",
+        y_label="V/\u221aHz",
+        log_x=False,
+        colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
+        description=(
+            f"The low end of the spectrum of {file.words}, at "
+            "the resolution of one chunk (1/60 Hz by default): the springs of the "
+            "vibration isolation and the lines of a pulse-tube cooler (its frequency and "
+            "every multiple of it) stand side by side. 'run median' is the median over "
+            "the newest 100 files of the same run and sample rate that start in the time "
+            "range. A spring line well above the median means that this spring is moving "
+            "more than usual; its motion can reach the modes above it."
+        ),
+        query=LOW_SPECTRUM_SQL.format(paths=file.paths),
+    )
+
+
+def spectrogram(*, w: int) -> dict:
+    return heatmap(
+        "Spectrogram",
+        w=w,
+        y_unit="hertz",
+        cell_unit="dB",
+        value_name="PSD",
+        description=(
+            "PSD in dB (10 log10 V^2/Hz) per frequency band and time bucket, averaged over "
+            "the chunks in the bucket. The bands are log-spaced; each label is the lower "
+            "edge of its band. Empty stretches are times without data. The last bucket, "
+            "the one the end of the time range falls into, is not drawn."
+        ),
+        # "time" is the END of the bucket (Grafana draws a cell to the left
+        # of its time). metric is the band's lower edge; Grafana sorts the
+        # bands by that number. The NULL fill gives every bucket of the
+        # time range a row, which is what fixes the cell width at one
+        # bucket; it also drops every row later than the end of the range,
+        # so the bucket that ends after it. Rows: buckets x bands, see
+        # SPECTROGRAM_BUCKETS.
+        query="""
+            SELECT
+                $__timeGroup(t, $__interval, NULL) + $__interval_ms / 1000.0 AS "time",
+                f_lo::text AS metric,
+                avg(psd_db) AS psd_db
+            FROM spectrogram_long
+            WHERE $__timeFilter(t)
+              AND run IN (${run:sqlstring})
+            GROUP BY 1, 2
+            ORDER BY 1
+        """,
+    )
+
+
 def signal() -> Dashboard:
     d = Dashboard("signal", time_from="now-24h", refresh="5m",
                   variables=[var_run(), var_mode(), var_file()])
@@ -1846,37 +2034,7 @@ def signal() -> Dashboard:
 
     d.row(
         10,
-        heatmap(
-            "Spectrogram",
-            w=14,
-            y_unit="hertz",
-            cell_unit="dB",
-            value_name="PSD",
-            description=(
-                "PSD in dB (10 log10 V^2/Hz) per frequency band and time bucket, averaged over "
-                "the chunks in the bucket. The bands are log-spaced; each label is the lower "
-                "edge of its band. Empty stretches are times without data. The last bucket, "
-                "the one the end of the time range falls into, is not drawn."
-            ),
-            # "time" is the END of the bucket (Grafana draws a cell to the left
-            # of its time). metric is the band's lower edge; Grafana sorts the
-            # bands by that number. The NULL fill gives every bucket of the
-            # time range a row, which is what fixes the cell width at one
-            # bucket; it also drops every row later than the end of the range,
-            # so the bucket that ends after it. Rows: buckets x bands, see
-            # SPECTROGRAM_BUCKETS.
-            query="""
-                SELECT
-                    $__timeGroup(t, $__interval, NULL) + $__interval_ms / 1000.0 AS "time",
-                    f_lo::text AS metric,
-                    avg(psd_db) AS psd_db
-                FROM spectrogram_long
-                WHERE $__timeFilter(t)
-                  AND run IN (${run:sqlstring})
-                GROUP BY 1, 2
-                ORDER BY 1
-            """,
-        ),
+        spectrogram(w=14),
         xychart(
             "Amplitude spectrum of one file",
             w=10,
@@ -1892,47 +2050,8 @@ def signal() -> Dashboard:
                 "same run and sample rate that start in the time range, and over the newest "
                 f"{MEDIAN_SPECTRUM_FILES} of them if there are more."
             ),
-            # The median is over files that start in the time range, and over
-            # no more than MEDIAN_SPECTRUM_FILES of them: every point of
-            # every one of these spectra is read and sorted, so without the
-            # limit the cost grows with the time range (see the constant).
-            # `newest` picks the files from table files alone; only their
-            # spectra are then read.
-            # It is taken over files with the sample rate of the chosen file
-            # only. Files share a frequency grid when they share a sample
-            # rate, so the join on freq_hz matches bin for bin. Files with
-            # another rate have another grid, but a few hundred bins are the
-            # same numbers on both (from 0.1 Hz up, where every bin is kept),
-            # and there the median would mix the two rates.
-            # round() as in view run_reference. Zeros are dropped because a
-            # log axis cannot show them.
-            query="""
-                WITH chosen AS (
-                    SELECT run, round(fs_hz) AS fs
-                    FROM files
-                    WHERE path IN (${{file:sqlstring}})
-                ),
-                sel AS (
-                    SELECT freq_hz, psd
-                    FROM spectra_long
-                    WHERE path IN (${{file:sqlstring}})
-                ),
-                newest AS (
-                    SELECT f.path
-                    FROM files f
-                    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)
-                    WHERE $__timeFilter(f.t_start)
-                    ORDER BY f.t_start DESC
-                    LIMIT {files}
-                ),
-                med AS (
-                    SELECT
-                        s.freq_hz,
-                        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd
-                    FROM newest
-                    JOIN spectra_long s USING (path)
-                    GROUP BY s.freq_hz
-                )
+            # Zeros are dropped because a log axis cannot show them.
+            query=file_spectrum(FILE_VARIABLE) + "\n" + sql("""
                 SELECT
                     sel.freq_hz,
                     sqrt(sel.psd) AS "this file",
@@ -1942,64 +2061,13 @@ def signal() -> Dashboard:
                 WHERE sel.freq_hz > 0
                   AND sel.psd > 0
                 ORDER BY sel.freq_hz
-            """.format(files=MEDIAN_SPECTRUM_FILES),
+            """),
         ),
     )
 
     d.row(
         9,
-        xychart(
-            "Low-frequency spectrum of one file",
-            w=14,
-            x="freq_hz",
-            x_unit="hertz",
-            x_label="frequency",
-            y_unit="sci",
-            y_label="V/\u221aHz",
-            log_x=False,
-            colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
-            description=(
-                "The low end of the spectrum of the file chosen with the File variable, at "
-                "the resolution of one chunk (1/60 Hz by default): the springs of the "
-                "vibration isolation and the lines of a pulse-tube cooler (its frequency and "
-                "every multiple of it) stand side by side. 'run median' is the median over "
-                "the newest 100 files of the same run and sample rate that start in the time "
-                "range. A spring line well above the median means that this spring is moving "
-                "more than usual; its motion can reach the modes above it."
-            ),
-            query="""
-                WITH chosen AS (
-                    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd
-                    FROM files f
-                    JOIN spectra_low l USING (path)
-                    WHERE f.path IN (${file:sqlstring})
-                ),
-                newest AS (
-                    SELECT l.psd
-                    FROM files f
-                    JOIN spectra_low l USING (path)
-                    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz
-                    WHERE $__timeFilter(f.t_start)
-                    ORDER BY f.t_start DESC
-                    LIMIT 100
-                ),
-                med AS (
-                    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd
-                    FROM newest n
-                    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)
-                    GROUP BY u.i
-                )
-                SELECT
-                    (u.i - 1) * c.df_hz AS freq_hz,
-                    sqrt(nullif(u.psd, 0)) AS "this file",
-                    sqrt(nullif(med.psd, 0)) AS "run median"
-                FROM chosen c
-                CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)
-                LEFT JOIN med USING (i)
-                WHERE (u.i - 1) * c.df_hz >= 0.2
-                ORDER BY u.i
-            """,
-        ),
+        low_frequency_spectrum(w=14, file=FILE_VARIABLE),
         timeseries(
             "Detection noise beside each mode (pm/\u221aHz)",
             w=10,
@@ -2482,23 +2550,19 @@ MODE_SERIES = ("coalesce(lpad(to_char(s.f0_hz, 'FM9990.00'), 7) || ' Hz', 'f0 no
 MODE_FREQUENCY = "coalesce(to_char(s.f0_hz, 'FM9990.0') || ' Hz', m.mode)"
 
 
-def modes() -> Dashboard:
-    d = Dashboard("modes", time_from="now-24h", refresh="1m", variables=[var_run(), var_mode()])
-    where = """
+# The time range and the Run and Mode variables, for a query of table modes
+# (m) joined with files (f); indented as the queries in the dashboard
+# functions below are, which it goes into.
+MODE_WHERE = """
                 WHERE $__timeFilter(m.t)
                   AND f.run IN (${run:sqlstring})
                   AND m.mode IN (${mode:sqlstring})"""
 
-    # The wall display: a monitor of 1920 x 1200 shows this dashboard in
-    # kiosk mode to people a few metres away, without scrolling. The rows
-    # add up to 29 grid units of 38 px (3 + 10 + 8 + 8): what the screen holds
-    # under Grafana's row of controls, of which the NixOS module's wall
-    # display keeps the time picker (a 30th unit pushes the bottom out of
-    # view). The table at the bottom has room for a header and six modes
-    # (rows of 36 px).
-    #
-    # Temperature first: it is what the page is for.
-    #
+# Below: what both wall displays show, dashboard modes and, for a run whose
+# calibration is not known yet, dashboard precalibration.
+
+
+def annotate_kicks(d: Dashboard) -> None:
     # Kicks: minutes in which the force on a mode did KICK_RATIO times its
     # usual work, the median over the time range / ln 2 (the work of a random
     # force is spread like an exponential distribution). The mark names every
@@ -2510,7 +2574,7 @@ def modes() -> Dashboard:
                    m.step_noise_v2_per_s AS noise, s.f0_hz, f.levitation, m.mode AS name
             FROM modes m
             JOIN files f USING (path)
-            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
               AND m.drive_v2_per_s IS NOT NULL
         ),
         usual AS (
@@ -2536,39 +2600,129 @@ def modes() -> Dashboard:
         LIMIT 100
     """)
 
+
+def runs_shown_tile(*, w: int) -> dict:
+    return stat(
+        "Runs shown",
+        w=w,
+        text_mode="value",
+        wide_layout=False,
+        fields="/^runs$/",
+        no_value="no data in range",
+        description=(
+            "The runs with data in the time range, newest first, among the runs chosen "
+            "with the Run variable: every panel on this page shows these runs. 'no data "
+            "in range': none of the chosen runs has data in the time range; then look at "
+            "'Newest data' and 'Worker'."
+        ),
+        # Files by overlap with the time range, like the chunks the plots show.
+        query="""
+            SELECT string_agg(r.run, ', ' ORDER BY r.newest DESC) AS runs
+            FROM (
+                SELECT f.run, max(f.t_end) AS newest
+                FROM files f
+                WHERE f.t_end >= $__timeFrom()::timestamptz
+                  AND f.t_start <= $__timeTo()::timestamptz
+                  AND f.run IN (${run:sqlstring})
+                GROUP BY f.run
+            ) AS r
+        """,
+        overrides=[],
+    )
+
+
+def mode_amplitude(*, w: int) -> dict:
+    return timeseries(
+        "Mode amplitude (rms of the line, volts)",
+        w=w,
+        unit="volt",
+        style="line",
+        log_y=True,
+        color=BY_MODE,
+        overrides=mode_colors(),
+        min_interval=MIN_BUCKET,
+        description=(
+            "For each tracked mode, the rms of its line in the SQUID signal: the square root "
+            "of the line power, which is the PSD of a 60 s Hann chunk summed over the "
+            "strongest bin in the mode's window and two bins on each side (column "
+            "line_power_v2). Each point is the rms over one time bucket (square root of the "
+            "mean power). The noise in those 5 bins is included, so a mode that is not "
+            "there reads as the noise level. The line stops where a bucket has no data. "
+            "Filtered by the Mode variable. If every mode rises at the same moment, look "
+            "at 'SQUID readout (inferred)': a jump in the readout makes the line powers "
+            "of its chunk read high. If one mode falls to the noise level, its line may "
+            "have left the search window: compare 'Detected lines' with 'Mode settings' "
+            f"on dashboard {DASHBOARDS['signal'][1]}."
+        ),
+        # The filter of MODE_WHERE, written out: this query stands further
+        # left than those it is made for, and the generated JSON keeps its
+        # indentation.
+        query=f"""
+            SELECT
+                $__timeGroup(m.t, $__interval, NULL) AS "time",
+                {MODE_SERIES} AS metric,
+                sqrt(avg(m.line_power_v2)) AS amplitude
+            FROM modes m
+            JOIN files f USING (path)
+            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode
+            WHERE $__timeFilter(m.t)
+              AND f.run IN (${{run:sqlstring}})
+              AND m.mode IN (${{mode:sqlstring}})
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+        """,
+    )
+
+
+def mass_spring_bands(*, w: int) -> dict:
+    return timeseries(
+        "Mass-spring bands (rms in each band, volts)",
+        w=w,
+        unit="volt",
+        style="line",
+        log_y=True,
+        color={"mode": "palette-classic"},
+        min_interval=MIN_BUCKET,
+        description=(
+            "How strongly the springs of the vibration isolation move, as the SQUID "
+            "signal shows it: for each low-frequency band, the rms of the signal in that "
+            "band, the square root of its power in the spectrum of each chunk (table "
+            "band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, "
+            "where such springs resonate). Each point is the rms over one time bucket. "
+            "The lines of a pulse-tube cooler and the tracked modes of the sample are "
+            f"left out of the bands; '{PULSE_TUBE_SERIES}' is the rms of the cooler's "
+            "lines alone, shown only when the worker measures them "
+            "(metrics.pulse_tube_hz). Log scale: one decade is a factor 10 in "
+            "amplitude. A band that rises means more shaking in its frequency range, "
+            "for example from the cooler, pumps or other machines, or people nearby; "
+            "compare with the mode amplitudes above. If every band drops far at once, the "
+            "readout may have stopped measuring: see 'SQUID readout (inferred)'."
+        ),
+        query=band_sql("sqrt(avg(x.power_v2))", "rms"),
+    )
+
+
+def modes() -> Dashboard:
+    d = Dashboard("modes", time_from="now-24h", refresh="1m", variables=[var_run(), var_mode()])
+    annotate_kicks(d)
+
+    # The wall display: a monitor of 1920 x 1200 shows this dashboard in
+    # kiosk mode to people a few metres away, without scrolling. The rows
+    # add up to 29 grid units of 38 px (3 + 10 + 8 + 8): what the screen holds
+    # under Grafana's row of controls, of which the NixOS module's wall
+    # display keeps the time picker (a 30th unit pushes the bottom out of
+    # view). The table at the bottom has room for a header and six modes
+    # (rows of 36 px).
+    #
+    # Temperature first: it is what the page is for.
+
     # The strip: what is shown, the readout, and whether data still comes in.
     # Its tiles are short and wide, so they keep the name above the value
     # (wide_layout False, see stat()); Worker and Newest data are the
     # overview's tiles.
     d.row(
         3,
-        stat(
-            "Runs shown",
-            w=4,
-            text_mode="value",
-            wide_layout=False,
-            fields="/^runs$/",
-            no_value="no data in range",
-            description=(
-                "The runs with data in the time range, newest first, among the runs chosen "
-                "with the Run variable: every panel on this page shows these runs. 'no data "
-                "in range': none of the chosen runs has data in the time range; then look at "
-                "'Newest data' and 'Worker'."
-            ),
-            # Files by overlap with the time range, like the chunks the plots show.
-            query="""
-                SELECT string_agg(r.run, ', ' ORDER BY r.newest DESC) AS runs
-                FROM (
-                    SELECT f.run, max(f.t_end) AS newest
-                    FROM files f
-                    WHERE f.t_end >= $__timeFrom()::timestamptz
-                      AND f.t_start <= $__timeTo()::timestamptz
-                      AND f.run IN (${run:sqlstring})
-                    GROUP BY f.run
-                ) AS r
-            """,
-            overrides=[],
-        ),
+        runs_shown_tile(w=4),
         readout_timeline(w=9, legend=False),
         newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=5, wide_layout=False),
@@ -2643,7 +2797,7 @@ def modes() -> Dashboard:
                     avg(m.t_k) AS temperature
                 FROM mode_temperature m
                 JOIN files f USING (path)
-                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
                 GROUP BY 1, 2
                 ORDER BY 1, 2
             """,
@@ -2651,40 +2805,7 @@ def modes() -> Dashboard:
     )
     d.row(
         8,
-        timeseries(
-            "Mode amplitude (rms of the line, volts)",
-            w=12,
-            unit="volt",
-            style="line",
-            log_y=True,
-            color=BY_MODE,
-            overrides=mode_colors(),
-            min_interval=MIN_BUCKET,
-            description=(
-                "For each tracked mode, the rms of its line in the SQUID signal: the square root "
-                "of the line power, which is the PSD of a 60 s Hann chunk summed over the "
-                "strongest bin in the mode's window and two bins on each side (column "
-                "line_power_v2). Each point is the rms over one time bucket (square root of the "
-                "mean power). The noise in those 5 bins is included, so a mode that is not "
-                "there reads as the noise level. The line stops where a bucket has no data. "
-                "Filtered by the Mode variable. If every mode rises at the same moment, look "
-                "at 'SQUID readout (inferred)': a jump in the readout makes the line powers "
-                "of its chunk read high. If one mode falls to the noise level, its line may "
-                "have left the search window: compare 'Detected lines' with 'Mode settings' "
-                f"on dashboard {DASHBOARDS['signal'][1]}."
-            ),
-            query=f"""
-                SELECT
-                    $__timeGroup(m.t, $__interval, NULL) AS "time",
-                    {MODE_SERIES} AS metric,
-                    sqrt(avg(m.line_power_v2)) AS amplitude
-                FROM modes m
-                JOIN files f USING (path)
-                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
-                GROUP BY 1, 2
-                ORDER BY 1, 2
-            """,
-        ),
+        mode_amplitude(w=12),
         timeseries(
             "Force noise on each mode (aN/\u221aHz)",
             w=12,
@@ -2711,7 +2832,7 @@ def modes() -> Dashboard:
                 "100 E_eq for tau = 20000 s. With feedback "
                 "cooling it is not the force of the surroundings: the feedback's force and "
                 "damping are in the steps. No line: the mode has no calibration, or its line "
-                "stood less than 15 dB above the noise, where a step cannot be told from noise."
+                f"stood less than {LINE_SNR_DB:g} dB above the noise, where a step cannot be told from noise."
             ),
             query=f"""
                 SELECT
@@ -2721,7 +2842,7 @@ def modes() -> Dashboard:
                                                 / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0)) AS force_noise
                 FROM mode_temperature m
                 JOIN files f USING (path)
-                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
                 GROUP BY 1, 2
                 ORDER BY 1, 2
             """,
@@ -2729,31 +2850,7 @@ def modes() -> Dashboard:
     )
     d.row(
         8,
-        timeseries(
-            "Mass-spring bands (rms in each band, volts)",
-            w=8,
-            unit="volt",
-            style="line",
-            log_y=True,
-            color={"mode": "palette-classic"},
-            min_interval=MIN_BUCKET,
-            description=(
-                "How strongly the springs of the vibration isolation move, as the SQUID "
-                "signal shows it: for each low-frequency band, the rms of the signal in that "
-                "band, the square root of its power in the spectrum of each chunk (table "
-                "band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, "
-                "where such springs resonate). Each point is the rms over one time bucket. "
-                "The lines of a pulse-tube cooler and the tracked modes of the sample are "
-                f"left out of the bands; '{PULSE_TUBE_SERIES}' is the rms of the cooler's "
-                "lines alone, shown only when the worker measures them "
-                "(metrics.pulse_tube_hz). Log scale: one decade is a factor 10 in "
-                "amplitude. A band that rises means more shaking in its frequency range, "
-                "for example from the cooler, pumps or other machines, or people nearby; "
-                "compare with the mode amplitudes above. If every band drops far at once, the "
-                "readout may have stopped measuring: see 'SQUID readout (inferred)'."
-            ),
-            query=band_sql("sqrt(avg(x.power_v2))", "rms"),
-        ),
+        mass_spring_bands(w=8),
         table(
             "Modes over the time range",
             w=16,
@@ -2803,7 +2900,7 @@ def modes() -> Dashboard:
                         s.source AS "set by"
                     FROM mode_temperature m
                     JOIN files f USING (path)
-                    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{where}
+                    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
                     GROUP BY f.levitation, m.mode, s.f0_hz, s.source
                 ) per_mode
                 ORDER BY f0_hz NULLS LAST, name
@@ -2821,6 +2918,299 @@ def modes() -> Dashboard:
                                       ("Detection (pm/\u221aHz)", 165))),
                 override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
                 override("set by", {"custom.width": 75}),
+            ],
+        ),
+    )
+    return d
+
+
+# =============================================================================
+# Dashboard 6: precalibration (the wall display before a calibration)
+# =============================================================================
+
+# The spectrum of NEWEST_FILE from 0 Hz up to `top`, as CTE `drawn`. The
+# median comes first, so that it is drawn behind the file. Zeros are dropped
+# because a log axis cannot show them.
+NEWEST_SPECTRUM = file_spectrum(NEWEST_FILE) + ",\n" + sql(f"""
+    top AS (
+        SELECT coalesce(ceil({SPECTRUM_HEADROOM} * max(s.f0_hz) / {SPECTRUM_STEP_HZ}) * {SPECTRUM_STEP_HZ},
+                        {SPECTRUM_TOP_HZ}) AS f_hz
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation
+        WHERE f.path IN ({NEWEST_FILE.paths})
+    ),
+    drawn AS (
+        SELECT
+            sel.freq_hz,
+            sqrt(nullif(med.psd, 0)) AS "median of the time range",
+            sqrt(sel.psd) AS "newest file"
+        FROM sel
+        CROSS JOIN top
+        LEFT JOIN med USING (freq_hz)
+        WHERE sel.freq_hz > 0
+          AND sel.freq_hz <= top.f_hz
+          AND sel.psd > 0
+    )
+""")
+
+# A vertical line at the frequency setting f0 of each numbered mode: the mode
+# whose name ends in the number N (the rule of mode_colors()) is column N of
+# a second query of the spectrum panel, in the N-th of MODE_COLORS. A mode
+# gives two rows at its f0, next to each other, with the lowest and the
+# highest value drawn, and NULL in the other columns. The XY chart draws a
+# column as a line through its points; on the log y axis a NULL is outside
+# the plot and is left out (scatter.ts of Grafana 13.3), so each mode is one
+# line from the bottom to the top. One mode per number: two would be joined
+# by a diagonal.
+F0_MARKERS = [f"f0 of mode {n}" for n in range(1, len(MODE_COLORS) + 1)]
+F0_MARKER_COLUMNS = ",\n".join(f'        CASE m.n WHEN {n} THEN e.y END AS "{name}"'
+                               for n, name in enumerate(F0_MARKERS, 1))
+F0_MARKERS_SQL = NEWEST_SPECTRUM + ",\n" + sql(f"""
+    ends AS (
+        SELECT min(least("median of the time range", "newest file")) AS y
+        FROM drawn
+        UNION ALL
+        SELECT max(greatest("median of the time range", "newest file"))
+        FROM drawn
+    ),
+    marks AS (
+        SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation
+        WHERE f.path IN ({NEWEST_FILE.paths})
+          AND s.f0_hz IS NOT NULL
+          AND s.name ~ '(^|[^0-9.])[1-{len(MODE_COLORS)}]$'
+        ORDER BY n, s.name
+    )
+    SELECT
+        m.f0_hz AS freq_hz,
+{F0_MARKER_COLUMNS}
+    FROM marks m
+    CROSS JOIN ends e
+    ORDER BY m.n, m.f0_hz, e.y
+""")
+
+
+def newest_spectrum(*, w: int) -> dict:
+    """The spectrum of the newest file, with a line at the f0 of each mode."""
+    panel = xychart(
+        f"Amplitude spectrum of {NEWEST_FILE.name}",
+        w=w,
+        x="freq_hz",
+        x_unit="hertz",
+        x_label="frequency",
+        y_unit="sci",
+        y_label="V/\u221aHz",
+        log_x=False,
+        x_min=0,
+        colors={"median of the time range": VERDICT_COLORS["unknown"], "newest file": NEUTRAL},
+        description=(
+            "The amplitude spectral density (the square root of the Welch PSD) of "
+            f"{NEWEST_FILE.words}, on a log axis against a linear frequency axis from 0 Hz to "
+            f"{SPECTRUM_HEADROOM:g} times the highest frequency setting f0 of the file's "
+            f"levitation, rounded up to {SPECTRUM_STEP_HZ} Hz ({SPECTRUM_TOP_HZ} Hz while no "
+            "mode has an f0). 'median of the time range' (grey, behind) is the median, per "
+            "frequency bin, over the files of the same run and sample rate that start in the "
+            f"time range, the newest {MEDIAN_SPECTRUM_FILES} of them at most. The dashed "
+            "vertical lines stand at the f0 of the modes of the file's levitation, each in the "
+            "colour of its mode in 'Mode amplitude' (the mode whose name ends in the number N, "
+            f"1 to {len(MODE_COLORS)}, has the N-th colour; another mode has no line). The "
+            "stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about "
+            "half a percent of the frequency apart: near 100 Hz about half a hertz, the "
+            "default half width of a search window. So a line of the spectrum that stands "
+            "beside its marker means that the mode has moved by a hertz or so, as after a "
+            "new levitation, and its frequency setting needs an update: in 'Edit mode settings' "
+            f"on dashboard {DASHBOARDS['signal'][1]}, or with a new levitation ('Begin a "
+            "levitation' there). A smaller move, such as a mode leaving its search window, "
+            "shows in 'Mode frequency, deviation from median' and in the table 'Modes in "
+            "the newest hour'. A strong line without a marker is a mode that is not "
+            "tracked, or another line, such as one of a cooler."
+        ),
+        query=NEWEST_SPECTRUM + "\n" + sql("""
+            SELECT freq_hz, "median of the time range", "newest file"
+            FROM drawn
+            ORDER BY freq_hz
+        """),
+    )
+    panel["targets"].append(target(F0_MARKERS_SQL, "table", "B"))
+    # The markers stay out of the legend: their colours are those of the
+    # legend of 'Mode amplitude' beside it, and eight entries need two lines.
+    panel["fieldConfig"]["overrides"] += [
+        override(name, {"color": fixed(color), "custom.lineStyle": {"fill": "dash", "dash": [10, 10]},
+                        "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}})
+        for name, color in zip(F0_MARKERS, MODE_COLORS)]
+    return panel
+
+
+def precalibration() -> Dashboard:
+    d = Dashboard("precalibration", time_from="now-24h", refresh="1m",
+                  variables=[var_run(), var_mode()])
+
+    annotate_kicks(d)
+
+    # The second wall display, for a run whose calibration is not known yet:
+    # everything on it is in volts and hertz, from what the worker stores
+    # anyway, so that no panel stands empty. The frame is that of modes():
+    # 3 + 10 + 8 + 8 = 29 grid units, the most the screen holds.
+
+    # The strip of modes(), with the calibration where the FLAC copies are.
+    d.row(
+        3,
+        runs_shown_tile(w=4),
+        readout_timeline(w=8, legend=False),
+        newest_data_tile(w=3, text_mode="value", wide_layout=False),
+        worker_tile(w=5, wide_layout=False),
+        stat(
+            "Calibration",
+            w=4,
+            wide_layout=False,
+            no_value="no file in range",
+            description=(
+                "The modes of the levitation of the newest file that starts in the time "
+                "range, among the chosen runs (table mode_settings): 'modes', how many it "
+                "has, and 'calibrated', how many of them have a calibration. A mode "
+                "temperature needs two numbers per mode: conv_per_v, the motion per volt "
+                "(metres, or radians for a rotational mode), and modal_mass, the modal mass in "
+                "kg (for a rotational mode the moment of inertia); the temperature that the "
+                "force noise stands for needs the quality factor Q as well. Type them in "
+                f"'Edit mode settings' on dashboard {DASHBOARDS['signal'][1]}; dashboard "
+                f"{DASHBOARDS['modes'][1]} then shows the temperature and the force noise of "
+                "each calibrated mode. Everything on this page is in volts and hertz and needs "
+                "no calibration."
+            ),
+            # One row per levitation, so no row without a file in the range.
+            query="""
+                WITH newest AS (
+                    SELECT levitation
+                    FROM files
+                    WHERE $__timeFilter(t_start)
+                      AND run IN (${run:sqlstring})
+                    ORDER BY t_start DESC
+                    LIMIT 1
+                )
+                SELECT
+                    count(s.name)::float8 AS modes,
+                    count(s.name) FILTER (WHERE s.conv_per_v IS NOT NULL
+                                            AND s.modal_mass IS NOT NULL)::float8 AS calibrated
+                FROM newest
+                LEFT JOIN mode_settings s ON s.levitation = newest.levitation
+                GROUP BY newest.levitation
+            """,
+            overrides=[override("modes", {"unit": "none"}), override("calibrated", {"unit": "none"})],
+        ),
+    )
+    d.row(10, mode_amplitude(w=12), newest_spectrum(w=12))
+    d.row(
+        8,
+        timeseries(
+            "Mode frequency, deviation from median",
+            w=8,
+            unit="hertz",
+            color=BY_MODE,
+            overrides=mode_colors(),
+            style="line",
+            min_interval=MIN_BUCKET,
+            # A legend of one entry per mode and levitation takes several
+            # lines of this short panel after a new levitation.
+            legend=False,
+            description=(
+                "Peak frequency of each tracked mode minus the median of that mode over the "
+                "time range, taken per levitation: a new levitation moves every mode by a "
+                "large step, which would flatten the plot. Only chunks in which the line "
+                f"stands {LINE_SNR_DB:g} dB or more above the median of its search window "
+                "count (its SNR), so a mode that is not there does not draw the noise of its "
+                "window. Each point is the mean over one time bucket; the line stops where a "
+                "bucket has no data. No legend: the colours are those of 'Mode amplitude', "
+                "and the tooltip names each line. A mode that drifts by a good part of its "
+                "half width (the search window is f0 +- the half width) is about to leave the "
+                "window. A mode whose points stop, or that stays at f0 +- its half width, has "
+                "left it: look for its line in the spectrum and set its f0 anew in 'Edit mode "
+                f"settings' on dashboard {DASHBOARDS['signal'][1]}. Filtered by the Mode "
+                "variable."
+            ),
+            # The series is named as on the amplitude panel (MODE_SERIES); it
+            # holds the frequency setting, which belongs to one levitation.
+            query=f"""
+                WITH sel AS (
+                    SELECT m.t, f.levitation, {MODE_SERIES} AS mode, m.freq_hz
+                    FROM modes m
+                    JOIN files f USING (path)
+                    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode
+                    WHERE $__timeFilter(m.t)
+                      AND f.run IN (${{run:sqlstring}})
+                      AND m.mode IN (${{mode:sqlstring}})
+                      AND m.snr_db >= {LINE_SNR_DB:g}
+                ),
+                ref AS (
+                    SELECT
+                        levitation,
+                        mode,
+                        percentile_cont(0.5) WITHIN GROUP (ORDER BY freq_hz) AS f_median
+                    FROM sel
+                    GROUP BY levitation, mode
+                )
+                SELECT
+                    $__timeGroup(sel.t, $__interval, NULL) AS "time",
+                    sel.mode AS metric,
+                    avg(sel.freq_hz - ref.f_median) AS deviation
+                FROM sel
+                JOIN ref USING (levitation, mode)
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+            """,
+        ),
+        mass_spring_bands(w=8),
+        low_frequency_spectrum(w=8, file=NEWEST_FILE),
+    )
+    d.row(
+        8,
+        spectrogram(w=14),
+        table(
+            "Modes in the newest hour",
+            w=10,
+            description=(
+                "Per mode and levitation, over the newest hour of that levitation in "
+                "the time range: how the modes are now, and how they were at the end of an "
+                "earlier levitation. The newest levitation comes first, then the order of the "
+                "frequency settings; nothing here needs a calibration. 'mode': its frequency "
+                "setting f0 and its name. 'f': the median measured peak frequency; far from "
+                "f0, the line is near the edge of its search window or has left it. 'rms (V)': "
+                "the square root of the mean line power, as in 'Mode amplitude'. 'SNR': the "
+                "median peak over the median PSD of the search window; about 8 dB means no "
+                f"line, {LINE_SNR_DB:g} dB or more a clear one. The frequency settings are in "
+                f"'Mode settings' on dashboard {DASHBOARDS['signal'][1]}."
+            ),
+            # The newest hour of each levitation: a median over a day is
+            # mostly made of the hours before a change, and the plots show the
+            # history. The newest chunk of a levitation is found after the
+            # filter, so among the chosen runs and modes in the time range.
+            query=f"""
+                SELECT
+                    {MODE_LABEL} AS mode,
+                    m.levitation,
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS "f (Hz)",
+                    sqrt(avg(m.line_power_v2)) AS "rms (V)",
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS "SNR (dB)"
+                FROM (
+                    SELECT
+                        m.mode, m.t, m.freq_hz, m.line_power_v2, m.snr_db, f.levitation,
+                        max(m.t) OVER (PARTITION BY f.levitation) AS newest
+                    FROM modes m
+                    JOIN files f USING (path)
+                    WHERE $__timeFilter(m.t)
+                      AND f.run IN (${{run:sqlstring}})
+                      AND m.mode IN (${{mode:sqlstring}})
+                ) AS m
+                JOIN mode_settings s ON s.levitation = m.levitation AND s.name = m.mode
+                JOIN levitations l ON l.name = m.levitation
+                WHERE m.t > m.newest - interval '1 hour'
+                GROUP BY m.levitation, l.since, m.mode, s.f0_hz
+                ORDER BY l.since DESC, s.f0_hz NULLS LAST, m.mode
+            """,
+            overrides=[
+                override("f (Hz)", {"decimals": 4, "custom.width": 95}),
+                override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 95}),
+                override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
             ],
         ),
     )
@@ -3139,7 +3529,7 @@ def alert_rules() -> dict:
 def outputs() -> dict[Path, bytes]:
     """Every generated file: path -> exact bytes."""
     documents = {DASHBOARD_DIR / f"{d.key}.json": d.json()
-                 for d in (overview(), signal(), timeline(), storage(), modes())}
+                 for d in (overview(), signal(), timeline(), storage(), modes(), precalibration())}
     documents[ALERTING_DIR / "rules.json"] = alert_rules()
     # ASCII only and a fixed layout, so the output is the same on every machine.
     return {path: (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("ascii")

@@ -851,6 +851,8 @@ in
           `poldq-modes` is made for it: mode amplitude and temperature, the
           inferred state of the SQUID readout, and whether data still come
           in, on one screen of 1920 x 1200 without scrolling.
+          `poldq-precalibration` is the same for a run without calibration,
+          in volts and hertz, with the spectrum and the modes marked on it.
         '';
       };
     };

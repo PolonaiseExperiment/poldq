@@ -61,6 +61,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Pre-calibration",
+      "url": "/d/poldq-precalibration",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
     }
   ],
   "templating": {
