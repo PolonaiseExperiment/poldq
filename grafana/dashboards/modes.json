@@ -656,7 +656,7 @@
     {
       "id": 6,
       "gridPos": {
-        "h": 11,
+        "h": 10,
         "w": 24,
         "x": 0,
         "y": 3
@@ -724,7 +724,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 14
+        "y": 13
       },
       "type": "timeseries",
       "title": "Mode amplitude (rms of the line, volts)",
@@ -789,7 +789,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 14
+        "y": 13
       },
       "type": "timeseries",
       "title": "Force noise on each mode (aN/\u221aHz)",
@@ -854,7 +854,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 22
+        "y": 21
       },
       "type": "timeseries",
       "title": "Mass-spring bands (rms in each band, volts)",
@@ -919,7 +919,7 @@
         "h": 8,
         "w": 16,
         "x": 8,
-        "y": 22
+        "y": 21
       },
       "type": "table",
       "title": "Modes over the time range",

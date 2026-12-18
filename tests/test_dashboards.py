@@ -1662,15 +1662,16 @@ def test_the_lock_is_always_said_to_be_inferred():
 
 def test_the_wall_fits_its_screen():
     """Dashboard modes is the wall display: a monitor of 1920 x 1200 in kiosk
-    mode, read from a few metres, without scrolling. The rows add up to 30
-    grid units (see modes() in build.py), each as wide as the screen."""
+    mode, read from a few metres, without scrolling. The rows add up to 29
+    grid units, under the row of the time picker (see modes() in build.py),
+    each as wide as the screen."""
     panels = DASHBOARDS["modes"]["panels"]
     rows_ = {}
     for panel in panels:
         grid = panel["gridPos"]
         rows_.setdefault((grid["y"], grid["h"]), []).append(grid["w"])
-    assert [h for _y, h in sorted(rows_)] == [3, 11, 8, 8]
-    assert max(p["gridPos"]["y"] + p["gridPos"]["h"] for p in panels) == 30
+    assert [h for _y, h in sorted(rows_)] == [3, 10, 8, 8]
+    assert max(p["gridPos"]["y"] + p["gridPos"]["h"] for p in panels) == 29
     assert all(sum(widths) == 24 for widths in rows_.values())
     # The plots it is for keep their titles (the VM test reads them on the
     # screen), and the run shown is on the screen.

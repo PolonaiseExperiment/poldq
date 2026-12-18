@@ -2471,10 +2471,11 @@ def modes() -> Dashboard:
 
     # The wall display: a monitor of 1920 x 1200 shows this dashboard in
     # kiosk mode to people a few metres away, without scrolling. The rows
-    # add up to 30 grid units of 38 px (3 + 11 + 8 + 8): what the screen holds
-    # with Grafana's row of controls hidden, as the NixOS module's wall display
-    # does (with that row, 29). The table at the bottom has room for a header
-    # and six modes (rows of 36 px).
+    # add up to 29 grid units of 38 px (3 + 10 + 8 + 8): what the screen holds
+    # under Grafana's row of controls, of which the NixOS module's wall
+    # display keeps the time picker (a 30th unit pushes the bottom out of
+    # view). The table at the bottom has room for a header and six modes
+    # (rows of 36 px).
     #
     # Temperature first: it is what the page is for.
     #
@@ -2588,7 +2589,7 @@ def modes() -> Dashboard:
         ),
     )
     d.row(
-        11,
+        10,
         timeseries(
             "Mode temperature (equipartition, kelvin)",
             w=24,

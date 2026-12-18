@@ -1081,6 +1081,11 @@ pkgs.testers.runNixOSTest {
         wall.wait_until_succeeds("pgrep -u poldq-kiosk firefox", timeout=300)
         # Panel titles of the modes dashboard, read off the monitor.
         wall.wait_for_text("Mode amplitude|Mode temperature|Runs shown", timeout=600)
+        # The time picker is on the screen, with the dashboard's own range;
+        # its variables and links are not.
+        wall.wait_for_text("Last 24 hours", timeout=600)
+        wall.succeed("pgrep -u poldq-kiosk -f 'firefox.*hideVariables=true.*hideLinks=true'")
+        wall.fail("pgrep -u poldq-kiosk -f 'firefox.*hideTimePicker'")
         wall.screenshot("wall")
         # A timer takes one every minute.
         wall.wait_for_file(KIOSK_PICTURE, timeout=300)

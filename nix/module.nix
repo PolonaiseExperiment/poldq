@@ -391,10 +391,11 @@ let
   # ?kiosk hides Grafana's menus but not the row of the dashboard's own
   # controls (time picker, variables, links). Grafana 13 reads these URL
   # keys to hide them one by one (DashboardControls of its Scenes code).
-  # Nobody uses the controls on a screen without a keyboard, and their row
-  # takes about 40 pixels that the panels can use. The time range and the
-  # automatic refresh saved in the dashboard still apply.
-  kioskUrl = "${grafanaUrl}/d/${cfg.kiosk.dashboard}?kiosk&_dash.hideTimePicker=true&_dash.hideVariables=true&_dash.hideLinks=true&_dash.hideDashboardControls=true";
+  # The time picker stays: with a mouse at the monitor, anyone can set the
+  # time range, and see which one the screen shows. Its row takes about 40
+  # pixels. The screen starts with the time range and the automatic refresh
+  # saved in the dashboard.
+  kioskUrl = "${grafanaUrl}/d/${cfg.kiosk.dashboard}?kiosk&_dash.hideVariables=true&_dash.hideLinks=true";
 
   # Firefox for a screen nobody types on: nothing that asks a question,
   # nothing that waits for the internet, and no "restore the last session?"
@@ -819,6 +820,11 @@ in
           mode in the Wayland compositor cage, on the first virtual
           terminal, as user `poldq-kiosk`. There is no login screen on the
           monitor; Ctrl+Alt+F2 leads to a text console.
+
+          The dashboard's time picker stays on the screen, at the top
+          right: a mouse at the monitor sets the time range. A range set
+          there stays until someone sets another, or until the display
+          starts again.
 
           Every minute a picture of exactly what the monitor shows is
           written to `/var/lib/poldq-kiosk/screen.png`, readable by every
