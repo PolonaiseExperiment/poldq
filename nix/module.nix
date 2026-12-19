@@ -396,11 +396,14 @@ let
   # ?kiosk hides Grafana's menus but not the row of the dashboard's own
   # controls (time picker, variables, links). Grafana 13 reads these URL
   # keys to hide them one by one (DashboardControls of its Scenes code).
-  # The time picker stays: with a mouse at the monitor, anyone can set the
-  # time range, and see which one the screen shows. Its row takes about 40
-  # pixels. The screen starts with the time range and the automatic refresh
-  # saved in the dashboard.
-  kioskUrl = "${grafanaUrl}/d/${cfg.kiosk.dashboard}?kiosk&_dash.hideVariables=true&_dash.hideLinks=true";
+  # The time picker and the variables stay: with a mouse at the monitor,
+  # anyone can set the time range, the runs and modes shown and, on the
+  # pre-calibration wall, the frequency window of its spectra, and see what
+  # the screen shows. The variables (and the switch of the Kicks markers)
+  # stand left of the time picker, in its row of about 40 pixels. The screen
+  # starts with the time range, the automatic refresh and the values saved
+  # in the dashboard.
+  kioskUrl = "${grafanaUrl}/d/${cfg.kiosk.dashboard}?kiosk&_dash.hideLinks=true";
 
   # Firefox for a screen nobody types on: nothing that asks a question,
   # nothing that waits for the internet, and no "restore the last session?"
@@ -829,9 +832,11 @@ in
           terminal, as user `poldq-kiosk`. There is no login screen on the
           monitor; Ctrl+Alt+F2 leads to a text console.
 
-          The dashboard's time picker stays on the screen, at the top
-          right: a mouse at the monitor sets the time range. A range set
-          there stays until someone sets another, or until the display
+          The dashboard's time picker and its variables stay on the
+          screen, in one row at the top: a mouse at the monitor sets the
+          time range, the runs and modes shown and, on the pre-calibration
+          dashboard, the frequency window of its spectra. What is set
+          there stays until someone sets it again, or until the display
           starts again.
 
           Every minute a picture of exactly what the monitor shows is

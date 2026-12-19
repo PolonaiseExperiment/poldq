@@ -620,10 +620,17 @@ def heatmap(title: str, query: str, *, w: int, description: str,
 
 def xychart(title: str, query: str, *, w: int, description: str, x: str,
             x_unit: str, x_label: str, y_unit: str, y_label: str,
-            colors: dict[str, str], log_x: bool = True, x_min: float | None = None) -> dict:
+            colors: dict[str, str], log_x: bool = True) -> dict:
     """Lines of y against x, y on a log axis. Table query, one row per point;
     column `x` is the x axis, every other numeric column is one line.
-    `colors` gives the colour of each y column."""
+    `colors` gives the colour of each y column.
+
+    No axis has a fixed end: each fits the rows the query returns, so the
+    frequency window (WINDOW_SQL) narrows the x axis. A log axis ends at whole
+    powers of ten (rangeLog of uPlot 1.6.32, as Grafana's UPlotScaleBuilder
+    calls it). A linear axis of values >= 0 still starts at 0 when its
+    lowest value lies closer to 0 than about a tenth of the range (the soft
+    minimum 0 of UPlotScaleBuilder, and rangeNum of uPlot)."""
     defaults = {
         "unit": y_unit,  # the y columns share one axis because they share a unit
         "custom": {
@@ -634,8 +641,7 @@ def xychart(title: str, query: str, *, w: int, description: str, x: str,
         },
     }
     overrides = [override(x, {"unit": x_unit, "custom.axisLabel": x_label, **(
-        {} if log_x else {"custom.scaleDistribution": {"type": "linear"}}), **(
-        {} if x_min is None else {"min": x_min})})]
+        {} if log_x else {"custom.scaleDistribution": {"type": "linear"}})})]
     overrides += [override(column, {"color": fixed(color)}) for column, color in colors.items()]
     options = {
         "mapping": "auto",
@@ -1023,6 +1029,24 @@ def var_file() -> dict:
             ORDER BY f.t_start DESC
         """,
     )
+
+
+def text_box(name: str, label: str) -> dict:
+    """A box to type in (a text-box variable), empty by default; the URL
+    sets it too (var-fmin=15). In SQL it is written ${name:sqlstring}:
+    Grafana sends what is typed as one quoted string with ' doubled, and an
+    empty box as '' (TextBoxVariable and sqlStringFormatter of
+    @grafana/scenes 9.1.1, which Grafana 13.3.2 uses). Grafana takes the
+    value from "query" when "current" is empty. "query" must be a string:
+    without it the value is missing, the variable becomes nothing at all
+    and the SQL breaks."""
+    return {"name": name, "label": label, "type": "textbox", "query": "",
+            "current": {"text": "", "value": ""}, "hide": 0}
+
+
+def var_window() -> list[dict]:
+    """The two boxes of the frequency window, see WINDOW_SQL."""
+    return [text_box("fmin", "f min (Hz)"), text_box("fmax", "f max (Hz)")]
 
 
 class Dashboard:
@@ -1751,6 +1775,86 @@ CHUNK_SQL = """
 """
 
 
+# --- the frequency window --------------------------------------------------------
+# Two boxes at the top of the page, "f min (Hz)" and "f max (Hz)"
+# (var_window()), set a frequency window: the spectrogram and the spectra
+# show only what lies in it, and their axes fit what is left (a log axis
+# to whole powers of ten, see xychart()).
+#
+# What is typed is never cast as it is: a regular expression first takes
+# out a plain number, at most 9 digits on each side of one decimal point
+# or comma, with blanks around it. Anything else, an empty box too, leaves
+# that end as it is, so nothing typed makes PostgreSQL fail. Grafana can:
+# its data source expands a macro such as $__timeFrom() even inside quotes,
+# so a box that holds one makes these panels show an error until it is
+# emptied. SQL cannot stop that; no number holds a $.
+BOX_NUMBER = r"^\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\s*$"
+# CTEs `asked` and `shown` of each panel that follows the boxes. `asked`
+# holds two windows: the one the boxes ask for, its ends swapped if they
+# are in the wrong order and the panel's own ends (0 Hz and `upper`, see
+# frequency_window()) where a box holds no number; and as a fallback the
+# one of empty boxes. A typed end reaches one part in a million further
+# out, so that it keeps the point it names: a frequency is stored as real,
+# and 16.1 as 16.1000004. `shown` is the first window that the rows of
+# `items` reach into: a window with nothing in it is ignored, and the
+# panel shows what it shows with empty boxes. The panel then keeps what
+# overlaps `shown` (in_window()).
+WINDOW_SQL = """
+    asked AS (
+        SELECT
+            fallback,
+            coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,
+            coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, {upper}) AS hi
+        FROM (
+            SELECT
+                false AS fallback,
+                {fmin} AS a,
+                {fmax} AS b
+            UNION ALL
+            SELECT true, NULL, NULL
+        ) AS typed
+    ),
+    shown AS (
+        SELECT lo, hi
+        FROM asked
+        WHERE fallback
+           OR EXISTS (SELECT 1 FROM {items} WHERE {inside})
+        ORDER BY fallback
+        LIMIT 1
+    )
+"""
+
+
+def box(name: str) -> str:
+    """SQL: the number in the box of variable `name` as float8, or NULL."""
+    return f"replace((regexp_match(${{{name}:sqlstring}}, '{BOX_NUMBER}'))[1], ',', '.')::float8"
+
+
+def in_window(low: str, high: str | None = None, window: str = "shown") -> str:
+    """SQL: what reaches from `low` to `high`, or a point at `low`, overlaps `window`."""
+    return f"{low} <= {window}.hi AND {high or low} >= {window}.lo"
+
+
+def frequency_window(items: str, low: str, high: str | None = None, *, top: str | None = None) -> str:
+    """WINDOW_SQL for a panel that shows the rows of table or CTE `items`,
+    each from column `low` to column `high` (a point at `low` without it),
+    from 0 Hz up, or up to `top`, when both boxes are empty. With f max
+    empty, an f min at or above `top` shows all from there up."""
+    upper = "'infinity'" if top is None else f"CASE WHEN a >= {top} THEN 'infinity' ELSE {top} END"
+    return sql(WINDOW_SQL.format(fmin=box("fmin"), fmax=box("fmax"), upper=upper, items=items,
+                                 inside=in_window(f"{items}.{low}", f"{items}.{high or low}", "asked")))
+
+
+def window_words(*, bands: bool = False) -> str:
+    """What the boxes do, in the description of each panel that follows them."""
+    shown = ("the bands that reach into the window. The bands are wide, so a narrow window shows few rows"
+             if bands else "what lies in the window, and its axes fit that (a log axis to whole powers of ten)")
+    return ("The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a "
+            f"number of hertz, such as 15 or 12,5. This panel then shows only {shown}. A box that is empty, "
+            "or holds anything but such a number, leaves its end as it is, and a window with nothing in it "
+            "is ignored.")
+
+
 # The spectra and the spectrogram are on the pre-calibration wall too. A
 # spectrum shows one file, picked in one of two ways.
 class FileChoice(NamedTuple):
@@ -1781,6 +1885,8 @@ NEWEST_FILE = FileChoice(
 
 # The CTEs of a whole-file spectrum, from WITH to `med`: `sel` is the
 # spectrum of the file (freq_hz, psd), `med` the median of the time range.
+# Zeros are dropped from `sel` because a log axis cannot show them, so `sel`
+# is what can be drawn: the rows of the frequency window (WINDOW_SQL).
 # The median is over files that start in the time range, and over no more
 # than MEDIAN_SPECTRUM_FILES of them: every point of every one of these
 # spectra is read and sorted, so without the limit the cost grows with the
@@ -1802,6 +1908,8 @@ FILE_SPECTRUM_SQL = """
         SELECT freq_hz, psd
         FROM spectra_long
         WHERE path IN ({paths})
+          AND freq_hz > 0
+          AND psd > 0
     ),
     newest AS (
         SELECT f.path
@@ -1827,6 +1935,8 @@ def file_spectrum(file: FileChoice) -> str:
     return sql(FILE_SPECTRUM_SQL.format(paths=file.paths, files=MEDIAN_SPECTRUM_FILES))
 
 
+# The CTEs of a low-frequency spectrum: `sel` holds the points of the file
+# from 0.2 Hz up, `med` the median of the newest 100 files.
 LOW_SPECTRUM_SQL = """
     WITH chosen AS (
         SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd
@@ -1848,16 +1958,13 @@ LOW_SPECTRUM_SQL = """
         FROM newest n
         CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)
         GROUP BY u.i
+    ),
+    sel AS (
+        SELECT u.i, (u.i - 1) * c.df_hz AS freq_hz, u.psd
+        FROM chosen c
+        CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)
+        WHERE (u.i - 1) * c.df_hz >= 0.2
     )
-    SELECT
-        (u.i - 1) * c.df_hz AS freq_hz,
-        sqrt(nullif(u.psd, 0)) AS "this file",
-        sqrt(nullif(med.psd, 0)) AS "run median"
-    FROM chosen c
-    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)
-    LEFT JOIN med USING (i)
-    WHERE (u.i - 1) * c.df_hz >= 0.2
-    ORDER BY u.i
 """
 
 
@@ -1879,9 +1986,20 @@ def low_frequency_spectrum(*, w: int, file: FileChoice) -> dict:
             "every multiple of it) stand side by side. 'run median' is the median over "
             "the newest 100 files of the same run and sample rate that start in the time "
             "range. A spring line well above the median means that this spring is moving "
-            "more than usual; its motion can reach the modes above it."
+            "more than usual; its motion can reach the modes above it. " + window_words()
         ),
-        query=LOW_SPECTRUM_SQL.format(paths=file.paths),
+        query=sql(LOW_SPECTRUM_SQL.format(paths=file.paths)) + ",\n" + frequency_window("sel", "freq_hz") + "\n"
+        + sql(f"""
+            SELECT
+                sel.freq_hz,
+                sqrt(nullif(sel.psd, 0)) AS "this file",
+                sqrt(nullif(med.psd, 0)) AS "run median"
+            FROM sel
+            CROSS JOIN shown
+            LEFT JOIN med USING (i)
+            WHERE {in_window("sel.freq_hz")}
+            ORDER BY sel.i
+        """),
     )
 
 
@@ -1896,7 +2014,7 @@ def spectrogram(*, w: int) -> dict:
             "PSD in dB (10 log10 V^2/Hz) per frequency band and time bucket, averaged over "
             "the chunks in the bucket. The bands are log-spaced; each label is the lower "
             "edge of its band. Empty stretches are times without data. The last bucket, "
-            "the one the end of the time range falls into, is not drawn."
+            "the one the end of the time range falls into, is not drawn. " + window_words(bands=True)
         ),
         # "time" is the END of the bucket (Grafana draws a cell to the left
         # of its time). metric is the band's lower edge; Grafana sorts the
@@ -1904,24 +2022,27 @@ def spectrogram(*, w: int) -> dict:
         # time range a row, which is what fixes the cell width at one
         # bucket; it also drops every row later than the end of the range,
         # so the bucket that ends after it. Rows: buckets x bands, see
-        # SPECTROGRAM_BUCKETS.
-        query="""
+        # SPECTROGRAM_BUCKETS. A band is shown when it overlaps the
+        # frequency window, so a window inside one band shows that band.
+        query="WITH " + frequency_window("spectrogram_bands", "f_lo", "f_hi") + "\n" + sql(f"""
             SELECT
                 $__timeGroup(t, $__interval, NULL) + $__interval_ms / 1000.0 AS "time",
                 f_lo::text AS metric,
                 avg(psd_db) AS psd_db
             FROM spectrogram_long
+            CROSS JOIN shown
             WHERE $__timeFilter(t)
-              AND run IN (${run:sqlstring})
+              AND run IN (${{run:sqlstring}})
+              AND {in_window("f_lo", "f_hi")}
             GROUP BY 1, 2
             ORDER BY 1
-        """,
+        """),
     )
 
 
 def signal() -> Dashboard:
     d = Dashboard("signal", time_from="now-24h", refresh="5m",
-                  variables=[var_run(), var_mode(), var_file()])
+                  variables=[var_run(), var_mode(), var_file(), *var_window()])
 
     d.row(
         7,
@@ -2305,18 +2426,17 @@ def signal() -> Dashboard:
                 "The amplitude spectral density (the square root of the Welch PSD) of the file "
                 "chosen with the File variable, on log-log axes. 'run median' is the median, per frequency bin, over the files of the "
                 "same run and sample rate that start in the time range, and over the newest "
-                f"{MEDIAN_SPECTRUM_FILES} of them if there are more."
+                f"{MEDIAN_SPECTRUM_FILES} of them if there are more. " + window_words()
             ),
-            # Zeros are dropped because a log axis cannot show them.
-            query=file_spectrum(FILE_VARIABLE) + "\n" + sql("""
+            query=file_spectrum(FILE_VARIABLE) + ",\n" + frequency_window("sel", "freq_hz") + "\n" + sql(f"""
                 SELECT
                     sel.freq_hz,
                     sqrt(sel.psd) AS "this file",
                     sqrt(nullif(med.psd, 0)) AS "run median"
                 FROM sel
+                CROSS JOIN shown
                 LEFT JOIN med USING (freq_hz)
-                WHERE sel.freq_hz > 0
-                  AND sel.psd > 0
+                WHERE {in_window("sel.freq_hz")}
                 ORDER BY sel.freq_hz
             """),
         ),
@@ -3022,9 +3142,9 @@ def modes() -> Dashboard:
     # kiosk mode to people a few metres away, without scrolling. The rows
     # add up to 29 grid units of 38 px (3 + 10 + 8 + 8): what the screen holds
     # under Grafana's row of controls, of which the NixOS module's wall
-    # display keeps the time picker (a 30th unit pushes the bottom out of
-    # view). The table at the bottom has room for a header and six modes
-    # (rows of 36 px).
+    # display keeps the time picker and the variables, side by side (a 30th
+    # unit pushes the bottom out of view). The table at the bottom has room
+    # for a header and six modes (rows of 36 px).
     #
     # Temperature first: it is what the page is for.
 
@@ -3425,9 +3545,11 @@ def q_description(scope: str) -> str:
 # Dashboard 6: precalibration (the wall display before a calibration)
 # =============================================================================
 
-# The spectrum of NEWEST_FILE from 0 Hz up to `top`, as CTE `drawn`. The
-# median comes first, so that it is drawn behind the file. Zeros are dropped
-# because a log axis cannot show them.
+# The spectrum of NEWEST_FILE from 0 Hz up to `top`, as CTE `drawn`. In a
+# frequency window f min takes the place of 0 Hz and f max that of `top`,
+# so a window can reach above `top`; so does f min alone at or above `top`,
+# up to the end of the spectrum. The median comes first, so that it is
+# drawn behind the file.
 NEWEST_SPECTRUM = file_spectrum(NEWEST_FILE) + ",\n" + sql(f"""
     top AS (
         SELECT coalesce(ceil({SPECTRUM_HEADROOM} * max(s.f0_hz) / {SPECTRUM_STEP_HZ}) * {SPECTRUM_STEP_HZ},
@@ -3435,18 +3557,17 @@ NEWEST_SPECTRUM = file_spectrum(NEWEST_FILE) + ",\n" + sql(f"""
         FROM files f
         JOIN mode_settings s ON s.levitation = f.levitation
         WHERE f.path IN ({NEWEST_FILE.paths})
-    ),
+    )
+""") + ",\n" + frequency_window("sel", "freq_hz", top="(SELECT f_hz FROM top)") + ",\n" + sql(f"""
     drawn AS (
         SELECT
             sel.freq_hz,
             sqrt(nullif(med.psd, 0)) AS "median of the time range",
             sqrt(sel.psd) AS "newest file"
         FROM sel
-        CROSS JOIN top
+        CROSS JOIN shown
         LEFT JOIN med USING (freq_hz)
-        WHERE sel.freq_hz > 0
-          AND sel.freq_hz <= top.f_hz
-          AND sel.psd > 0
+        WHERE {in_window("sel.freq_hz")}
     )
 """)
 
@@ -3458,7 +3579,8 @@ NEWEST_SPECTRUM = file_spectrum(NEWEST_FILE) + ",\n" + sql(f"""
 # column as a line through its points; on the log y axis a NULL is outside
 # the plot and is left out (scatter.ts of Grafana 13.3), so each mode is one
 # line from the bottom to the top. One mode per number: two would be joined
-# by a diagonal.
+# by a diagonal. Only a mode whose f0 lies in the range drawn has a line: one
+# outside would stretch the frequency axis.
 F0_MARKERS = [f"f0 of mode {n}" for n in range(1, len(MODE_COLORS) + 1)]
 F0_MARKER_COLUMNS = ",\n".join(f'        CASE m.n WHEN {n} THEN e.y END AS "{name}"'
                                for n, name in enumerate(F0_MARKERS, 1))
@@ -3474,8 +3596,9 @@ F0_MARKERS_SQL = NEWEST_SPECTRUM + ",\n" + sql(f"""
         SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n
         FROM files f
         JOIN mode_settings s ON s.levitation = f.levitation
+        CROSS JOIN shown
         WHERE f.path IN ({NEWEST_FILE.paths})
-          AND s.f0_hz IS NOT NULL
+          AND {in_window("s.f0_hz")}
           AND s.name ~ '(^|[^0-9.])[1-{len(MODE_COLORS)}]$'
         ORDER BY n, s.name
     )
@@ -3499,17 +3622,19 @@ def newest_spectrum(*, w: int) -> dict:
         y_unit="sci",
         y_label="V/\u221aHz",
         log_x=False,
-        x_min=0,
         colors={"median of the time range": VERDICT_COLORS["unknown"], "newest file": NEUTRAL},
         description=(
             "The amplitude spectral density (the square root of the Welch PSD) of "
             f"{NEWEST_FILE.words}, on a log axis against a linear frequency axis from 0 Hz to "
             f"{SPECTRUM_HEADROOM:g} times the highest frequency setting f0 of the file's "
             f"levitation, rounded up to {SPECTRUM_STEP_HZ} Hz ({SPECTRUM_TOP_HZ} Hz while no "
-            "mode has an f0). 'median of the time range' (grey, behind) is the median, per "
+            "mode has an f0). In a frequency window f min takes the place of 0 Hz and f max that of "
+            "the upper end; with f max empty, an f min at or above the upper end shows all from there up. "
+            "'median of the time range' (grey, behind) is the median, per "
             "frequency bin, over the files of the same run and sample rate that start in the "
             f"time range, the newest {MEDIAN_SPECTRUM_FILES} of them at most. The dashed "
-            "vertical lines stand at the f0 of the modes of the file's levitation, each in the "
+            "vertical lines stand at the f0 of the modes of the file's levitation that lie in the "
+            "range drawn, each in the "
             "colour of its mode in 'Mode amplitude' (the mode whose name ends in the number N, "
             f"1 to {len(MODE_COLORS)}, has the N-th colour; another mode has no line). The "
             "stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about "
@@ -3521,7 +3646,7 @@ def newest_spectrum(*, w: int) -> dict:
             "levitation' there). A smaller move, such as a mode leaving its search window, "
             "shows in 'Mode frequency, deviation from median' and in the table 'Modes in "
             "the newest hour'. A strong line without a marker is a mode that is not "
-            "tracked, or another line, such as one of a cooler."
+            "tracked, or another line, such as one of a cooler. " + window_words()
         ),
         query=NEWEST_SPECTRUM + "\n" + sql("""
             SELECT freq_hz, "median of the time range", "newest file"
@@ -3541,7 +3666,7 @@ def newest_spectrum(*, w: int) -> dict:
 
 def precalibration() -> Dashboard:
     d = Dashboard("precalibration", time_from="now-24h", refresh="1m",
-                  variables=[var_run(), var_mode()])
+                  variables=[var_run(), var_mode(), *var_window()])
 
     annotate_kicks(d)
 

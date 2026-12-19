@@ -81,6 +81,10 @@ NOT_RUN_FILTERED = {("overview", "Worker"), ("overview", "Worker status"),
                     *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Template variables: name -> multi-value.
 VARIABLES_WANTED = {"run": True, "mode": True, "file": False}
+# The boxes of the frequency window (text-box variables) and the dashboards
+# that have them.
+WINDOW_BOXES = ["fmin", "fmax"]
+WINDOWED = {"signal", "precalibration"}
 # Grafana reads at most this many rows from one SQL query (row_limit in the
 # [dataproxy] section of its configuration; 1,000,000 unless someone changed it).
 GRAFANA_ROW_LIMIT = 1_000_000
@@ -324,7 +328,8 @@ def test_everything_but_the_form_reads_through_the_read_only_datasource():
             assert query["datasource"] == wanted, f"{name}/{panel['title']}"
     for name, dash in DASHBOARDS.items():
         for variable in dash["templating"]["list"]:
-            assert variable["datasource"] == wanted, f"{name}/${variable['name']}"
+            if variable["type"] == "query":
+                assert variable["datasource"] == wanted, f"{name}/${variable['name']}"
     for rule in ALERT_RULES:
         assert rule["data"][0]["datasourceUid"] == uid, rule["uid"]
         assert rule["data"][0]["model"]["datasource"] == wanted, rule["uid"]
@@ -336,11 +341,15 @@ def test_variables():
     for name, dash in DASHBOARDS.items():
         variables = {v["name"]: v for v in dash["templating"]["list"]}
         assert "run" in variables, f"{name} has no run variable"
+        boxes = [v["name"] for v in variables.values() if v["type"] == "textbox"]
+        assert boxes == (WINDOW_BOXES if name in WINDOWED else []), name
         for var_name, variable in variables.items():
+            if var_name in boxes:
+                continue
             assert var_name in multi, f"{name}: variable {var_name} is not in VARIABLES_WANTED"
             assert variable["multi"] is multi[var_name], f"{name}/${var_name}"
             assert variable["type"] == "query" and variable["query"]["rawSql"]
-        used |= set(variables)
+        used |= set(variables) - set(boxes)
         # A query may only use variables its own dashboard defines.
         for query in sqlcheck.find_queries(DASHBOARD_DIR / f"{name}.json"):
             for ref in re.findall(r"\$\{(\w+):sqlstring\}", query.raw):
@@ -920,9 +929,10 @@ def test_bad_file_alert_window_outlasts_the_workers_retry():
 # rewritten with syntax SQLite does not have, its test skips itself: check
 # that query on a real database then.
 
-# (dashboard, variable name, is multi-value, SQL)
+# (dashboard, variable name, is multi-value, SQL), the boxes of the
+# frequency window left out
 VARIABLES = [(name, v["name"], v["multi"], v["query"]["rawSql"])
-             for name, dash in DASHBOARDS.items() for v in dash["templating"]["list"]]
+             for name, dash in DASHBOARDS.items() for v in dash["templating"]["list"] if v["type"] == "query"]
 NOW = datetime(2026, 11, 26, 15, 0, tzinfo=timezone.utc)
 DAY = ("2026-11-25T15:00:00Z", "2026-11-26T15:00:00Z")  # "last 24 hours" at NOW
 HOUR = 3600.0
@@ -963,8 +973,10 @@ def alert_rule(uid: str) -> dict:
 def as_grafana_sends_it(raw: str, time_from: str, time_to: str, **variables: list[str]) -> str:
     """Replace the variables and time macros the way Grafana does.
 
-    ${name:sqlstring} becomes 'a','b' (an EMPTY string for no values); the
-    time macros become quoted RFC 3339 strings (macros.go of the data source).
+    ${name:sqlstring} becomes 'a','b' (an EMPTY string for no values), with
+    ' doubled and " written \\" (sqlStringFormatter of @grafana/scenes); the
+    boxes of the frequency window are empty unless given. The time macros
+    become quoted RFC 3339 strings (macros.go of the data source).
     $__timeGroup is replaced only where its interval is written out ('1d');
     its fill argument is not part of the SQL.
     """
@@ -972,8 +984,11 @@ def as_grafana_sends_it(raw: str, time_from: str, time_to: str, **variables: lis
         seconds = interval_ms(m.group(2)) // 1000
         return f"floor(extract(epoch from {m.group(1)})/{seconds})*{seconds}"
 
-    sql = re.sub(r"\$\{(\w+):sqlstring\}",
-                 lambda m: ",".join(f"'{value}'" for value in variables[m.group(1)]), raw)
+    def quoted(value: str) -> str:
+        return "'" + value.replace("'", "''").replace('"', '\\"') + "'"
+
+    variables = {box: [""] for box in WINDOW_BOXES} | variables
+    sql = re.sub(r"\$\{(\w+):sqlstring\}", lambda m: ",".join(map(quoted, variables[m.group(1)])), raw)
     sql = re.sub(r"\$__timeFilter\(([^)]*)\)", rf"\1 BETWEEN '{time_from}' AND '{time_to}'", sql)
     sql = re.sub(r"\$__timeGroup\(([\w.]+), '(\w+)'(?:, [\w.-]+)?\)", time_group, sql)
     return sql.replace("$__timeFrom()", f"'{time_from}'").replace("$__timeTo()", f"'{time_to}'")
@@ -1141,7 +1156,8 @@ def test_variables_are_queried_again_on_every_refresh():
     would stay, and a new run would not be shown, until someone reloads the page."""
     for name, dash in DASHBOARDS.items():
         for variable in dash["templating"]["list"]:
-            assert variable["refresh"] == 2, f"{name}/${variable['name']}"
+            if variable["type"] == "query":
+                assert variable["refresh"] == 2, f"{name}/${variable['name']}"
 
 
 def test_variables_offer_the_data_and_no_placeholder_once_there_is_data():
@@ -1417,6 +1433,9 @@ def spectrum_rows(con: sqlite3.Connection, file: str) -> list[tuple]:
     # SQLite has no percentile_cont; the aggregate `median` of stand_in() takes its place.
     raw, n = re.subn(r"percentile_cont\(0\.5\) WITHIN GROUP \(ORDER BY ([\w.]+)\)", r"median(\1)", raw)
     assert n == 1
+    # Nor regexp_match: the boxes of the frequency window are empty.
+    for box in WINDOW_BOXES:
+        raw = raw.replace(build.box(box), "NULL")
     return rows(con, as_grafana_sends_it(raw, *DAY, file=[file]))
 
 
@@ -1427,7 +1446,7 @@ def test_run_median_spectrum_reads_a_limited_number_of_files():
     year, on every refresh. So the median is taken over the newest files
     only, and the panel says how many."""
     raw = panel_sql("signal", "Amplitude spectrum of one file")
-    (limit,) = [int(n) for n in re.findall(r"\bLIMIT (\d+)", raw)]
+    limit = int(re.search(r"\bnewest AS \(.*?\bLIMIT (\d+)", raw, flags=re.DOTALL).group(1))
     assert limit * 1343 < 300_000
     assert f"newest {limit}" in find_panel("signal", "Amplitude spectrum of one file")["description"]
 
@@ -1738,9 +1757,9 @@ def test_the_lock_is_always_said_to_be_inferred():
 def test_the_wall_fits_its_screen(wall, plots, fifth):
     """A wall display is a monitor of 1920 x 1200 in kiosk mode, read from a
     few metres, without scrolling. The rows add up to 29 grid units, under
-    the row of the time picker (see modes() in build.py), each as wide as
-    the screen. The strip at the top is the same on both walls but for its
-    fifth tile."""
+    the row of the time picker and the variables (see modes() in build.py),
+    each as wide as the screen. The strip at the top is the same on both
+    walls but for its fifth tile."""
     panels = DASHBOARDS[wall]["panels"]
     rows_ = {}
     for panel in panels:
@@ -1876,7 +1895,7 @@ def test_the_precalibration_spectra_are_those_of_the_signal_dashboard_for_the_ne
     assert with_file_variable(low["targets"][0]["rawSql"]) == panel_sql("signal", "Low-frequency spectrum of one file")
     assert low["fieldConfig"] == find_panel("signal", "Low-frequency spectrum of one file")["fieldConfig"]
     # The amplitude spectrum and its median, up to where the wall cuts it.
-    signal_start = panel_sql("signal", "Amplitude spectrum of one file").split("\nSELECT\n")[0]
+    signal_start = panel_sql("signal", "Amplitude spectrum of one file").split(",\nasked AS (")[0]
     for query in find_panel("precalibration", "Amplitude spectrum of the newest file")["targets"]:
         assert with_file_variable(query["rawSql"]).startswith(signal_start + ",\ntop AS (")
 
@@ -2804,7 +2823,9 @@ def test_the_newest_spectrum_marks_the_modes_of_its_levitation(pg):
         assert [k for k, o in enumerate(build.mode_colors(), 1)
                 if re.search(o["matcher"]["options"][1:-1], column)] == [n]
     assert override_value("precalibration", panel["title"], "freq_hz", "custom.scaleDistribution") == {"type": "linear"}
-    assert override_value("precalibration", panel["title"], "freq_hz", "min") == 0
+    # The frequency axis has no fixed end: it fits the rows (see the frequency window below).
+    (axis,) = [o for o in panel["fieldConfig"]["overrides"] if o["matcher"]["options"] == "freq_hz"]
+    assert {"min", "max"}.isdisjoint([p["id"] for p in axis["properties"]] + list(panel["fieldConfig"]["defaults"]))
     # Another chosen run with a newer file: that file, alone in its median.
     assert drawn(spectrum, "R", "S") == [(f, 1.0, 1.0) for f in (10.0, 41.3125, 60.0, 100.0, 150.0)]
     # No f0 known: up to the top of the band of the detected lines, no markers.
@@ -2845,6 +2866,286 @@ def test_the_precalibration_wall_shows_frequencies_per_levitation_without_weak_l
     assert [(mode, levitation, f_hz) for mode, levitation, f_hz, _rms, _snr in table_] == [
         ("20.00 Hz (mode2)", "L2", 20.0), ("41.31 Hz (mode1)", "L2", 41.5), ("41.31 Hz (mode1)", "L1", 41.25)]
     assert [rms for _m, _l, _f, rms, _snr in table_] == [pytest.approx(2e-3)] * 3
+
+
+# --- the frequency window ----------------------------------------------------------------
+# The boxes 'f min (Hz)' and 'f max (Hz)' of signal and precalibration narrow
+# the spectra and the spectrogram to a frequency window (WINDOW_SQL of
+# build.py). With empty boxes each panel returns what it returned before the
+# boxes came: BEFORE holds those queries as they were then. All values are
+# invented.
+
+BEFORE_SPECTRUM = """
+    WITH chosen AS (
+        SELECT run, round(fs_hz) AS fs FROM files WHERE path IN ({paths})
+    ),
+    sel AS (
+        SELECT freq_hz, psd FROM spectra_long WHERE path IN ({paths})
+    ),
+    newest AS (
+        SELECT f.path
+        FROM files f
+        JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)
+        WHERE $__timeFilter(f.t_start)
+        ORDER BY f.t_start DESC
+        LIMIT 200
+    ),
+    med AS (
+        SELECT s.freq_hz, percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd
+        FROM newest
+        JOIN spectra_long s USING (path)
+        GROUP BY s.freq_hz
+    )
+"""
+BEFORE_NEWEST = BEFORE_SPECTRUM + """,
+    top AS (
+        SELECT coalesce(ceil(1.3 * max(s.f0_hz) / 50) * 50, 500) AS f_hz
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation
+        WHERE f.path IN ({paths})
+    ),
+    drawn AS (
+        SELECT
+            sel.freq_hz,
+            sqrt(nullif(med.psd, 0)) AS "median of the time range",
+            sqrt(sel.psd) AS "newest file"
+        FROM sel
+        CROSS JOIN top
+        LEFT JOIN med USING (freq_hz)
+        WHERE sel.freq_hz > 0 AND sel.freq_hz <= top.f_hz AND sel.psd > 0
+    )
+"""
+BEFORE_LOW = """
+    WITH chosen AS (
+        SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd
+        FROM files f
+        JOIN spectra_low l USING (path)
+        WHERE f.path IN ({paths})
+    ),
+    newest AS (
+        SELECT l.psd
+        FROM files f
+        JOIN spectra_low l USING (path)
+        JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz
+        WHERE $__timeFilter(f.t_start)
+        ORDER BY f.t_start DESC
+        LIMIT 100
+    ),
+    med AS (
+        SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd
+        FROM newest n
+        CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)
+        GROUP BY u.i
+    )
+    SELECT
+        (u.i - 1) * c.df_hz AS freq_hz,
+        sqrt(nullif(u.psd, 0)) AS "this file",
+        sqrt(nullif(med.psd, 0)) AS "run median"
+    FROM chosen c
+    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)
+    LEFT JOIN med USING (i)
+    WHERE (u.i - 1) * c.df_hz >= 0.2
+    ORDER BY u.i
+"""
+BEFORE_SPECTROGRAM = """
+    SELECT
+        $__timeGroup(t, $__interval, NULL) + $__interval_ms / 1000.0 AS "time",
+        f_lo::text AS metric,
+        avg(psd_db) AS psd_db
+    FROM spectrogram_long
+    WHERE $__timeFilter(t)
+      AND run IN (${run:sqlstring})
+    GROUP BY 1, 2
+    ORDER BY 1
+"""
+# (dashboard, title, number of the query) -> what it was before the boxes came
+BEFORE = {
+    ("signal", "Spectrogram", 0): BEFORE_SPECTROGRAM,
+    ("signal", "Amplitude spectrum of one file", 0): BEFORE_SPECTRUM.format(paths="${file:sqlstring}") + """
+        SELECT sel.freq_hz, sqrt(sel.psd) AS "this file", sqrt(nullif(med.psd, 0)) AS "run median"
+        FROM sel
+        LEFT JOIN med USING (freq_hz)
+        WHERE sel.freq_hz > 0 AND sel.psd > 0
+        ORDER BY sel.freq_hz
+    """,
+    ("signal", "Low-frequency spectrum of one file", 0): BEFORE_LOW.format(paths="${file:sqlstring}"),
+    ("precalibration", "Spectrogram", 0): BEFORE_SPECTROGRAM,
+    ("precalibration", "Amplitude spectrum of the newest file", 0): BEFORE_NEWEST.format(
+        paths=build.NEWEST_FILE.paths) + """
+        SELECT freq_hz, "median of the time range", "newest file" FROM drawn ORDER BY freq_hz
+    """,
+    ("precalibration", "Amplitude spectrum of the newest file", 1): (BEFORE_NEWEST + """,
+    ends AS (
+        SELECT min(least("median of the time range", "newest file")) AS y FROM drawn
+        UNION ALL
+        SELECT max(greatest("median of the time range", "newest file")) FROM drawn
+    ),
+    marks AS (
+        SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation
+        WHERE f.path IN ({paths})
+          AND s.f0_hz IS NOT NULL
+          AND s.name ~ '(^|[^0-9.])[1-6]$'
+        ORDER BY n, s.name
+    )
+    SELECT m.f0_hz AS freq_hz, {columns}
+    FROM marks m
+    CROSS JOIN ends e
+    ORDER BY m.n, m.f0_hz, e.y
+    """).format(paths=build.NEWEST_FILE.paths,
+                columns=", ".join(f'CASE m.n WHEN {n} THEN e.y END AS "f0 of mode {n}"' for n in range(1, 7))),
+    ("precalibration", "Low-frequency spectrum of the newest file", 0): BEFORE_LOW.format(
+        paths=build.NEWEST_FILE.paths),
+}
+# Each panel of the made-up data below with empty boxes: its frequencies,
+# and the lower edges of the bands of the spectrogram.
+ALL_SPECTRUM = [10.0, 16.1, 41.3125, 64.1875, 100.0, 150.0, 400.3]
+ALL_NEWEST = ALL_SPECTRUM[:-1]  # up to ceil(1.3 x 89.5625 / 50) x 50 = 150 Hz
+ALL_LOW = [0.25 * i for i in range(1, 41)]
+ALL_BANDS = ["5", "10", "20", "40", "80"]
+
+
+def add_window_data(conn) -> None:
+    """Two files of run R: the newest (L2, three hours ago) and an older one.
+    The bins of the spectra, one at 0 Hz and one with a zero, the bands of
+    the spectrogram and a low-frequency spectrum of 0.25 Hz bins up to 10 Hz.
+    Stored as real, the bin at 16.1 Hz lies a little above 16.1 and the one
+    at 400.3 Hz a little below 400.3."""
+    add_levitations(conn, [("R/old.tdms", "L1", ago(hours=20)), ("R/newest.tdms", "L2", ago(hours=3))], [
+        ("L2", "mode1", 41.3125), ("L2", "mode2", 64.1875), ("L2", "mode3", 89.5625)])
+    bins = [0.0, 10.0, 16.1, 41.3125, 60.0, 64.1875, 100.0, 150.0, 400.3]
+    newest = [4.0, 1.0, 4.0, 16.0, 0.0, 64.0, 4.0, 4.0, 4.0]
+    for path, psd, low in [("R/old.tdms", [16.0] * 9, [4.0] * 41),
+                           ("R/newest.tdms", newest, [float(i) for i in range(1, 42)])]:
+        conn.execute("INSERT INTO spectra (path, freq_hz, psd) VALUES (%s, %s, %s)", (path, bins, psd))
+        conn.execute("INSERT INTO spectra_low (path, df_hz, psd) VALUES (%s, 0.25, %s)", (path, low))
+        conn.execute("INSERT INTO spectrogram (path, t, psd_db) SELECT path, t_start + interval '1 minute', %s"
+                     " FROM files WHERE path = %s", ([-100.0, -90.0, -80.0, -70.0, -60.0], path))
+    conn.cursor().executemany("INSERT INTO spectrogram_bands (band, f_lo, f_hi) VALUES (%s, %s, %s)",
+                              [(1, 5.0, 10.0), (2, 10.0, 20.0), (3, 20.0, 40.0), (4, 40.0, 80.0), (5, 80.0, 160.0)])
+
+
+def window_rows(conn, raw: str, fmin: str = "", fmax: str = "") -> list[tuple]:
+    """What a query returns for run R, file R/newest.tdms, the last 24 hours,
+    buckets of an hour and what the boxes hold."""
+    raw = raw.replace("$__interval_ms", "3600000").replace("$__interval", "'1h'")
+    return conn.execute(as_grafana_sends_it(raw, *DAY, run=["R"], file=["R/newest.tdms"],
+                                            fmin=[fmin], fmax=[fmax])).fetchall()
+
+
+WINDOWED_QUERIES = [(name, panel["title"], i) for name, panel in PANELS for i, query in enumerate(panel["targets"])
+                    if "${fmin:sqlstring}" in query["rawSql"]]
+
+
+def test_every_query_that_follows_the_boxes_parses_them_in_the_shared_sql():
+    assert sorted(WINDOWED_QUERIES) == sorted(BEFORE)
+    for name, title, i in WINDOWED_QUERIES:
+        raw = find_panel(name, title)["targets"][i]["rawSql"]
+        for box in WINDOW_BOXES:
+            assert raw.count(build.box(box)) == raw.count("${%s:sqlstring}" % box) == 1, (name, title, box)
+        assert raw.count("asked AS (") == raw.count("shown AS (") == 1
+
+
+@pytest.mark.parametrize(("name", "title", "i"), list(BEFORE), ids=[f"{n}/{t}/{i}" for n, t, i in BEFORE])
+def test_with_empty_boxes_a_panel_returns_what_it_did_before(pg, name, title, i):
+    add_window_data(pg)
+    raw = find_panel(name, title)["targets"][i]["rawSql"]
+    before = window_rows(pg, BEFORE[(name, title, i)])
+    assert before and window_rows(pg, raw) == before
+
+
+def test_the_boxes_start_empty_after_the_other_variables():
+    """Grafana takes the value of a text box from "query" while "current" is
+    empty; without "query" the value would be missing and the SQL broken."""
+    for name in WINDOWED:
+        variables = DASHBOARDS[name]["templating"]["list"]
+        assert variables[-2:] == [
+            {"name": box, "label": f"f {box[1:]} (Hz)", "type": "textbox", "query": "",
+             "current": {"text": "", "value": ""}, "hide": 0} for box in WINDOW_BOXES]
+
+
+def test_each_panel_that_follows_the_boxes_says_so():
+    for name, title, _i in WINDOWED_QUERIES:
+        panel = find_panel(name, title)
+        assert panel["description"].endswith(" " + build.window_words(bands=panel["type"] == "heatmap")), title
+    for words in build.window_words(), build.window_words(bands=True):
+        assert "such as 15 or 12,5" in words and "anything but such a number, leaves its end as it is" in words
+        assert "nothing in it is ignored" in words
+    assert "few rows" in build.window_words(bands=True) and "few rows" not in build.window_words()
+    assert "a log axis to whole powers of ten" in build.window_words()
+
+
+# Junk in a box sets no limit on that side, and is never an error in
+# PostgreSQL: no unit, no minus sign, no exponent, at most 9 digits on each
+# side of the point.
+NOT_A_NUMBER = ["abc", "15 Hz", "-5", "1e3", "'", '"', "\\'", "123456789012345678901234567890", "1.5.5", "NaN", " "]
+# (f min, f max) -> what each panel shows (None: as with empty boxes): the
+# spectrum of one file, the spectrum on the wall, the bands, the low end.
+WINDOW_CASES = {
+    "a plain window": (("15", "70"), [16.1, 41.3125, 64.1875], [16.1, 41.3125, 64.1875], ["10", "20", "40"], None),
+    "a decimal comma": (("41,3", "64,2"), [41.3125, 64.1875], [41.3125, 64.1875], ["40"], None),
+    "blanks and a tab": (("\t41.3 ", "  64.2"), [41.3125, 64.1875], [41.3125, 64.1875], ["40"], None),
+    "a trailing point": (("41.", "65."), [41.3125, 64.1875], [41.3125, 64.1875], ["40"], None),
+    "the wrong order": (("70", "15"), [16.1, 41.3125, 64.1875], [16.1, 41.3125, 64.1875], ["10", "20", "40"], None),
+    "f min alone": (("100", ""), [100.0, 150.0, 400.3], [100.0, 150.0], ["80"], None),
+    "f max alone": (("", "15"), [10.0], [10.0], ["5", "10"], None),
+    # A typed end keeps the point it names, though that is stored as real.
+    "f max on a point": (("15", "16.1"), [16.1], [16.1], ["10"], None),
+    "f min on a point": (("400.3", ""), [400.3], [400.3], None, None),
+    "the low end": (("1", "2"), None, None, None, [1.0, 1.25, 1.5, 1.75, 2.0]),
+    "f max alone at the low end": (("", ",5"), None, None, None, [0.25, 0.5]),
+    "below the low end": (("", "0,1"), None, None, None, None),
+    "inside one band": (("25", "30"), None, None, ["20"], None),
+    "between two points": (("11", "15"), None, None, ["10"], None),
+    "nothing in the window": (("170", "390"), None, None, None, None),
+    "above the top of the wall": (("100", "450"), [100.0, 150.0, 400.3], [100.0, 150.0, 400.3], ["80"], None),
+    # On the wall f min alone takes the place of 0 Hz below the top; at the
+    # top or above it, f min shows all from there up.
+    "f min alone at the top of the wall": (("150", ""), [150.0, 400.3], [150.0, 400.3], ["80"], None),
+    "f min alone above the top of the wall": (("200", ""), [400.3], [400.3], None, None),
+    **{f"{junk!r} in both": ((junk, junk), None, None, None, None) for junk in NOT_A_NUMBER},
+    **{f"{junk!r} as f max": (("15", junk), ALL_SPECTRUM[1:], ALL_NEWEST[1:], ALL_BANDS[1:], None)
+       for junk in NOT_A_NUMBER},
+}
+
+
+@pytest.mark.parametrize(("boxes", "spectrum", "newest", "bands", "low"), list(WINDOW_CASES.values()),
+                         ids=list(WINDOW_CASES))
+def test_the_window_narrows_each_panel_and_a_window_with_nothing_in_it_is_ignored(
+        pg, boxes, spectrum, newest, bands, low):
+    add_window_data(pg)
+
+    def shown(title: str, dashboard: str = "signal") -> list:
+        rows_ = window_rows(pg, panel_sql(dashboard, title), *boxes)
+        return [freq for freq, *_ in rows_] if "spectrum" in title else sorted({b for _t, b, _v in rows_}, key=float)
+
+    assert shown("Amplitude spectrum of one file") == pytest.approx(spectrum or ALL_SPECTRUM)
+    assert shown("Amplitude spectrum of the newest file", "precalibration") == pytest.approx(newest or ALL_NEWEST)
+    assert shown("Spectrogram") == (bands or ALL_BANDS)
+    assert shown("Low-frequency spectrum of one file") == pytest.approx(low or ALL_LOW)
+
+
+def test_the_wall_marks_only_the_modes_in_the_window_from_the_lowest_to_the_highest_point_drawn(pg):
+    """Of the values drawn, the newest file has the lowest at 10 Hz (1) and
+    the highest at 64.1875 Hz (8); 2 at 16.1, 100 and 150 Hz, and 4 at 41.3125
+    Hz. The medians lie between."""
+    add_window_data(pg)
+    (_spectrum, markers) = find_panel("precalibration", "Amplitude spectrum of the newest file")["targets"]
+
+    def marks(fmin: str = "", fmax: str = "") -> list[tuple]:
+        return [(f0, n, pytest.approx(y)) for f0, *ys in window_rows(pg, markers["rawSql"], fmin, fmax)
+                for n, y in enumerate(ys, 1) if y is not None]
+
+    def lines(ends: tuple[float, float], *modes: tuple[int, float]) -> list[tuple]:
+        return [(f0, n, pytest.approx(y)) for n, f0 in modes for y in ends]
+
+    every = [(1, 41.3125), (2, 64.1875), (3, 89.5625)]
+    assert marks() == lines((1.0, 8.0), *every)
+    assert marks("60", "100") == lines((2.0, 8.0), *every[1:])
+    assert marks("15", "50") == lines((2.0, 4.0), every[0])
+    assert marks("100", "400") == []
+    assert marks("170", "390") == marks()  # nothing in the window: ignored
 
 
 # --- Q per mode, from the volts alone --------------------------------------------------
@@ -3734,5 +4035,5 @@ def test_queries_execute_against_database():
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute((PROJECT / "src" / "poldq" / "schema.sql").read_text())
     arguments = ["--dsn", dsn, "--var", "run=Run01_2026_April", "--var", "mode=mode1,mode2",
-                 "--var", "file=Run01_2026_April/TDMS_20260401_100000.tdms"]
+                 "--var", "file=Run01_2026_April/TDMS_20260401_100000.tdms", "--var", "fmin=", "--var", "fmax="]
     assert sqlcheck.main(arguments + [str(p) for p in ALL_FILES]) == 0
