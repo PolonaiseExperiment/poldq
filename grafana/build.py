@@ -2759,7 +2759,7 @@ def storage() -> Dashboard:
         5,
         stat(
             "Raw versus compressed",
-            w=10,
+            w=8,
             description=(
                 "Totals over the compressed files whose data starts in the time range: size of "
                 "the raw TDMS files, size of their FLAC + sidecar bundles, and the fraction saved."
@@ -2785,7 +2785,7 @@ def storage() -> Dashboard:
         ),
         stat(
             "FLAC copies read back",
-            w=6,
+            w=8,
             description=(
                 "The files whose data starts in the time range, by the round trip through "
                 "FLAC that every file makes from 0.3.0 on: its copy is written, read back "
@@ -2796,7 +2796,10 @@ def storage() -> Dashboard:
                 "verified': no copy could be made and read back equal, so the file has no "
                 "numbers; red from 1. The reason is in the table below; a file with status "
                 "failed is tried again every hour. 'not read back': processed by a worker "
-                "older than 0.3.0."
+                "older than 0.3.0. 'from the copy alone': processed again (a new worker version, "
+                "a levitation added, poldq once --all) from the kept copy, without the raw file "
+                "being read again; the copy must decode to the number of samples and the "
+                "checksum stored."
             ),
             # verified is true for every file that has numbers, whatever the
             # status of its copy; NULL in rows stored before 0.3.0.
@@ -2804,7 +2807,8 @@ def storage() -> Dashboard:
                 SELECT
                     count(*) FILTER (WHERE c.verified)::float8 AS verified,
                     count(*) FILTER (WHERE NOT c.verified)::float8 AS "not verified",
-                    count(*) FILTER (WHERE c.verified IS NULL)::float8 AS "not read back"
+                    count(*) FILTER (WHERE c.verified IS NULL)::float8 AS "not read back",
+                    count(*) FILTER (WHERE f.from_copy)::float8 AS "from the copy alone"
                 FROM compression c
                 JOIN files f USING (path)
                 WHERE $__timeFilter(f.t_start)
@@ -2814,6 +2818,7 @@ def storage() -> Dashboard:
                 override("verified", {"unit": "none"}),
                 override("not verified", FAILED_COPIES),
                 override("not read back", {"unit": "none"}),
+                override("from the copy alone", {"unit": "none"}),
             ],
         ),
         barchart(

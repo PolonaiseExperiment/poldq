@@ -51,7 +51,9 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   Every number above is computed from the copy, read back from the disk
   once it has matched the raw samples bit for bit. A copy that is not kept
   (copies off, a small file, a wrong clock, no room) is made in a scratch
-  directory and deleted afterwards.
+  directory and deleted afterwards. A file processed again whose raw file
+  is unchanged is computed from its kept copy alone, without reading the
+  archive again.
 - **Shows it in Grafana:** six dashboards (Overview, Signal, Timeline,
   Storage, Modes, Pre-calibration) and four alert rules (worker stopped, bad
   file, no new data, SQUID readout out of lock as inferred from the signal).

@@ -3,11 +3,13 @@
 process_file() reads a file once, converts it to FLAC, reads the FLAC copy
 back from the disk and returns all its records. Every number in them is
 computed from the samples of that copy, which must equal the samples read
-from the raw file bit for bit (_round_trip). Every file gets a child process
-of its own. So several files are processed in parallel, the large sample
-arrays never travel between processes (only the small records do), and a
-file that crashes its process or uses up the memory takes nothing else down
-with it.
+from the raw file bit for bit (_round_trip). A file processed again whose
+raw file is unchanged is computed from its kept copy alone, without reading
+the raw file, while the copy decodes to the number of samples and the hash
+stored (_kept_samples). Every file gets a child process of its own. So
+several files are processed in parallel, the large sample arrays never
+travel between processes (only the small records do), and a file that
+crashes its process or uses up the memory takes nothing else down with it.
 
 Daemon is the loop: scan the archive, process what is new, store, heartbeat,
 sleep. All state lives in PostgreSQL, so the loop can be stopped and started
@@ -36,7 +38,7 @@ from nptdms import TdmsFile
 from . import __version__, checks, compress, metrics, scan
 from .config import Config
 from .scan import Candidate
-from .store import Known, Record, Store, StoreUnavailable, clean
+from .store import KeptCopy, Known, Record, Store, StoreUnavailable, clean
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +88,9 @@ READER_LOGGER = "nptdms"
 # (_unclosed_and_whole).
 LEAD_IN_BYTES = 28
 UNCLOSED = 0xFFFF_FFFF_FFFF_FFFF
+# The detail of the good 'readable' check of such a file. A file processed
+# again from its kept copy carries it over only in these words (_kept_samples).
+UNCLOSED_NOTE = "the last segment was never closed; all {} samples up to the end of the file were read"
 
 # The check of a file of which no bit-exact FLAC copy could be made, and
 # that therefore has no numbers (_no_copy_records). Its detail is the reason
@@ -280,10 +285,11 @@ def _base_row(candidate: Candidate) -> dict:
         "mtime": candidate.mtime,
         "processed_at": datetime.now(timezone.utc),
         "worker_version": __version__,
+        "from_copy": False,
     }
 
 
-def process_file(cfg: Config, candidate: Candidate) -> list[Record]:
+def process_file(cfg: Config, candidate: Candidate, kept: KeptCopy | None = None) -> list[Record]:
     """Read one file and return every record about it, `files` row first
     and its `compression` row last.
 
@@ -292,6 +298,14 @@ def process_file(cfg: Config, candidate: Candidate) -> list[Record]:
     after they were found equal to the samples read, bit for bit
     (_round_trip). A file of which no such copy can be made gets no numbers
     (_no_copy_records).
+
+    `kept` is what the store holds of a file processed again with the size
+    and modification time stored (Store.kept_copy). Its records are then
+    computed from its kept copy alone, as a read of the raw file would give
+    them, and the raw file is not opened, if the copy can stand in for it
+    (_kept_samples). Otherwise the raw file is read as for a new file; a
+    copy that is not what its row describes is removed once that read has
+    succeeded, so that the copy is made anew.
 
     A file that cannot be read or analysed still gets a `files` row, with
     `error` set, quality 'bad' and a bad 'readable' check. Only a broken
@@ -306,6 +320,13 @@ def process_file(cfg: Config, candidate: Candidate) -> list[Record]:
     codec = compress.load_codec(cfg.compression.pipeline_repo)
     source = Path(cfg.archive.root) / candidate.path
     base = _base_row(candidate)
+    stale = None    # a kept copy that is not what its row describes
+    if kept is not None:
+        decoded, why, stale = _kept_samples(cfg, codec, candidate, kept, base["processed_at"])
+        if decoded is not None:
+            return _with_numbers(cfg, {**base, "from_copy": True}, decoded, kept.compression,
+                                 None, kept.read_note)
+        log.warning("the FLAC copy of %s is not used, so the raw file is read: %s", candidate.path, why)
     try:
         # The only read of the samples.
         with _without_index(source) as link, _reader_warnings() as warned:
@@ -329,9 +350,12 @@ def process_file(cfg: Config, candidate: Candidate) -> list[Record]:
         if isinstance(exc, OSError) and exc.errno in SHARE_ERRORS:
             raise  # the share or the network, not the file; the loop decides
         return _error_records(base, f"{type(exc).__name__}: {exc}")
+    if stale is not None:
+        # Only now: a copy that cannot be read may be sound, and while the
+        # raw file cannot be read either it is the only copy of the samples.
+        log.warning("the FLAC copy of %s is not what its row describes: %s", candidate.path, _remove(stale))
     read_problem = "the reader warned: " + "; ".join(warned) if warned and not unclosed else None
-    read_note = (f"the last segment was never closed; all {samples.size} samples up to the end of "
-                 "the file were read") if unclosed else None
+    read_note = UNCLOSED_NOTE.format(samples.size) if unclosed else None
     try:
         copy_row, decoded = _round_trip(cfg, codec, candidate, samples, props, group, channel,
                                         read_problem, base["processed_at"])
@@ -348,16 +372,72 @@ def process_file(cfg: Config, candidate: Candidate) -> list[Record]:
     del samples, props, group, channel
     if decoded is None:
         return _no_copy_records(base, copy_row, read_problem, read_note)
+    return _with_numbers(cfg, base, decoded, copy_row, read_problem, read_note)
+
+
+def _with_numbers(cfg: Config, base: dict, decoded: compress.Decoded, copy_row: dict,
+                  read_problem: str | None, read_note: str | None) -> list[Record]:
+    """The records of a file whose samples were read back from its FLAC copy
+    (`decoded`), with its compression row `copy_row` last."""
     try:
         records = _analyse(cfg, {**base, "data_xxh64": copy_row["data_xxh64"]},
                            decoded.samples, decoded.props, read_problem, read_note)
     except MemoryError:
         raise  # may say nothing about the file; the loop decides (see Daemon)
     except Exception as exc:
-        log.exception("analysis of %s failed", candidate.path)
+        log.exception("analysis of %s failed", base["path"])
         # With the compression row, so that the copy that was made stays known.
         return _error_records(base, f"analysis failed: {type(exc).__name__}: {exc}") + [("compression", copy_row)]
     return records + [("compression", copy_row)]
+
+
+def _kept_samples(cfg: Config, codec, candidate: Candidate, kept: KeptCopy,
+                  now: datetime) -> tuple[compress.Decoded | None, str | None, Path | None]:
+    """The samples of a file processed again, read back from its kept FLAC
+    copy alone (`kept`, see process_file), if the copy can stand in for the
+    raw file: then a read of the raw file would give the same samples, no
+    warning of the reader (a copy is kept only of a file read cleanly) and
+    the same note in the 'readable' check.
+
+    Returns (decoded, None, None) if this codec made the copy, it is where
+    this worker keeps it and it is the bundle its row describes
+    (compress.decode_kept), its sidecar holds the channel properties stored,
+    and the rules would keep it. Otherwise (None, why, stale): `stale` is
+    the copy if it is not what its row describes, else None, and a read of
+    the raw file then checks the copy as it checks any (_round_trip). Only
+    the sidecar names the group and the channel, so they cannot be compared;
+    nothing stored depends on them.
+    """
+    row = kept.compression
+    # Another codec may read the raw file otherwise. (A change of our own
+    # reading, or of nptdms, is not seen here: such a file is read again
+    # only if its copy is moved away.)
+    if row["codec"] != compress.codec_id(codec):
+        return None, f"it was made by codec {row['codec']}, this is {compress.codec_id(codec)}", None
+    if row["flac_path"] != compress.flac_path(candidate.path):
+        return None, f"it is kept as {row['flac_path']}, not where this worker keeps it", None
+    if kept.read_note not in (None, UNCLOSED_NOTE.format(kept.n_samples)):
+        return None, f"its 'readable' check says {kept.read_note!r}, which this worker does not write", None
+    flac = Path(cfg.compression.output_root) / row["flac_path"]
+    try:
+        decoded = compress.decode_kept(codec, flac, row, kept.n_samples)
+        same_props = clean(_json_props(decoded.props)) == kept.props
+        not_kept = _not_kept(cfg, candidate.size_bytes, decoded.props, decoded.samples.size, None, now)
+    except MemoryError:
+        raise
+    except compress.CopyMismatch as exc:
+        return None, str(exc), flac
+    except Exception as exc:     # a fault of ours: the raw file gives the right numbers
+        log.exception("reading the FLAC copy of %s failed", candidate.path)
+        return None, f"{type(exc).__name__}: {exc}", None
+    if not same_props:
+        # The numbers use the sidecar's. Stored props differ as well in the
+        # words of an older worker, or where PostgreSQL gives a very large
+        # number back as an integer; so a read of the raw file decides.
+        return None, "the channel properties in its sidecar differ from the stored ones", None
+    if not_kept:
+        return None, f"a read of the raw file would not keep it: {not_kept}", None
+    return decoded, None, None
 
 
 def _round_trip(cfg: Config, codec, candidate: Candidate, samples: np.ndarray, props: dict,
@@ -406,12 +486,7 @@ def _round_trip(cfg: Config, codec, candidate: Candidate, samples: np.ndarray, p
     common = {"stem": rel.stem, "original_name": rel.name, "size_bytes": candidate.size_bytes,
               "data_hash": data_hash}
 
-    if not cfg.compression.enabled:
-        not_kept = COPIES_OFF
-    else:
-        not_kept = compress.keep_problem(cfg.compression, size_bytes=candidate.size_bytes,
-                                         time_base=checks.read_time_base(props, samples.size, now=now),
-                                         read_problem=read_problem)
+    not_kept = _not_kept(cfg, candidate.size_bytes, props, samples.size, read_problem, now)
     if not_kept is None:
         dest_dir = Path(cfg.compression.output_root) / rel.parent
         kept, decoded = _copy_and_read_back(codec, samples, props, group, channel, dest_dir=dest_dir,
@@ -455,6 +530,27 @@ def _round_trip(cfg: Config, codec, candidate: Candidate, samples: np.ndarray, p
     return row, None
 
 
+def _not_kept(cfg: Config, size_bytes: int, props: dict, n_samples: int, read_problem: str | None,
+              now: datetime) -> str | None:
+    """Why the copy of a file is not kept under compression.output_root
+    (copies off, or compress.keep_problem), or None if it is."""
+    if not cfg.compression.enabled:
+        return COPIES_OFF
+    return compress.keep_problem(cfg.compression, size_bytes=size_bytes,
+                                 time_base=checks.read_time_base(props, n_samples, now=now),
+                                 read_problem=read_problem)
+
+
+def _remove(flac: Path) -> str:
+    """Remove a kept bundle that cannot be trusted (compress.remove_bundle),
+    so that the next attempt encodes the file again; says how that went."""
+    try:
+        removed = compress.remove_bundle(flac)
+    except OSError as exc:
+        return f"it could not be removed: {type(exc).__name__}: {exc}"
+    return "it was removed" if removed else "it is gone"
+
+
 def _copy_and_read_back(codec, samples: np.ndarray, props: dict, group: str, channel: str, *,
                         dest_dir: Path, stem: str, original_name: str, size_bytes: int,
                         data_hash: str, archive_root: str | None, room,
@@ -479,12 +575,7 @@ def _copy_and_read_back(codec, samples: np.ndarray, props: dict, group: str, cha
     except compress.CopyMismatch as exc:
         reason = f"{MISMATCH}{exc}"
         if kept:
-            try:
-                compress.remove_bundle(flac)
-            except OSError as left:
-                reason += f"; it could not be removed: {type(left).__name__}: {left}"
-            else:
-                reason += "; it was removed"
+            reason += f"; {_remove(flac)}"
         return {**bundle, "status": "failed", "reason": reason, "flac_bytes": None, "sidecar_bytes": None}, None
     return bundle, decoded
 
@@ -579,7 +670,7 @@ def stop_on_signals(stop: threading.Event):
             signal.signal(s, old)
 
 
-def _child(sender, cfg: Config, candidate: Candidate) -> None:
+def _child(sender, cfg: Config, candidate: Candidate, kept: KeptCopy | None = None) -> None:
     """What a child process does: one file, one answer, exit.
 
     The answer is (records, None), or (None, reason) if process_file raised.
@@ -593,7 +684,7 @@ def _child(sender, cfg: Config, candidate: Candidate) -> None:
     # they are ignored, the block is no longer needed.
     signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
     try:
-        answer = (process_file(cfg, candidate), None)
+        answer = (process_file(cfg, candidate, kept), None)
     except Exception as exc:
         log.exception("processing %s failed", candidate.path)
         answer = (None, f"{type(exc).__name__}: {exc}")
@@ -720,6 +811,13 @@ class PassResult(NamedTuple):
     given_up: int   # stored as failed, after giving nothing twice in a row (see Daemon._without_result)
     failed: int     # nothing stored; they are still pending
     left: int       # not started: the time was up, or a stop was requested
+    from_copy: int  # of those stored, the ones computed from their kept FLAC copy alone
+
+
+def _stored(n: int, from_copy: int) -> str:
+    """'3 stored', and how many of them came from their kept FLAC copies
+    alone, if any did: '3 stored (2 from their FLAC copies)'."""
+    return f"{n} stored ({from_copy} from their FLAC copies)" if from_copy else f"{n} stored"
 
 
 def _brief(text: str, limit: int = 200) -> str:
@@ -817,6 +915,18 @@ class Daemon:
                   candidate.path, count, reason)
         return _error_records(_base_row(candidate), reason)
 
+    def _kept_copy(self, candidate: Candidate) -> KeptCopy | None:
+        """What the store holds of the kept FLAC copy of a file that may be
+        processed from it (Store.kept_copy). A lookup that fails other than
+        for a lost database gives None: the raw file is read, as before."""
+        try:
+            return self.store.kept_copy(candidate.path, candidate.size_bytes, candidate.mtime)
+        except StoreUnavailable:
+            raise
+        except Exception:
+            log.exception("could not look up the FLAC copy of %s; its raw file is read", candidate.path)
+            return None
+
     def _write(self, candidate: Candidate, records: list[Record]) -> str | None:
         """Store the rows of one file. Returns None, or why they are not stored."""
         try:
@@ -890,14 +1000,14 @@ class Daemon:
         log.info("%s", found)
         self.beat(len(pending), found)
         if not pending:
-            return PassResult(0, 0, 0, 0)
+            return PassResult(0, 0, 0, 0, 0)
 
         deadline = time.monotonic() + RESCAN_AFTER.total_seconds()
         # A child that has not answered this many seconds after its start is
         # killed (0 = never): a read that hangs on a network share that has
         # stalled would otherwise stall the worker for ever.
         limit = self.cfg.worker.file_timeout_s
-        stored = given_up = failed = started = 0
+        stored = given_up = failed = started = from_copy = 0
         todo = iter(pending)
         # pipe we read the answer from -> (child process, its file, when it is
         # killed if it has not answered: a time.monotonic() value, or math.inf)
@@ -918,8 +1028,9 @@ class Daemon:
                     if candidate is None:
                         break
                     started += 1
+                    kept = self._kept_copy(candidate)
                     receiver, sender = spawn.Pipe(duplex=False)
-                    process = spawn.Process(target=_child, args=(sender, cfg, candidate))
+                    process = spawn.Process(target=_child, args=(sender, cfg, candidate, kept))
                     try:
                         _start(process)
                     finally:
@@ -962,8 +1073,11 @@ class Daemon:
                     if reason is None:
                         stored += 1
                         self._last_path = candidate.path
-                        log.info("stored %s: quality %s", candidate.path, records[0][1]["quality"])
-                        message = f"stored {candidate.path}"
+                        files = records[0][1]
+                        source = " from its FLAC copy" if files.get("from_copy") else ""
+                        from_copy += bool(source)
+                        log.info("stored %s%s: quality %s", candidate.path, source, files["quality"])
+                        message = f"stored {candidate.path}{source}"
                         # Its lines may have filled in frequencies (store.auto_f0).
                         cfg = self.cfg.with_timeline(self.store.levitations())
                     else:
@@ -988,7 +1102,7 @@ class Daemon:
         left = len(pending) - started
         if left and not self.stop.is_set():
             log.info("%d files are left for the next pass, which begins with a new scan", left)
-        return PassResult(stored, given_up, failed, left)
+        return PassResult(stored, given_up, failed, left, from_copy)
 
     def run_once(self, reprocess_all: bool = False) -> tuple[int, int]:
         """`poldq once`: process what is pending, then return.
@@ -1001,7 +1115,7 @@ class Daemon:
         the daemon to try again.
         """
         done: set[str] = set()      # every file once, however many passes it takes
-        stored = given_up = 0
+        stored = given_up = from_copy = 0
         second_attempt = False
         try:
             self.prepare_store()
@@ -1009,6 +1123,7 @@ class Daemon:
                 last = self.run_pass(reprocess_all, done)
                 stored += last.stored
                 given_up += last.given_up
+                from_copy += last.from_copy
                 if self.stop.is_set():
                     break
                 if last.left:
@@ -1021,10 +1136,11 @@ class Daemon:
                 else:
                     break
             failed = given_up + last.failed
+            message = f"pass done: {_stored(stored, from_copy)}, {failed} failed"
             # Asked again: the disk may have filled, or been cleared, since the scan.
             self._copies_paused = self._output_disk_full()
-            self.beat(last.failed + last.left,
-                      self._with_note(f"pass done: {stored} stored, {failed} failed"))
+            self.beat(last.failed + last.left, self._with_note(message))
+            log.info("%s", message)
         except Exception as exc:
             # The caller gets the error; the heartbeat row must not go on
             # saying that all is well.
@@ -1046,7 +1162,7 @@ class Daemon:
                     # Asked again: the disk may have filled, or been cleared, since the scan.
                     self._copies_paused = self._output_disk_full()
                     self.beat(last.failed, self._with_note(
-                        f"idle; last pass: {last.stored} stored, "
+                        f"idle; last pass: {_stored(last.stored, last.from_copy)}, "
                         f"{last.given_up + last.failed} failed"))
                 ok = True
             except Exception as exc:

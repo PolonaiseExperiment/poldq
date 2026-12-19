@@ -124,10 +124,15 @@ COUNTS_SQL = """
            (SELECT count(*) FROM modes), (SELECT count(*) FROM band_power), (SELECT count(*) FROM spectra),
            (SELECT count(*) FROM spectrogram), (SELECT count(*) FROM compression)"""
 ADDED_COLUMN_SQL = "SELECT count(*), count(added_later) FROM file_timeline WHERE run = %s"
+# The ten files with a place in time, and their kept copies.
+FILES_SQL = "SELECT * FROM files WHERE run = %s AND t_start IS NOT NULL ORDER BY path"
+COPIES_SQL = "SELECT * FROM compression WHERE status = 'done' ORDER BY path"
+FROM_COPY_SQL = "SELECT count(*) FILTER (WHERE from_copy), count(*) FILTER (WHERE NOT from_copy) FROM files"
 ALL_SQL = [TIMELINE_SQL, UNREADABLE_SQL, FAILED_CHECKS_SQL, REFERENCE_SQL, LIVETIME_SQL,
            COMPRESSION_SQL, PROVENANCE_SQL, BANDS_SQL, SPECTROGRAM_SQL, SPECTROGRAM_FILES_SQL, SPECTRA_SQL,
            FREQUENCIES_SQL, HEARTBEAT_SQL, NOT_NUMBERS_SQL, NULLS_SQL, TIMES_SQL,
-           PROCESSED_SQL, COUNTS_SQL, MODE_SETTINGS_SQL, DETECTED_SQL, TRACKED_SQL]
+           PROCESSED_SQL, COUNTS_SQL, MODE_SETTINGS_SQL, DETECTED_SQL, TRACKED_SQL,
+           FILES_SQL, COPIES_SQL, FROM_COPY_SQL]
 # The views of our schema with their object ids. Not in ALL_SQL: it reads the
 # catalog, not relations of schema.sql. A view that is dropped and created
 # again gets a new id.
@@ -577,11 +582,21 @@ def test_website_edits_are_kept_and_an_auto_mode_without_frequency_is_filled(db)
         process_again()
 
 
+def stored(conn, sql, *params) -> list[dict]:
+    """The rows as dicts, without what every pass writes anew."""
+    from psycopg.rows import dict_row
+
+    rows = conn.cursor(row_factory=dict_row).execute(sql, params).fetchall()
+    return [{k: v for k, v in row.items() if k not in ("processed_at", "from_copy")} for row in rows]
+
+
 @needs_db
 def test_unchanged_files_are_skipped_and_all_reprocesses_without_duplicates(db):
     counts = db.conn.execute(COUNTS_SQL).fetchone()
     assert counts[0] == N_FILES                            # ten in the timeline and three outside it
     before = db.conn.execute(PROCESSED_SQL, (RUN,)).fetchall()
+    files, copies = stored(db.conn, FILES_SQL, RUN), stored(db.conn, COPIES_SQL)
+    assert len(files) == len(copies) == 10
 
     db.cli("once")
     assert db.conn.execute(PROCESSED_SQL, (RUN,)).fetchall() == before
@@ -591,6 +606,68 @@ def test_unchanged_files_are_skipped_and_all_reprocesses_without_duplicates(db):
     assert [p for p, _ in after] == [p for p, _ in before]
     assert all(new > old for (_, new), (_, old) in zip(after, before))
     assert db.conn.execute(COUNTS_SQL).fetchone() == counts   # replaced, not added
+    # Each file with a kept copy was computed from it, to the same numbers;
+    # the three without one were read again.
+    assert db.conn.execute(FROM_COPY_SQL).fetchone() == (10, 3)
+    assert stored(db.conn, FILES_SQL, RUN) == files and stored(db.conn, COPIES_SQL) == copies
+
+
+@needs_db
+def test_the_kept_copy_postgresql_gives_is_the_one_the_jsonl_store_gives(empty_schema, make_cfg):
+    import io
+
+    from poldq import scan, store, worker
+
+    conn, pg = empty_schema
+    pg.init_schema()
+    cfg = make_cfg()
+    synth.write_archive(cfg.archive.root, files=1, seconds=20.0, seed=1)
+    (candidate,) = scan.scan(cfg.archive)
+    records = worker.process_file(cfg, candidate)
+    jsonl = store.JsonlStore(io.StringIO())
+    for target in (pg, jsonl):
+        target.write_file(records)
+    key = (candidate.path, candidate.size_bytes, candidate.mtime)
+    kept = pg.kept_copy(*key)
+    assert kept is not None and kept == jsonl.kept_copy(*key)
+    # The rows of a copy that stands in for the raw file give it again.
+    pg.write_file(worker.process_file(cfg, candidate, kept))
+    assert pg.kept_copy(*key) == kept
+    assert conn.execute(FROM_COPY_SQL).fetchone() == (1, 0)
+    # Each of these makes the copy unfit (see JsonlStore's rule, tested in test_store).
+    for change in ["UPDATE files SET error = 'time_base: ahead'",
+                   "UPDATE checks SET quality = 'bad' WHERE name = 'readable'",
+                   "DELETE FROM checks WHERE name = 'readable'",
+                   "UPDATE compression SET status = 'skipped'", "UPDATE compression SET status = 'failed'",
+                   "UPDATE compression SET verified = false", "UPDATE compression SET verified = NULL",
+                   "UPDATE compression SET exact = false", "UPDATE compression SET flac_path = NULL",
+                   "UPDATE compression SET data_xxh64 = 'fedcba9876543210'", "DELETE FROM compression"]:
+        with conn.transaction(force_rollback=True):
+            conn.execute(change)
+            assert conn.execute(store.KEPT_COPY_SQL, key).fetchone() is None, change
+    assert conn.execute(store.KEPT_COPY_SQL, key).fetchone() is not None
+    for other in [(candidate.path, candidate.size_bytes + 1, candidate.mtime),
+                  (candidate.path, candidate.size_bytes, candidate.mtime + timedelta(microseconds=1))]:
+        assert pg.kept_copy(*other) is None
+
+
+@needs_db
+def test_files_stored_before_from_copy_get_it_and_are_computed_from_their_copies(empty_schema, make_cfg):
+    from poldq import scan, worker
+
+    conn, pg = empty_schema
+    pg.init_schema()
+    cfg = make_cfg()
+    synth.write_archive(cfg.archive.root, files=1, seconds=20.0, seed=1)
+    (candidate,) = scan.scan(cfg.archive)
+    pg.write_file(worker.process_file(cfg, candidate))
+    # The table as it was before the column; CASCADE takes the views that show it along.
+    conn.execute("ALTER TABLE files DROP COLUMN from_copy CASCADE")
+    pg.init_schema()
+    assert conn.execute("SELECT from_copy FROM file_timeline").fetchall() == [(None,)]
+    kept = pg.kept_copy(candidate.path, candidate.size_bytes, candidate.mtime)
+    pg.write_file(worker.process_file(cfg, candidate, kept))
+    assert conn.execute("SELECT from_copy FROM file_timeline").fetchall() == [(True,)]
 
 
 @needs_db
@@ -771,8 +848,14 @@ def test_a_levitation_begun_over_stored_files_measures_them_once_with_the_modes_
     conn, pg = empty_schema
     pg.init_schema()
     daemon = worker.Daemon(make_cfg(worker={"jobs": 2}), pg)
-    synth.write_archive(daemon.cfg.archive.root, files=4, seconds=20.0, seed=1)
+    files = synth.write_archive(daemon.cfg.archive.root, files=4, seconds=20.0, seed=1)
     assert daemon.run_once() == (4, 0)
+    # From here on the raw files hold nothing, in as many bytes and with the
+    # same times: the numbers below can only come from the kept copies.
+    for f in files:
+        st = f.path.stat()
+        f.path.write_bytes(bytes(st.st_size))
+        os.utime(f.path, ns=(st.st_atime_ns, st.st_mtime_ns))
     conn.execute("INSERT INTO levitations (name, since, updated_by) VALUES ('L2', %s, 'shifter')",
                  (synth.FIRST_START - timedelta(minutes=1),))
     # Every file moves to L2, whose modes have no frequency. The first file
@@ -786,6 +869,7 @@ def test_a_levitation_begun_over_stored_files_measures_them_once_with_the_modes_
     assert [f0 for _, f0 in found] == pytest.approx(sorted(f for f, _ in synth.LINES), abs=0.01)  # lowest first
     assert conn.execute("SELECT count(DISTINCT f.path) FILTER (WHERE m.mode = 'mode3'), count(DISTINCT f.path) "
                         "FROM files f LEFT JOIN modes m USING (path) WHERE f.levitation = 'L2'").fetchone() == (4, 4)
+    assert conn.execute(FROM_COPY_SQL).fetchone() == (4, 0)
 
 
 @needs_db

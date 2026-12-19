@@ -1597,12 +1597,15 @@ def test_flac_tiles_count_the_copies_that_were_read_back():
         con.execute("UPDATE compression SET status = ?, verified = ? WHERE path = ?", (status, verified, path))
     add_copy(con, "no_copy_possible.tdms", "skipped", 0, hours=3)
     add_copy(con, "before_0_3.tdms", "done", None, hours=3)
+    con.execute("UPDATE files SET from_copy = 1 WHERE path = 'R/copied.tdms'")
+    # Read from the raw file: false, not NULL, and not counted.
+    con.execute("UPDATE files SET from_copy = 0 WHERE path IN ('R/small.tdms', 'R/disk_full.tdms')")
     wall = as_grafana_sends_it(panel_sql("modes", "FLAC copies"), *DAY, run=["R"])
     # copied, small and disk_full; disk_full and bad_and_not_copied (old_run is outside the range)
     assert rows(con, wall) == [(3, 2)]
     storage = as_grafana_sends_it(panel_sql("storage", "FLAC copies read back"), *DAY, run=["R"])
-    # the same three; bad_and_not_copied and no_copy_possible; before_0_3
-    assert rows(con, storage) == [(3, 2, 1)]
+    # the same three; bad_and_not_copied and no_copy_possible; before_0_3; copied, processed again
+    assert rows(con, storage) == [(3, 2, 1, 1)]
     # Failed copies, and files left without numbers, turn red where failed
     # copies do on the overview.
     assert (override_value("modes", "FLAC copies", "failed", "thresholds")

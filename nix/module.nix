@@ -1115,7 +1115,10 @@ in
     };
 
     # "poldq once --all": process every file again, needed after a change of
-    # [metrics] or [checks] in the settings. Not started at boot:
+    # [metrics] or [checks] in the settings. A file with a kept FLAC copy and
+    # an unchanged raw file is computed from its copy; only the others are
+    # read from the archive. (So a change of how raw files are read reaches
+    # those files only once their copies are moved away.) Not started at boot:
     #
     #   systemctl start --no-block poldq-reprocess     (can take many hours)
     #   journalctl -fu poldq-reprocess                 (to watch it)

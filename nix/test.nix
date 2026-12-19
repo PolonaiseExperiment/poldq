@@ -9,9 +9,10 @@
 # that the transfer pipeline's ignore list names), lets the real worker
 # process it into the real PostgreSQL, and checks that the ignored folder is
 # passed over, the views, the FLAC copies, the sandbox, the database roles,
-# every dashboard query, the unit that processes everything again, and
-# Grafana itself: data sources, plugins, dashboards, and the alert rules
-# actually being evaluated. At the end it switches the machine to mock mode
+# every dashboard query, the unit that processes everything again (from the
+# FLAC copies, while the raw files cannot be read), and Grafana itself: data
+# sources, plugins, dashboards, and the alert rules actually being
+# evaluated. At the end it switches the machine to mock mode
 # (a specialisation) and checks that the mock timer writes files that the
 # worker processes, while the worker still cannot write there, and that old
 # synthetic files and their copies are deleted. Before the machine boots it
@@ -726,7 +727,26 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(sql("SELECT count(*) FROM files"), str(N_FILES), "rows were lost or duplicated")
         t.assertEqual(sql("SELECT count(*) FROM file_timeline"), str(N_FILES), "role grafana lost its rights")
 
-    with subtest("poldq-reprocess processes every file again, then the worker is back"):
+    with subtest("poldq-reprocess processes every file again from its FLAC copy, then the worker is back"):
+        # The worker is stopped first, so that no row changes between the
+        # look at the rows below and the reprocess. The unit starts it again.
+        machine.succeed("systemctl stop poldq-start.timer poldq.service")
+        t.assertEqual(sql("SELECT message FROM heartbeat WHERE worker = 'poldq'"), "stopped")
+        # Every file has a kept copy and the size and time stored, so no raw
+        # file may be opened: none can be read meanwhile. chmod changes
+        # neither the size nor the modification time.
+        raw_files = f"{ARCHIVE}/{RUN}/*.tdms"
+        (mode,) = set(machine.succeed(f"stat --format %a {raw_files}").split())
+        # A checksum of each table a file has rows in: of every row, but for
+        # when and how its files row was made.
+        stored = " UNION ALL ".join(
+            f"SELECT '{table}', md5(string_agg(row_text, ',' ORDER BY row_text))"
+            f" FROM (SELECT (to_jsonb(a_row) - 'processed_at' - 'from_copy')::text AS row_text FROM {table} a_row) AS r"
+            for table in ["files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low",
+                          "spectrogram", "detected_lines", "compression"]
+        )
+        stored_before = sql(stored)
+        machine.succeed(f"chmod a-r {raw_files}")
         started_at = sql("SELECT now()")
         # Returns when "poldq once --all" has ended, and fails if it failed.
         try:
@@ -734,12 +754,22 @@ pkgs.testers.runNixOSTest {
         except Exception:
             show_logs("poldq-reprocess.service")
             raise
+        finally:
+            machine.succeed(f"chmod {mode} {raw_files}")
         t.assertEqual(
-            sql(f"SELECT count(*) FROM files WHERE processed_at > '{started_at}'"),
+            sql(f"SELECT count(*) FROM files WHERE processed_at > '{started_at}' AND from_copy"),
             str(N_FILES),
-            "not every file was processed again",
+            "not every file was processed again from its copy",
         )
+        t.assertEqual(sql(stored), stored_before, "a stored row changed, or a compression row was made anew")
         t.assertEqual(sql("SELECT count(*) FROM files"), str(N_FILES), "rows were lost or duplicated")
+        # What the unit wrote at the end says so too.
+        summary = f"pass done: {N_FILES} stored ({N_FILES} from their FLAC copies), 0 failed"
+        machine.wait_until_succeeds(
+            "journalctl --no-pager --unit poldq-reprocess.service"
+            f" | grep --fixed-strings --quiet {shlex.quote(summary)}",
+            timeout=60,
+        )
         # The unit stopped the worker and the timer while it ran; systemd
         # starts both again when it ends.
         machine.wait_until_succeeds("systemctl is-active poldq.service", timeout=120)

@@ -6,6 +6,7 @@ import json
 import math
 import multiprocessing
 import os
+import re
 import shutil
 import signal
 import stat
@@ -986,6 +987,326 @@ def test_a_fault_in_the_copy_itself_is_an_error_of_the_file(make_cfg, synth_arch
     assert records[0][1]["error"] == "FLAC copy failed: ZeroDivisionError: bug in the round trip"
 
 
+# -- a file processed again, from its kept FLAC copy ------------------------------------
+
+def same_numbers(records) -> list:
+    """The records as stored, without what every pass writes anew
+    (files.processed_at and files.from_copy) and without the compression row."""
+    out = []
+    for table, row in records:
+        row = store.prepare(table, row)
+        if table == "files":
+            out.append((table, {k: v for k, v in row.items() if k not in ("processed_at", "from_copy")}))
+        elif table != "compression":
+            out.append((table, row))
+    return out
+
+
+def copy_row(records) -> dict:
+    """The compression row as stored."""
+    assert records[-1][0] == "compression"
+    return store.prepare("compression", records[-1][1])
+
+
+def kept_after(records) -> store.KeptCopy | None:
+    """What the store gives the next pass of the file (Store.kept_copy)."""
+    stored = JsonlStore(io.StringIO())
+    stored.write_file(records)
+    files = records[0][1]
+    return stored.kept_copy(files["path"], files["size_bytes"], files["mtime"])
+
+
+@pytest.fixture
+def stored_once(make_cfg, synth_archive, tmp_path):
+    """A good file in tmp_path/archive, processed once: (cfg, candidate, its records)."""
+    _, by_kind, _ = synth_archive
+    path = tmp_path / "archive" / "Run1" / by_kind["good"].name
+    path.parent.mkdir(parents=True)
+    shutil.copy2(by_kind["good"], path)
+    cfg, candidate = make_cfg(), candidate_for(tmp_path / "archive", path)
+    return cfg, candidate, worker.process_file(cfg, candidate)
+
+
+def test_a_file_processed_again_is_computed_from_its_copy_and_not_from_its_raw_file(
+        stored_once, synth_archive, codec, tmp_path, monkeypatch, caplog):
+    cfg, candidate, first = stored_once
+    path = tmp_path / "archive" / candidate.path
+    # Other samples, of the same size and modification time: only a read of
+    # the raw file could tell.
+    other = synth_archive[2][-1].path
+    assert other.read_bytes() != path.read_bytes() and other.stat().st_size == candidate.size_bytes
+    mtime = path.stat().st_mtime_ns
+    shutil.copyfile(other, path)
+    os.utime(path, ns=(mtime, mtime))
+    assert candidate_for(tmp_path / "archive", path) == candidate
+    monkeypatch.setattr(codec, "read_tdms", lambda *args, **kwargs: pytest.fail("the raw file was read"))
+    with caplog.at_level("WARNING"):
+        again = worker.process_file(cfg, candidate, kept_after(first))
+    assert caplog.records == []
+    assert (first[0][1]["from_copy"], again[0][1]["from_copy"]) == (False, True)
+    assert same_numbers(again) == same_numbers(first)
+    assert copy_row(again) == copy_row(first)                   # carried over, every column
+
+
+@pytest.mark.parametrize("kind", ["good", "spiky", "unclosed"])
+def test_a_pass_from_the_copy_stores_what_a_read_of_the_raw_file_stores(make_cfg, synth_archive, tmp_path, kind):
+    _, by_kind, _ = synth_archive
+    source = by_kind["good" if kind == "unclosed" else kind]
+    path = tmp_path / "archive" / "Run1" / source.name
+    if kind == "unclosed":
+        write_as_the_recorder(path, source, "unclosed")
+    else:
+        path.parent.mkdir(parents=True)
+        shutil.copy2(source, path)
+    cfg, candidate = make_cfg(), candidate_for(tmp_path / "archive", path)
+    first = worker.process_file(cfg, candidate)
+    raw = worker.process_file(cfg, candidate)
+    again = worker.process_file(cfg, candidate, kept_after(first))
+    assert (raw[0][1]["from_copy"], again[0][1]["from_copy"]) == (False, True)
+    assert same_numbers(again) == same_numbers(raw) == same_numbers(first)
+    assert copy_row(again) == copy_row(first)
+    readable = {row["detail"] for table, row in again + raw if table == "checks" and row["name"] == "readable"}
+    assert readable == {worker.UNCLOSED_NOTE.format(100_000) if kind == "unclosed" else None}
+
+
+@not_root
+def test_a_raw_file_that_cannot_be_read_is_processed_again_from_its_copy(stored_once, tmp_path):
+    cfg, candidate, first = stored_once
+    path = tmp_path / "archive" / candidate.path
+    path.chmod(0o000)
+    try:
+        again = worker.process_file(cfg, candidate, kept_after(first))
+        unread = worker.process_file(cfg, candidate)
+    finally:
+        path.chmod(0o644)
+    assert again[0][1]["from_copy"] and same_numbers(again) == same_numbers(first)
+    # Read without its copy, the file gives an error: so the pass above did not read it.
+    assert unread[0][1]["error"].startswith("PermissionError: ")
+
+
+def test_the_rules_for_keeping_a_copy_go_by_the_size_of_the_raw_file(stored_once, make_cfg):
+    # The copy is smaller than its raw file; it is the raw file that counts.
+    _, candidate, first = stored_once
+    kept = kept_after(first)
+    assert kept.compression["flac_bytes"] < candidate.size_bytes
+    again = worker.process_file(make_cfg(compression={"min_bytes": candidate.size_bytes}), candidate, kept)
+    assert again[0][1]["from_copy"] is True
+
+
+def test_the_properties_of_a_copy_are_compared_as_they_are_stored(make_cfg, tmp_path):
+    # Stored, NaN and infinity become null, and NUL characters go (store.clean).
+    root = tmp_path / "archive"
+    odd = {"gain": float("nan"), "limit": float("inf"), "note": "a\x00b"}
+    samples = np.random.default_rng(0).integers(-2000, 2000, size=50_000) * 1.25e-4
+    path = write_tdms(root / "Run1" / "TDMS_20260401_100000.tdms", ["Channel"], {**GOOD_PROPS, **odd}, samples)
+    cfg, candidate = make_cfg(), candidate_for(root, path)
+    first = worker.process_file(cfg, candidate)
+    stored = store.prepare("files", first[0][1])["props"]
+    assert {key: stored[key] for key in odd} == {"gain": None, "limit": None, "note": "ab"}
+    again = worker.process_file(cfg, candidate, kept_after(first))
+    assert again[0][1]["from_copy"] is True and same_numbers(again) == same_numbers(first)
+
+
+def damage(kind: str, flac: Path, codec, monkeypatch) -> None:
+    """Make the kept copy `flac` other than its row describes, on the disk
+    or (a sample) as the copy path reads it."""
+    sidecar = flac.with_suffix(".json")
+    if kind == "a sample":
+        decode_flac = codec.decode_flac
+
+        def decode_once_wrong(path):
+            monkeypatch.setattr(codec, "decode_flac", decode_flac)  # only the first read
+            samples, meta = decode_flac(path)
+            samples.view("<u8")[0] ^= 1
+            return samples, meta
+
+        monkeypatch.setattr(codec, "decode_flac", decode_once_wrong)
+    elif kind == "a byte of the FLAC file":
+        data = bytearray(flac.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        flac.write_bytes(data)
+    elif kind == "no FLAC file":
+        flac.unlink()
+    elif kind == "no sidecar":
+        sidecar.unlink()
+    elif kind == "neither file":
+        flac.unlink()
+        sidecar.unlink()
+    elif kind == "the FLAC file cut short":
+        os.truncate(flac, flac.stat().st_size // 2)
+    else:                                       # the sidecar names other samples, in as many bytes
+        text = sidecar.read_text()
+        sidecar.write_text(text.replace(json.loads(text)["data_xxh64"], "0" * 16))
+
+
+# How each kind of damage (see damage) is refused.
+REFUSED_BECAUSE = {
+    "a sample": r"its samples have data_xxh64 \w{16}, its row \w{16}$",
+    "a byte of the FLAC file": "(it cannot be decoded: |it decodes to |its samples have data_xxh64 )",
+    "no FLAC file": "it cannot be found: FileNotFoundError: ",
+    "no sidecar": "it cannot be found: FileNotFoundError: ",
+    "neither file": "it cannot be found: FileNotFoundError: ",
+    "the FLAC file cut short": r"its files have \d+ and \d+ bytes, its row \d+ and \d+$",
+    "the sidecar names other samples": r"its sidecar has data_xxh64 0{16}, its row has \w{16}$",
+}
+
+
+@pytest.mark.parametrize("kind", REFUSED_BECAUSE)
+def test_a_copy_that_is_not_what_its_row_describes_is_made_anew_from_the_raw_file(
+        stored_once, codec, tmp_path, monkeypatch, caplog, kind):
+    cfg, candidate, first = stored_once
+    flac = tmp_path / "compressed" / copy_row(first)["flac_path"]
+    damage(kind, flac, codec, monkeypatch)
+    with caplog.at_level("WARNING"):
+        again = worker.process_file(cfg, candidate, kept_after(first))
+    refused, removed = [record.getMessage() for record in caplog.records]
+    refusal = f"the FLAC copy of {candidate.path} is not used, so the raw file is read: "
+    assert refused.startswith(refusal) and re.match(REFUSED_BECAUSE[kind], refused[len(refusal):]), refused
+    gone = "it is gone" if kind == "neither file" else "it was removed"
+    assert removed == f"the FLAC copy of {candidate.path} is not what its row describes: {gone}"
+    assert again[0][1]["from_copy"] is False and same_numbers(again) == same_numbers(first)
+    c = copy_row(again)
+    assert (c["status"], c["flac_path"], c["verified"]) == ("done", copy_row(first)["flac_path"], True)
+    assert c["encode_s"] is not None                            # made anew, from the samples read
+    # The new copy holds the samples, and the next pass is computed from it.
+    assert worker.process_file(cfg, candidate, kept_after(again))[0][1]["from_copy"] is True
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EIO], ids=errno.errorcode.get)
+def test_a_refused_copy_stays_while_the_raw_file_cannot_be_read_either(stored_once, codec, tmp_path,
+                                                                     monkeypatch, code):
+    # A copy that does not read back right may be sound (a disk that failed
+    # for a moment), and then it holds the only samples at hand.
+    cfg, candidate, first = stored_once
+    before = snapshot(tmp_path / "compressed")
+    damage("a sample", tmp_path / "compressed" / copy_row(first)["flac_path"], codec, monkeypatch)
+
+    def read_tdms(path, *args, **kwargs):
+        raise OSError(code, os.strerror(code), str(path))
+
+    monkeypatch.setattr(codec, "read_tdms", read_tdms)
+    if code in worker.SHARE_ERRORS:
+        with pytest.raises(OSError):
+            worker.process_file(cfg, candidate, kept_after(first))
+    else:
+        (_, f), *_ = worker.process_file(cfg, candidate, kept_after(first))
+        assert f["error"].startswith("PermissionError: ") and f["from_copy"] is False
+    assert snapshot(tmp_path / "compressed") == before
+
+
+@pytest.mark.parametrize("change, sections, why, status", [
+    (lambda kept: replace(kept, compression={**kept.compression, "codec": "polonaise-flac 1 sha256:0123456789abcdef"}),
+     {}, "it was made by codec polonaise-flac 1 sha256:0123456789abcdef, this is ", "done"),
+    (lambda kept: replace(kept, compression={**kept.compression, "flac_path": "elsewhere.flac"}),
+     {}, "it is kept as elsewhere.flac, not where this worker keeps it", "done"),
+    (lambda kept: replace(kept, read_note="the reader said something else"),
+     {}, "its 'readable' check says 'the reader said something else', which this worker does not write", "done"),
+    (lambda kept: replace(kept, read_note=worker.UNCLOSED_NOTE.format(kept.n_samples + 1)),
+     {}, "its 'readable' check says 'the last segment was never closed; all 100001 samples up to ", "done"),
+    (lambda kept: replace(kept, props={**kept.props, "wf_start_time": "2026-04-01T08:00:00.25Z"}),
+     {}, "the channel properties in its sidecar differ from the stored ones", "done"),
+    (lambda kept: kept, {"enabled": False}, f"a read of the raw file would not keep it: {worker.COPIES_OFF}", "skipped"),
+    (lambda kept: kept, {"min_bytes": 10**9},
+     "a read of the raw file would not keep it: smaller than compression.min_bytes", "skipped"),
+], ids=["codec", "place", "readable", "readable, another count", "properties stored", "copies off",
+        "min_bytes"])
+def test_a_copy_that_may_be_sound_is_left_to_the_read_of_the_raw_file(
+        stored_once, make_cfg, codec, tmp_path, caplog, change, sections, why, status):
+    # Something other than the copy itself has changed: the codec, how this
+    # worker keeps copies or writes notes, the stored properties (as an older
+    # worker words them), the rules. A read of the raw file stores what it
+    # always does, and checks the copy if it uses it.
+    _, candidate, first = stored_once
+    cfg = make_cfg(compression=sections)
+    before = snapshot(tmp_path / "compressed")
+    with caplog.at_level("WARNING"):
+        again = worker.process_file(cfg, candidate, change(kept_after(first)))
+    (refused,) = [record.getMessage() for record in caplog.records]
+    assert refused.startswith(f"the FLAC copy of {candidate.path} is not used, so the raw file is read: {why}")
+    assert again[0][1]["from_copy"] is False and same_numbers(again) == same_numbers(first)
+    c = copy_row(again)
+    assert (c["status"], c["codec"]) == (status, worker.compress.codec_id(codec))
+    assert snapshot(tmp_path / "compressed") == before          # used as it is, or left alone
+    assert c["encode_s"] is None or status == "skipped"         # (a copy that is not kept is made in a scratch folder)
+
+
+def test_a_copy_whose_sidecar_was_changed_is_made_anew_when_the_file_is_tried_again(stored_once, tmp_path):
+    # Its properties differ from the stored ones, so the read of the raw file
+    # decides; they differ from the file's as well, so the copy goes (_round_trip).
+    cfg, candidate, first = stored_once
+    sidecar = (tmp_path / "compressed" / copy_row(first)["flac_path"]).with_suffix(".json")
+    sidecar.write_text(sidecar.read_text().replace("T08:00:00.250000", "T08:00:01.250000"))
+    again = worker.process_file(cfg, candidate, kept_after(first))
+    assert again[0][1]["from_copy"] is False and same_numbers(again) == same_numbers(first)
+    assert (copy_row(again)["status"], copy_row(again)["reason"]) == (
+        "failed", f"{worker.MISMATCH}the channel properties in its sidecar differ from the file's; it was removed")
+    assert kept_after(again) is None and known_after(again).only_copy_failed
+    retried = worker.process_file(cfg, candidate)
+    assert copy_row(retried)["status"] == "done" and copy_row(retried)["encode_s"] is not None
+    assert worker.process_file(cfg, candidate, kept_after(retried))[0][1]["from_copy"] is True
+
+
+def test_a_fault_in_reading_the_copy_leaves_it_alone_and_the_raw_file_is_read(
+        stored_once, tmp_path, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise ZeroDivisionError("bug in reading the copy")
+
+    cfg, candidate, first = stored_once
+    before = snapshot(tmp_path / "compressed")
+    monkeypatch.setattr(worker.compress, "decode_kept", broken)
+    with caplog.at_level("WARNING"):
+        again = worker.process_file(cfg, candidate, kept_after(first))
+    fault, refused = caplog.records
+    assert (fault.levelname, fault.getMessage()) == ("ERROR", f"reading the FLAC copy of {candidate.path} failed")
+    assert fault.exc_info is not None
+    assert refused.getMessage().endswith("so the raw file is read: ZeroDivisionError: bug in reading the copy")
+    assert again[0][1]["from_copy"] is False and same_numbers(again) == same_numbers(first)
+    assert copy_row(again)["encode_s"] is None and snapshot(tmp_path / "compressed") == before
+
+
+def test_a_refused_copy_is_freed_before_the_raw_file_is_read(stored_once, codec, monkeypatch):
+    # Memory is tight: the raw read must not find the samples of a refused
+    # copy still there.
+    cfg, candidate, first = stored_once
+    decode_flac, read_tdms = codec.decode_flac, codec.read_tdms
+    refs, alive = [], []
+
+    def decode(path):
+        samples, meta = decode_flac(path)
+        if not refs:
+            samples.view("<u8")[0] ^= 1                         # the copy path's read: refused
+        refs.append(weakref.ref(root_array(samples)))
+        return samples, meta
+
+    def read(path):
+        alive.append(refs[0]() is not None)
+        return read_tdms(path)
+
+    monkeypatch.setattr(codec, "decode_flac", decode)
+    monkeypatch.setattr(codec, "read_tdms", read)
+    gc.disable()
+    try:
+        again = worker.process_file(cfg, candidate, kept_after(first))
+    finally:
+        gc.enable()
+    assert alive == [False] and again[0][1]["from_copy"] is False
+
+
+@pytest.mark.parametrize("case", ["copies off", "small", "ends early", "analysis failed"])
+def test_a_file_without_a_kept_copy_is_read_from_the_raw_file(make_cfg, synth_archive, tmp_path, monkeypatch,
+                                                            case):
+    _, by_kind, _ = synth_archive
+    path = tmp_path / "archive" / "Run1" / by_kind["good"].name
+    path.parent.mkdir(parents=True)
+    raw = by_kind["good"].read_bytes()
+    path.write_bytes(raw[:-1] if case == "ends early" else raw)
+    sections = {"copies off": {"enabled": False}, "small": {"min_bytes": len(raw) + 1}}.get(case, {})
+    if case == "analysis failed":
+        monkeypatch.setattr(worker.metrics, "compute", lambda *args, **kwargs: 1 / 0)
+    records = worker.process_file(make_cfg(compression=sections), candidate_for(tmp_path / "archive", path))
+    assert kept_after(records) is None
+
+
 def test_startup_checks(make_cfg, tmp_path):
     worker.startup_checks(make_cfg())
     inside = str(tmp_path / "archive" / "flac")
@@ -1013,6 +1334,10 @@ def lines(out: io.StringIO) -> list[dict]:
 
 def stored_paths(out) -> list[str]:
     return [obj["row"]["path"] for obj in lines(out) if obj["table"] == "files"]
+
+
+def stored_from_copy(out) -> list[bool]:
+    return [obj["row"]["from_copy"] for obj in lines(out) if obj["table"] == "files"]
 
 
 @pytest.fixture
@@ -1056,13 +1381,16 @@ def test_loop_processes_new_files_and_skips_unchanged_ones(make_cfg, small_archi
     os.utime(target, (target.stat().st_atime, target.stat().st_mtime + 5))
     assert daemon.run_once() == (1, 0)
     assert stored_paths(out)[-1] == f"RunA/{target.name}"
+    # Each was read from its raw file: it is new, or may have changed.
+    assert stored_from_copy(out) == [False] * 5
 
-    # --all processes everything
+    # --all processes everything, from the copies
     assert daemon.run_once(reprocess_all=True) == (4, 0)
 
     # a new worker version makes every stored file stale
     monkeypatch.setattr(worker, "__version__", "next")
     assert daemon.run_once() == (4, 0)
+    assert stored_from_copy(out) == [False] * 5 + [True] * 8
 
 
 class Settings(JsonlStore):
@@ -1165,15 +1493,18 @@ def test_a_file_that_now_belongs_to_another_levitation_is_processed_again(make_c
 
 
 class Recording(JsonlStore):
-    """Remembers, in order, the files and heartbeats the worker stores."""
+    """Remembers, in order, the files and heartbeats the worker stores, and
+    the last records of each file."""
 
     def __init__(self):
         super().__init__(io.StringIO())
         self.calls: list[tuple[str, object]] = []
+        self.records: dict[str, list] = {}
 
     def write_file(self, records):
         super().write_file(records)
         self.calls.append(("file", records[0][1]["path"]))
+        self.records[records[0][1]["path"]] = records
 
     def heartbeat(self, row):
         super().heartbeat(row)
@@ -1216,7 +1547,7 @@ def test_heartbeat_at_every_scan_and_after_every_finished_file(make_cfg, small_a
             super().write_file(records)
 
     picky = Picky()
-    assert worker.Daemon(make_cfg(worker={"jobs": jobs}), picky).run_pass() == (2, 0, 1, 0)
+    assert worker.Daemon(make_cfg(worker={"jobs": jobs}), picky).run_pass() == (2, 0, 1, 0, 0)
     assert [kind for kind, _ in picky.calls].count("file") == 2
     assert all(kind == "beat" for (kind, _), (before, _) in zip(picky.calls[1:], picky.calls) if before == "file")
     messages = [beat["message"] for beat in picky.beats()]
@@ -1260,6 +1591,27 @@ def test_only_the_heartbeat_of_a_failed_pass_is_not_ok(make_cfg, small_archive, 
 
     with pytest.raises(store.StoreUnavailable, match="database unreachable"):
         worker.Daemon(make_cfg(), Down(io.StringIO())).run_once()
+
+
+def test_the_log_says_a_pass_is_done_only_after_its_last_heartbeat(make_cfg, small_archive, caplog):
+    # The journal of `poldq once` ends with the pass's summary, unless the pass failed.
+    class LostAtTheEnd(Recording):
+        lost = False
+
+        def heartbeat(self, row):
+            if self.lost and row["message"].startswith("pass done: "):
+                raise store.StoreUnavailable("database unreachable")
+            super().heartbeat(row)
+
+    recording = LostAtTheEnd()
+    daemon = worker.Daemon(make_cfg(), recording)
+    with caplog.at_level("INFO", logger="poldq.worker"):
+        assert daemon.run_once() == (3, 0)
+        recording.lost = True
+        with pytest.raises(store.StoreUnavailable):
+            daemon.run_once()
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("pass done: ")] == [
+        "pass done: 3 stored, 0 failed"]
 
 
 NOW = datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc)
@@ -1456,7 +1808,7 @@ def test_a_pass_that_takes_long_ends_early_and_the_next_one_takes_the_new_file_f
     root, files = small_archive
     out = io.StringIO()
     daemon = worker.Daemon(make_cfg(worker={"jobs": 2}), JsonlStore(out))
-    assert daemon.run_pass() == (1, 0, 0, 2)                    # a pass always starts one file
+    assert daemon.run_pass() == (1, 0, 0, 2, 0)                 # a pass always starts one file
     assert stored_paths(out) == [f"RunA/{files[2].path.name}"]
     assert [o["row"]["n_pending"] for o in lines(out) if o["table"] == "heartbeat"] == [3, 2]
 
@@ -1464,12 +1816,12 @@ def test_a_pass_that_takes_long_ends_early_and_the_next_one_takes_the_new_file_f
     arrived = synth.write_archive(tmp_path / "more", run="RunB", files=4, seconds=4.0, seed=4)[3]
     (root / "RunB").mkdir()
     shutil.copy2(arrived.path, root / "RunB" / arrived.path.name)
-    assert daemon.run_pass() == (1, 0, 0, 2)
+    assert daemon.run_pass() == (1, 0, 0, 2, 0)
     assert stored_paths(out)[-1] == f"RunB/{arrived.path.name}"  # before the two that were waiting
-    assert daemon.run_pass() == (1, 0, 0, 1)
-    assert daemon.run_pass() == (1, 0, 0, 0)
+    assert daemon.run_pass() == (1, 0, 0, 1, 0)
+    assert daemon.run_pass() == (1, 0, 0, 0, 0)
     assert stored_paths(out)[2:] == [f"RunA/{files[1].path.name}", f"RunA/{files[0].path.name}"]
-    assert daemon.run_pass() == (0, 0, 0, 0)
+    assert daemon.run_pass() == (0, 0, 0, 0, 0)
 
 
 def test_the_daemon_does_not_sleep_while_files_are_left_over(make_cfg, small_archive, monkeypatch):
@@ -1505,8 +1857,71 @@ def test_once_goes_on_until_nothing_is_left_and_all_takes_every_file_once(make_c
         messages = [beat["message"] for beat in recording.beats()]
         assert [m for m in messages if m.startswith("scan:")] == [
             f"scan: 3 files, {n} to process" for n in (3, 2, 1)]
-        assert (messages[-1], recording.beats()[-1]["n_pending"]) == ("pass done: 3 stored, 0 failed", 0)
+        stored = "3 stored (3 from their FLAC copies)" if reprocess_all else "3 stored"
+        assert (messages[-1], recording.beats()[-1]["n_pending"]) == (f"pass done: {stored}, 0 failed", 0)
     assert daemon.run_once() == (0, 0)
+
+
+def test_once_all_and_a_new_version_compute_every_file_from_its_copy(make_cfg, small_archive, monkeypatch):
+    _, files = small_archive
+    recording = Recording()
+    daemon = worker.Daemon(make_cfg(), recording)
+    assert daemon.run_once() == (3, 0)
+    first = dict(recording.records)
+    # The files swap their bytes and keep their sizes and times: read again,
+    # each would give other numbers.
+    contents = [f.path.read_bytes() for f in files]
+    assert len({len(content) for content in contents}) == 1 and len(set(contents)) == 3
+    for f, content in zip(files, contents[1:] + contents[:1]):
+        st = f.path.stat()
+        f.path.write_bytes(content)
+        os.utime(f.path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    def from_their_copies():
+        assert recording.records.keys() == first.keys()
+        for path, records in recording.records.items():
+            assert records is not first[path] and records[0][1]["from_copy"] is True, path
+            assert same_numbers(records) == same_numbers(first[path]) and copy_row(records) == copy_row(first[path])
+
+    del recording.calls[:]
+    assert daemon.run_once(reprocess_all=True) == (3, 0)
+    from_their_copies()
+    messages = [beat["message"] for beat in recording.beats()]
+    assert sorted(message for message in messages if message.startswith("stored ")) == sorted(
+        f"stored {path} from its FLAC copy" for path in first)
+    assert messages[-1] == "pass done: 3 stored (3 from their FLAC copies), 0 failed"
+    first = dict(recording.records)
+    # A new worker version: the running daemon takes every file again, and
+    # says how once it is idle.
+    monkeypatch.setattr(worker, "__version__", "next")
+    stop = threading.Event()
+    running = worker.Daemon(make_cfg(), recording, stop)
+    run_pass = running.run_pass
+    monkeypatch.setattr(running, "run_pass", lambda: (run_pass(), stop.set())[0])   # one pass, then stop
+    running.run_forever()
+    from_their_copies()
+    assert [beat["message"] for beat in recording.beats()][-2:] == [
+        "idle; last pass: 3 stored (3 from their FLAC copies), 0 failed", "stopped"]
+
+
+def test_a_copy_that_is_found_and_then_refused_is_not_counted_as_the_source(
+        make_cfg, small_archive, codec, tmp_path, monkeypatch):
+    # The store gives the pass a kept copy of each file, and the child
+    # refuses one of them: that file is read from its raw file, and the
+    # messages must say so. The damage is on the disk, where the child sees it.
+    recording = Recording()
+    daemon = worker.Daemon(make_cfg(), recording)
+    assert daemon.run_once() == (3, 0)
+    victim = sorted(recording.records)[0]
+    damage("the FLAC file cut short", tmp_path / "compressed" / copy_row(recording.records[victim])["flac_path"],
+           codec, monkeypatch)
+    del recording.calls[:]
+    assert daemon.run_once(reprocess_all=True) == (3, 0)
+    assert [recording.records[path][0][1]["from_copy"] for path in sorted(recording.records)] == [False, True, True]
+    messages = [beat["message"] for beat in recording.beats()]
+    assert sorted(message for message in messages if message.startswith("stored ")) == sorted(
+        f"stored {path}" if path == victim else f"stored {path} from its FLAC copy" for path in recording.records)
+    assert messages[-1] == "pass done: 3 stored (2 from their FLAC copies), 0 failed"
 
 
 @pytest.mark.parametrize("lost", ["once", "every time"])
@@ -1551,7 +1966,8 @@ def test_once_all_does_not_leave_a_file_without_a_result_with_its_old_rows(make_
         row = last_rows(recording._out, "files")[victim]
         assert (row["quality"], row["error"]) == ("bad", reason)
         assert [c.path for c in worker.choose_pending(candidates, recording.known(), in_an_hour)] == [victim]
-        assert (messages[-1], recording.beats()[-1]["n_pending"]) == ("pass done: 2 stored, 1 failed", 0)
+        assert (messages[-1], recording.beats()[-1]["n_pending"]) == (
+            "pass done: 2 stored (2 from their FLAC copies), 1 failed", 0)
 
 
 def test_unreadable_file_is_stored_as_bad_and_does_not_stop_the_others(make_cfg, small_archive):
@@ -1717,16 +2133,16 @@ def test_a_file_whose_rows_the_store_refuses_twice_is_recorded_as_failed(make_cf
 
     picky = Picky()
     daemon = worker.Daemon(make_cfg(), picky)
-    assert daemon.run_pass() == (2, 0, 1, 0)                # the first time: nothing, it is tried again
+    assert daemon.run_pass() == (2, 0, 1, 0, 0)             # the first time: nothing, it is tried again
     assert refused not in picky.known()
-    assert daemon.run_pass() == (0, 1, 0, 0)                # the second time in a row: a row that says so
+    assert daemon.run_pass() == (0, 1, 0, 0, 0)             # the second time in a row: a row that says so
     reason = "database refused the rows: ValueError: value out of range"
     row = last_rows(picky._out, "files")[refused]
     assert (row["quality"], row["error"], row["t_start"]) == ("bad", reason, None)
     assert last_rows(picky._out, "checks")[refused]["detail"] == reason
     assert [beat["message"] for beat in picky.beats()][-1] == f"not stored {refused}: {reason}"
     assert picky.beats()[-1]["n_pending"] == 0
-    assert daemon.run_pass() == (0, 0, 0, 0)                # now it waits for the hourly retry
+    assert daemon.run_pass() == (0, 0, 0, 0, 0)             # now it waits for the hourly retry
     assert picky.known()[refused].failed is True
 
     # `poldq once` gives the file its second attempt itself, and counts it as failed.
@@ -1748,6 +2164,27 @@ def test_an_unreachable_store_ends_the_pass(make_cfg, small_archive, jobs):
     # with two jobs a second file was in flight: it was waited for, not abandoned
     assert multiprocessing.active_children() == []
     assert not [p for p in (small_archive[0].parent / "compressed").rglob(".tmp-*")]
+
+
+def test_a_lookup_of_a_kept_copy_that_fails_reads_the_raw_file_unless_the_store_is_down(
+        make_cfg, small_archive, caplog):
+    class Faulty(Recording):
+        error = ValueError("value out of range")       # e.g. a psycopg DataError
+
+        def kept_copy(self, path, size_bytes, mtime):
+            raise self.error
+
+    faulty = Faulty()
+    daemon = worker.Daemon(make_cfg(), faulty)
+    with caplog.at_level("ERROR"):
+        assert daemon.run_once() == (3, 0)
+        assert daemon.run_once(reprocess_all=True) == (3, 0)
+    assert {records[0][1]["from_copy"] for records in faulty.records.values()} == {False}
+    assert sorted(r.getMessage() for r in caplog.records if r.name == "poldq.worker") == sorted(
+        2 * [f"could not look up the FLAC copy of {path}; its raw file is read" for path in faulty.records])
+    faulty.error = store.StoreUnavailable("database unreachable")
+    with pytest.raises(store.StoreUnavailable):
+        daemon.run_once(reprocess_all=True)
 
 
 def test_a_missing_codec_fails_the_pass_and_is_not_blamed_on_the_files(make_cfg, small_archive, tmp_path):
@@ -2105,8 +2542,8 @@ def test_a_killed_child_does_not_hang_the_daemon(tmp_path, pipeline_repo):
     # still busy. (With a process pool this pass never returned.)
     found = run_passes(tmp_path, pipeline_repo, ["a_slow.tdms", "b_poison.tdms"], jobs=2, passes=1, timeout=60)
     assert found is not None, "the daemon was still stuck 60 s after a child had been killed"
-    # (stored, given up, failed, left)
-    assert [o["row"]["result"] for o in found if o["table"] == "pass"] == [[1, 0, 1, 0]]
+    # (stored, given up, failed, left, from copy)
+    assert [o["row"]["result"] for o in found if o["table"] == "pass"] == [[1, 0, 1, 0, 0]]
     assert [o["row"]["path"] for o in found if o["table"] == "files"] == ["RunA/a_slow.tdms"]
 
 
@@ -2119,7 +2556,7 @@ def test_a_file_whose_child_dies_is_recorded_and_holds_nothing_up(tmp_path, pipe
     # without a result are only tried again. Pass 2: no result again, so now
     # they are recorded (given up). Pass 3: nothing is left to do.
     assert [o["row"]["result"] for o in found if o["table"] == "pass"] == [
-        [3, 0, 3, 0], [0, 3, 0, 0], [0, 0, 0, 0]]
+        [3, 0, 3, 0, 0], [0, 3, 0, 0, 0], [0, 0, 0, 0, 0]]
     rows = [o["row"] for o in found if o["table"] == "files"]
     assert sorted(row["name"] for row in rows) == names          # every file once
     error = {row["name"]: row["error"] for row in rows}
@@ -2215,7 +2652,7 @@ def test_a_file_without_a_result_in_time_is_killed_and_tried_again(make_cfg, sta
     reason = "no result within 1 s (worker.file_timeout_s); its process was killed"
     # The first time: nothing is stored, and the file is still pending.
     started = time.monotonic()
-    assert daemon.run_pass() == (0, 0, 1, 0)
+    assert daemon.run_pass() == (0, 0, 1, 0, 0)
     assert time.monotonic() - started < 30          # it did not wait until the read was let go
     assert multiprocessing.active_children() == []
     assert [beat["message"] for beat in recording.beats()] == [
@@ -2223,7 +2660,7 @@ def test_a_file_without_a_result_in_time_is_killed_and_tried_again(make_cfg, sta
     assert recording.beats()[-1]["n_pending"] == 1 and stalled.path not in recording.known()
     # The second time in a row: stored as failed, with the reason.
     started = time.monotonic()
-    assert daemon.run_pass() == (0, 1, 0, 0)
+    assert daemon.run_pass() == (0, 1, 0, 0, 0)
     assert time.monotonic() - started < 30
     assert multiprocessing.active_children() == []
     row = last_rows(recording._out, "files")[stalled.path]
@@ -2267,7 +2704,7 @@ def test_a_child_that_answers_at_the_last_moment_is_not_killed(make_cfg, tmp_pat
     monkeypatch.setattr(worker, "connection", SimpleNamespace(wait=look_late_once))
     out = io.StringIO()
     daemon = worker.Daemon(make_cfg(worker={"file_timeout_s": 1}), JsonlStore(out))
-    assert daemon.run_pass() == (1, 0, 0, 0)
+    assert daemon.run_pass() == (1, 0, 0, 0, 0)
     assert stored_paths(out) == [f"RunA/{f.path.name}"]
     assert len(timeouts) == 1 and 0 <= timeouts[0] <= 1     # the wait was to end when the second was up
 
@@ -2282,7 +2719,7 @@ def test_without_a_limit_every_child_is_waited_for_as_long_as_it_takes(make_cfg,
 
     monkeypatch.setattr(worker, "connection", SimpleNamespace(wait=wait))
     daemon = worker.Daemon(make_cfg(worker={"file_timeout_s": 0}), JsonlStore(io.StringIO()))
-    assert daemon.run_pass() == (3, 0, 0, 0)
+    assert daemon.run_pass() == (3, 0, 0, 0, 0)
     assert timeouts and set(timeouts) == {None}
 
 
@@ -2650,7 +3087,7 @@ def test_a_child_is_waited_for_even_if_ctrl_c_arrives_while_it_starts(make_cfg, 
     assert sorted(p.suffix for p in compressed.rglob("*") if p.is_file()) == [".flac", ".json"]
     assert stored_paths(out) == []                                 # the pass itself was given up
     monkeypatch.setattr(worker, "_start", real_start)
-    assert daemon.run_pass() == (3, 0, 0, 0)                       # and the next one finds everything
+    assert daemon.run_pass() == (3, 0, 0, 0, 0)                    # and the next one finds everything
 
 
 def test_a_child_that_cannot_be_started_fails_the_pass_cleanly(make_cfg, small_archive, monkeypatch):

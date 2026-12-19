@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 
 from poldq import store
 from poldq.config import BEGINNING, Levitation, Mode
-from poldq.store import JsonlStore, Known, PostgresStore
+from poldq.store import JsonlStore, KeptCopy, Known, PostgresStore
 
 T0 = datetime(2026, 4, 1, 8, 0, 0, 250000, tzinfo=timezone.utc)
 PATH = "Run01_2026_April/TDMS_20260401_100000.tdms"
@@ -147,6 +147,55 @@ def test_jsonl_store_remembers_failures_as_known_sql_defines_them():
     assert known_after("ValueError: not a TDMS file", "failed") == (True, False)
     assert "(f.error IS NOT NULL OR coalesce(c.status = 'failed', false)) AS failed," in store.KNOWN_SQL
     assert "(f.error IS NULL AND coalesce(c.status = 'failed' AND c.verified, false)) AS only_copy_failed, " in store.KNOWN_SQL
+
+
+def kept_records(files=(), readable=(), compression=()) -> list:
+    """The records of a file whose numbers came from its kept FLAC copy,
+    with changes to its files row, its 'readable' check and its compression
+    row; None in place of the changes of a check or a compression row leaves
+    that row out."""
+    rows = [("files", {**records()[0][1], "n_samples": 10, "data_xxh64": "0123456789abcdef", **dict(files)})]
+    if readable is not None:
+        rows.append(("checks", {"path": PATH, "name": "readable", "quality": "good", "value": None,
+                                "detail": "the last segment was never closed", **dict(readable)}))
+    if compression is not None:
+        rows.append(("compression", {"path": PATH, "status": "done", "encoding": "indexed", "bits_per_sample": 16,
+                                     "flac_bytes": 7, "sidecar_bytes": 3, "exact": True,
+                                     "data_xxh64": "0123456789abcdef", "at": T0, "verified": True,
+                                     "flac_path": "Run01_2026_April/TDMS_20260401_100000.flac",
+                                     "codec": "polonaise-flac 2", **dict(compression)}))
+    return rows
+
+
+def test_jsonl_store_gives_a_kept_copy_as_kept_copy_sql_defines_it():
+    def kept_copy(*args, size_bytes=240_000_292, mtime=T0):
+        s = JsonlStore(io.StringIO())
+        s.write_file(kept_records(*args))
+        return s.kept_copy(PATH, size_bytes, mtime)
+
+    kept = kept_copy()
+    assert kept == KeptCopy(10, {"wf_increment": 2e-4, "bad": None, "text": "ab"}, "the last segment was never closed",
+                            store.prepare("compression", kept_records()[2][1]))
+    assert list(kept.compression) == list(store.TABLES["compression"])     # every column, cleaned as stored
+    assert kept_copy({}, {"detail": None}).read_note is None
+    # Not with another size or time: the raw file has changed.
+    assert kept_copy(size_bytes=240_000_293) is None and kept_copy(mtime=T0 + timedelta(microseconds=1)) is None
+    for not_kept in [({"error": "time_base: ahead"},), ({}, {"quality": "bad"}), ({}, None),
+                     ({}, {}, {"status": "skipped"}), ({}, {}, {"status": "failed"}), ({}, {}, {"verified": False}),
+                     ({}, {}, {"verified": None}), ({}, {}, {"exact": False}), ({}, {}, {"flac_path": None}),
+                     ({}, {}, {"data_xxh64": "fedcba9876543210"}), ({"data_xxh64": None}, {}, {"data_xxh64": None}),
+                     ({}, {}, None)]:
+        assert kept_copy(*not_kept) is None, not_kept
+    # The file read again with the same size and time, and now in error: the
+    # store holds the new rows only, and no kept copy.
+    s = JsonlStore(io.StringIO())
+    s.write_file(kept_records())
+    assert s.kept_copy(PATH, 240_000_292, T0) == kept
+    s.write_file(kept_records({"error": "time_base: ahead"}, {"quality": "bad"}, None))
+    assert s.kept_copy(PATH, 240_000_292, T0) is None
+    assert "AND c.data_xxh64 = f.data_xxh64" in store.KEPT_COPY_SQL
+    assert " f.error IS NULL AND r.quality = 'good' AND c.status = 'done' AND c.verified AND c.exact AND " \
+           "c.flac_path IS NOT NULL " in store.KEPT_COPY_SQL
 
 
 def test_jsonl_other_tables():
@@ -317,6 +366,18 @@ def test_known_heartbeat_and_bands(fake_db):
 
     s.close()
     assert fake_db["connections"][0].closed
+
+
+def test_kept_copy_is_one_query_by_path_size_and_time(fake_db):
+    s = fake_db["store"]
+    compression = tuple(f"value of {column}" for column in store.TABLES["compression"])
+    s._connection().results += [[(10, {"wf_increment": 2e-4}, None, *compression)], [None]]
+    assert s.kept_copy(PATH, 240_000_292, T0) == KeptCopy(10, {"wf_increment": 2e-4}, None,
+                                                          dict(zip(store.TABLES["compression"], compression)))
+    assert s.kept_copy(PATH, 240_000_292, T0) is None                     # no such row
+    assert [entry[1:3] for entry in fake_db["log"] if entry[0] == "execute"] == [
+        (store.KEPT_COPY_SQL, (PATH, 240_000_292, T0))] * 2
+    assert fake_db["log"].count("BEGIN") == fake_db["log"].count("COMMIT") == 2
 
 
 def test_status_gives_each_heartbeat_by_column_name(fake_db):

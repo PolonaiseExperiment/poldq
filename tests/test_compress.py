@@ -645,10 +645,73 @@ def test_remove_bundle_removes_the_sidecar_first(codec, dirs, monkeypatch):
     removed = []
     real_unlink = os.unlink
     monkeypatch.setattr(compress.os, "unlink", lambda path: (removed.append(Path(path).name), real_unlink(path)))
-    compress.remove_bundle(flac)
+    assert compress.remove_bundle(flac) is True
     assert removed == ["TDMS_20260401_100000.json", "TDMS_20260401_100000.flac"]
     assert everything_under(dirs[1]) == ["Run01_2026_April", "Run01_2026_April/sub"]
-    compress.remove_bundle(flac)                                       # gone already: no error
+    assert compress.remove_bundle(flac) is False                       # gone already: no error
+
+
+def test_a_kept_copy_is_read_back_by_its_row_alone(codec, dirs):
+    # A file processed again: no raw samples to compare with, only the
+    # number and the hash of those the copy was made of.
+    samples = grid_signal()
+    row = run(codec, samples, dirs)
+    decoded = compress.decode_kept(codec, dirs[1] / row["flac_path"], row, samples.size)
+    assert decoded.samples.tobytes() == samples.tobytes() and decoded.samples.dtype == np.dtype("<f8")
+    assert (decoded.group, decoded.channel) == ("Group", "Channel")
+    assert decoded.props == PROPS and decoded.decode_s >= 0
+
+
+def decode_one_bit_wrong(codec):
+    """The codec, but every copy reads back with one bit of its first sample flipped."""
+    def decode_flac(path):
+        samples, meta = codec.decode_flac(path)
+        samples.view("<u8")[0] ^= 1
+        return samples, meta
+
+    return types.SimpleNamespace(decode_flac=decode_flac, data_xxh64=codec.data_xxh64,
+                                 deserialize_props=codec.deserialize_props)
+
+
+@pytest.mark.parametrize("changes, n_samples, match", [
+    ({"data_xxh64": "0123456789abcdef"}, 60_000, r"^its sidecar has data_xxh64 \w{16}, its row has 0123456789abcdef$"),
+    ({}, 59_999, "^it decodes to 60000 samples, 59999 are stored$"),
+    ({"flac_bytes": 1}, 60_000, r"^its files have \d+ and \d+ bytes, its row 1 and \d+$"),
+    ({"sidecar_bytes": 1}, 60_000, r"^its files have \d+ and \d+ bytes, its row \d+ and 1$"),
+    ({"encoding": "fixed_point"}, 60_000, "^its sidecar has encoding '(affine_codes|indexed)', its row 'fixed_point'$"),
+    ({"bits_per_sample": 8}, 60_000, r"^its sidecar has bits_per_sample \d+, its row 8$"),
+], ids=["data_xxh64", "n_samples", "flac_bytes", "sidecar_bytes", "encoding", "bits_per_sample"])
+def test_a_kept_copy_its_row_does_not_describe_is_a_mismatch(codec, dirs, changes, n_samples, match):
+    samples = grid_signal()
+    row = run(codec, samples, dirs)
+    with pytest.raises(compress.CopyMismatch, match=match):
+        compress.decode_kept(codec, dirs[1] / row["flac_path"], {**row, **changes}, n_samples)
+
+
+def test_a_kept_copy_that_was_damaged_is_a_mismatch(codec, dirs):
+    samples = grid_signal()
+    row = run(codec, samples, dirs)
+    flac = dirs[1] / row["flac_path"]
+    sidecar = flac.with_suffix(".json")
+    with pytest.raises(compress.CopyMismatch, match=r"^its samples have data_xxh64 \w{16}, its row \w{16}$"):
+        compress.decode_kept(decode_one_bit_wrong(codec), flac, row, samples.size)
+    written = sidecar.read_text()
+    for properties, match in ((None, "^its sidecar has no channel properties$"),
+                              ({"wf_start_time": {"t": "dt64", "v": "never"}}, "^its channel properties cannot be read: ")):
+        sidecar.write_text(json.dumps({**json.loads(written), "channel_properties": properties}))
+        with pytest.raises(compress.CopyMismatch, match=match):
+            compress.decode_kept(codec, flac, {**row, "sidecar_bytes": sidecar.stat().st_size}, samples.size)
+    sidecar.write_text(written)
+    for gone in (sidecar, flac):
+        moved = gone.with_name("elsewhere")
+        gone.rename(moved)
+        with pytest.raises(compress.CopyMismatch, match="^it cannot be found: FileNotFoundError: "):
+            compress.decode_kept(codec, flac, row, samples.size)
+        moved.rename(gone)
+    compress.decode_kept(codec, flac, row, samples.size)                # whole again
+    os.truncate(flac, row["flac_bytes"] // 2)
+    with pytest.raises(compress.CopyMismatch, match="^its files have "):  # refused before it is decoded
+        compress.decode_kept(codec, flac, row, samples.size)
 
 
 # -- the rules for a copy, and its parts ----------------------------------------------

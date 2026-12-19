@@ -182,6 +182,20 @@ def test_known_reads_columns_that_exist(schema):
         assert column in schema.tables[tables[alias]], (alias, column)
 
 
+def test_kept_copy_reads_a_file_its_copy_and_its_readable_check(schema):
+    stmt = parse_one(store.KEPT_COPY_SQL)
+    # KeptCopy is built from the columns in this order.
+    outputs = [target.name or target.val.fields[-1].sval for target in stmt.targetList]
+    assert outputs == ["n_samples", "props", "detail", *store.TABLES["compression"]]
+    # Inner joins: a file without a kept copy or a 'readable' check gives no row.
+    (join,) = stmt.fromClause
+    assert join.jointype.name == join.larg.jointype.name == "JOIN_INNER"
+    sides = (join.larg.larg, join.larg.rarg, join.rarg)
+    assert {side.alias.aliasname: side.relname for side in sides} == {"f": "files", "c": "compression",
+                                                                       "r": "checks"}
+    assert_columns_exist(store.KEPT_COPY_SQL, schema.columns)
+
+
 def test_the_configuration_changes_its_own_rows_and_the_workers(schema):
     from pglast.stream import RawStream
 

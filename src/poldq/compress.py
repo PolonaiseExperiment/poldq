@@ -9,7 +9,8 @@ copy on disk that matched the samples read from the raw file bit for bit
 (decode_verified; the flow is worker._round_trip). The copy is kept under
 compression.output_root when the rules allow it (keep_problem). Otherwise
 it is made in a scratch directory (scratch_directory), read back and
-deleted.
+deleted. A file processed again is computed from its kept copy alone, if
+that still decodes to those samples (decode_kept; worker._kept_samples).
 
 Rules this module guarantees:
 
@@ -19,6 +20,8 @@ Rules this module guarantees:
   are written under temporary names in the destination directory and renamed.
 * A copy counts only once it has been read back from the disk and found
   equal, bit for bit, to the samples that were read.
+* A kept copy stands in for the raw file only while it is the bundle its
+  row describes and decodes to the number of samples and the hash stored.
 """
 
 from __future__ import annotations
@@ -62,7 +65,7 @@ class CopyMismatch(Exception):
 
 class Decoded(NamedTuple):
     """A bundle read back from the disk and found equal to the samples read
-    (decode_verified)."""
+    (decode_verified), or to the samples its row describes (decode_kept)."""
 
     samples: np.ndarray     # float64, decoded from the .flac on disk
     props: dict             # the channel properties in the sidecar
@@ -340,16 +343,21 @@ def keep_problem(cfg: Compression, *, size_bytes: int, time_base: TimeBase,
     return None
 
 
+def flac_path(rel_path: str) -> str:
+    """Where the kept copy of the file `rel_path` is, relative to the output root."""
+    rel = PurePosixPath(rel_path)
+    return (rel.parent / f"{rel.stem}.flac").as_posix()
+
+
 def kept_fields(rel_path: str, flac_bytes: int, sidecar_bytes: int, *, size_bytes: int,
                 n_samples: int) -> dict:
     """The columns of a `compression` row that describe a kept bundle."""
-    rel = PurePosixPath(rel_path)
     return {
         "flac_bytes": flac_bytes,
         "sidecar_bytes": sidecar_bytes,
         "ratio": size_bytes / (flac_bytes + sidecar_bytes),
         "bits_on_disk": flac_bytes * 8 / n_samples,
-        "flac_path": (rel.parent / f"{rel.stem}.flac").as_posix(),     # relative to output_root
+        "flac_path": flac_path(rel_path),
     }
 
 
@@ -462,6 +470,46 @@ def write_bundle(codec, samples: np.ndarray, props: dict, group: str, channel: s
     return out
 
 
+def _decode(codec, flac: Path, data_hash: str, whose: str) -> tuple[np.ndarray, dict]:
+    """The samples and the sidecar of the bundle `flac`, read from the disk.
+
+    Raises CopyMismatch if it cannot be decoded, if its sidecar does not
+    name `data_hash` (`whose` says whose hash that is) or if the samples are
+    not float64. MemoryError is raised as it is.
+    """
+    # Read what is on the disk, not what is still in memory from writing it.
+    _forget_cached(flac)
+    _forget_cached(flac.with_suffix(".json"))
+    try:
+        samples, meta = codec.decode_flac(flac)
+    except MemoryError:
+        raise
+    except Exception as exc:
+        raise CopyMismatch(f"it cannot be decoded: {type(exc).__name__}: {exc}") from None
+    if not isinstance(meta, dict) or meta.get("data_xxh64") != data_hash:
+        found = meta.get("data_xxh64") if isinstance(meta, dict) else None
+        raise CopyMismatch(f"its sidecar has data_xxh64 {found}, {whose} {data_hash}")
+    if not isinstance(samples, np.ndarray) or samples.dtype != np.dtype("<f8"):
+        raise CopyMismatch(f"it decodes to {getattr(samples, 'dtype', type(samples).__name__)}, not float64")
+    return samples, meta
+
+
+def _decoded(codec, samples: np.ndarray, meta: dict, started: float) -> Decoded:
+    """The Decoded of samples read back with the sidecar `meta`, whose
+    channel properties must be there and readable (else CopyMismatch)."""
+    properties = meta.get("channel_properties")
+    if not isinstance(properties, dict):
+        raise CopyMismatch("its sidecar has no channel properties")
+    try:
+        properties = codec.deserialize_props(properties)
+    except MemoryError:
+        raise
+    except Exception as exc:
+        raise CopyMismatch(f"its channel properties cannot be read: {type(exc).__name__}: {exc}") from None
+    return Decoded(samples, properties, meta.get("group_name"), meta.get("channel_name"),
+                   time.perf_counter() - started)
+
+
 def decode_verified(codec, flac: Path, reference: np.ndarray, data_hash: str) -> Decoded:
     """Read the bundle `flac` (and its sidecar) back from the disk.
 
@@ -473,23 +521,9 @@ def decode_verified(codec, flac: Path, reference: np.ndarray, data_hash: str) ->
     decoded at all is a mismatch too. MemoryError is raised as it is.
     """
     started = time.perf_counter()
-    sidecar = flac.with_suffix(".json")
-    # Read what is on the disk, not what is still in memory from writing it.
-    _forget_cached(flac)
-    _forget_cached(sidecar)
-    try:
-        decoded, meta = codec.decode_flac(flac)
-    except MemoryError:
-        raise
-    except Exception as exc:
-        raise CopyMismatch(f"it cannot be decoded: {type(exc).__name__}: {exc}") from None
-    if not isinstance(meta, dict) or meta.get("data_xxh64") != data_hash:
-        found = meta.get("data_xxh64") if isinstance(meta, dict) else None
-        raise CopyMismatch(f"its sidecar has data_xxh64 {found}, the samples read have {data_hash}")
-    float64 = np.dtype("<f8")
-    if not isinstance(decoded, np.ndarray) or decoded.dtype != float64 or reference.dtype != float64:
-        raise CopyMismatch(f"it decodes to {getattr(decoded, 'dtype', type(decoded).__name__)}, "
-                           f"the samples read are {reference.dtype}; both must be float64")
+    if reference.dtype != np.dtype("<f8"):
+        raise CopyMismatch(f"the samples read are {reference.dtype}; they must be float64")
+    decoded, meta = _decode(codec, flac, data_hash, "the samples read have")
     if decoded.shape != reference.shape:
         raise CopyMismatch(f"it decodes to {decoded.size} samples, {reference.size} were read")
     # Bitwise, through views of the same bytes as unsigned integers.
@@ -498,25 +532,51 @@ def decode_verified(codec, flac: Path, reference: np.ndarray, data_hash: str) ->
         raise CopyMismatch(f"{np.count_nonzero(differ)} of {reference.size} samples differ from "
                            f"the samples read, the first at index {int(np.argmax(differ))}")
     del differ
-    properties = meta.get("channel_properties")
-    if not isinstance(properties, dict):
-        raise CopyMismatch("its sidecar has no channel properties")
+    return _decoded(codec, decoded, meta, started)
+
+
+def decode_kept(codec, flac: Path, row: dict, n_samples: int) -> Decoded:
+    """Read the kept bundle `flac` back from the disk by its `compression`
+    row alone, without the raw file (worker._kept_samples).
+
+    Raises CopyMismatch unless it is the bundle the row describes: both its
+    files there with the row's sizes, a sidecar that names the row's
+    data_xxh64, encoding and bits per sample, and `n_samples` float64
+    samples whose codec.data_xxh64 is the row's. That is the hash of the
+    samples read from the raw file when the copy was made, and the copy
+    matched them bit for bit then. MemoryError is raised as it is.
+    """
+    started = time.perf_counter()
     try:
-        properties = codec.deserialize_props(properties)
-    except MemoryError:
-        raise
-    except Exception as exc:
-        raise CopyMismatch(f"its channel properties cannot be read: {type(exc).__name__}: {exc}") from None
-    return Decoded(decoded, properties, meta.get("group_name"), meta.get("channel_name"),
-                   time.perf_counter() - started)
+        sizes = (flac.stat().st_size, flac.with_suffix(".json").stat().st_size)
+    except OSError as exc:
+        raise CopyMismatch(f"it cannot be found: {type(exc).__name__}: {exc}") from None
+    # A copy cut short, or written over, is refused before it is decoded.
+    if sizes != (row["flac_bytes"], row["sidecar_bytes"]):
+        raise CopyMismatch(f"its files have {sizes[0]} and {sizes[1]} bytes, its row "
+                           f"{row['flac_bytes']} and {row['sidecar_bytes']}")
+    samples, meta = _decode(codec, flac, row["data_xxh64"], "its row has")
+    for key in ("encoding", "bits_per_sample"):
+        if meta.get(key) != row[key]:
+            raise CopyMismatch(f"its sidecar has {key} {meta.get(key)!r}, its row {row[key]!r}")
+    if samples.shape != (n_samples,):
+        raise CopyMismatch(f"it decodes to {samples.size} samples, {n_samples} are stored")
+    found = codec.data_xxh64(samples)
+    if found != row["data_xxh64"]:
+        raise CopyMismatch(f"its samples have data_xxh64 {found}, its row {row['data_xxh64']}")
+    return _decoded(codec, samples, meta, started)
 
 
-def remove_bundle(flac: Path) -> None:
+def remove_bundle(flac: Path) -> bool:
     """Remove the bundle `flac`: its sidecar first, because the sidecar's
     presence marks a bundle complete, then the FLAC file. A file that is not
-    there is no error."""
+    there is no error. Returns whether there was anything to remove."""
+    removed = False
     for path in (flac.with_suffix(".json"), flac):
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
+        else:
+            removed = True
+    return removed

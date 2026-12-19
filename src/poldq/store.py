@@ -34,7 +34,7 @@ TABLES: dict[str, tuple[str, ...]] = {
         "mean", "std", "rms", "min", "max",
         "n_levels", "adc_step", "effective_bits", "n_nonfinite", "trailing_zeros",
         "quality", "props", "error", "processed_at", "worker_version", "data_xxh64",
-        "levitation", "filled_at",
+        "levitation", "filled_at", "from_copy",
     ),
     "checks": ("path", "name", "quality", "value", "detail"),
     "chunks": ("path", "t", "rms", "p2p", "kurtosis",
@@ -254,11 +254,29 @@ class Known:
     moved: bool = False
 
 
+@dataclass(frozen=True)
+class KeptCopy:
+    """What the store holds about a file whose numbers came from its kept
+    FLAC copy: enough to compute them again from that copy alone, and to
+    check that it is the copy they came from (worker._kept_samples)."""
+
+    n_samples: int
+    props: dict                 # files.props, as stored
+    read_note: str | None       # the detail of its 'readable' check, which is good
+    compression: dict           # its compression row, every column, as stored
+
+
 class Store:
     """The interface both stores implement."""
 
     def known(self) -> dict[str, Known]:
         """{path: Known} of every stored file."""
+        raise NotImplementedError
+
+    def kept_copy(self, path: str, size_bytes: int, mtime: datetime) -> KeptCopy | None:
+        """What the store holds of file `path` if it was stored with this size
+        and modification time and its numbers came from its kept FLAC copy
+        (KEPT_COPY_SQL); else None."""
         raise NotImplementedError
 
     def write_file(self, records: list[Record]) -> None:
@@ -307,6 +325,7 @@ class JsonlStore(Store):
     def __init__(self, out):
         self._out = out
         self._known: dict[str, Known] = {}
+        self._kept: dict[str, KeptCopy | None] = {}
         self._levitations: tuple[Levitation, ...] = ()
 
     def _write(self, table: str, row: dict) -> None:
@@ -331,6 +350,13 @@ class JsonlStore(Store):
                                   files["processed_at"], failed=error or copy_failed,
                                   only_copy_failed=copy_failed and not error
                                   and bool(compression.get("verified")))
+        self._kept[path] = _kept_copy(records)
+
+    def kept_copy(self, path, size_bytes, mtime):
+        known = self._known.get(path)
+        if known is None or (known.size_bytes, known.mtime) != (size_bytes, mtime):
+            return None
+        return self._kept[path]
 
     def heartbeat(self, row):
         self._write("heartbeat", row)
@@ -346,6 +372,18 @@ class JsonlStore(Store):
 
     def levitations(self):
         return self._levitations
+
+
+def _kept_copy(records: list[Record]) -> KeptCopy | None:
+    """The KeptCopy of one file's records, by the rule of KEPT_COPY_SQL."""
+    files = prepare("files", next(row for table, row in records if table == "files"))
+    copy = prepare("compression", next((row for table, row in records if table == "compression"), {}))
+    readable = next((row for table, row in records if table == "checks" and row["name"] == "readable"), {})
+    if not (files["error"] is None and readable.get("quality") == "good" and copy["status"] == "done"
+            and copy["verified"] and copy["exact"] and copy["flac_path"] is not None
+            and copy["data_xxh64"] is not None and copy["data_xxh64"] == files["data_xxh64"]):
+        return None
+    return KeptCopy(files["n_samples"], files["props"], readable["detail"], copy)
 
 
 # -- PostgreSQL ------------------------------------------------------------------
@@ -381,6 +419,18 @@ KNOWN_SQL = (
     "(f.t_start IS NOT NULL AND (f.levitation, f.filled_at) IS DISTINCT FROM (SELECT (l.name, l.filled_at) "
     "FROM levitations l WHERE l.since <= f.t_start ORDER BY l.since DESC LIMIT 1)) AS moved "
     "FROM files f LEFT JOIN compression c ON c.path = f.path")
+# What Store.kept_copy reads: the facts of a file whose numbers came from its
+# kept FLAC copy, a bundle that was read back and matched, while the file has
+# the size and modification time stored. Its 'readable' check is good: a copy
+# is kept only of a file read cleanly (compress.keep_problem). A file whose
+# analysis failed has no numbers, and so nothing to check a copy against.
+KEPT_COPY_SQL = (
+    "SELECT f.n_samples, f.props, r.detail, " + ", ".join(f"c.{column}" for column in TABLES["compression"])
+    + " FROM files f JOIN compression c ON c.path = f.path"
+    " JOIN checks r ON r.path = f.path AND r.name = 'readable'"
+    " WHERE f.path = %s AND f.size_bytes = %s AND f.mtime = %s AND f.error IS NULL AND r.quality = 'good'"
+    " AND c.status = 'done' AND c.verified AND c.exact AND c.flac_path IS NOT NULL"
+    " AND c.data_xxh64 = f.data_xxh64")
 
 
 # The modes a person edited, with the time and owner of their levitation:
@@ -513,6 +563,16 @@ class PostgresStore(Store):
             cur.execute(KNOWN_SQL)
             return {path: Known(*facts) for path, *facts in cur.fetchall()}
         return self._run(work)
+
+    def kept_copy(self, path, size_bytes, mtime):
+        def work(cur):
+            cur.execute(KEPT_COPY_SQL, (path, size_bytes, mtime))
+            return cur.fetchone()
+        row = self._run(work)
+        if row is None:
+            return None
+        n_samples, props, read_note, *compression = row
+        return KeptCopy(n_samples, props, read_note, dict(zip(TABLES["compression"], compression)))
 
     def write_file(self, records):
         """Replace all rows of one file, then give its detected lines to the

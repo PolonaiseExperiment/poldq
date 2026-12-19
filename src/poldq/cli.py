@@ -108,8 +108,7 @@ def _daemon(cfg, once: bool, reprocess_all: bool = False) -> int:
             if not once:
                 daemon.run_forever()
                 return 0
-            stored, failed = daemon.run_once(reprocess_all)
-            log.info("pass done: %d stored, %d failed", stored, failed)
+            _, failed = daemon.run_once(reprocess_all)
             # Files of bad quality are a normal result. Only files that could
             # not be processed at all make the pass a failure.
             return 1 if failed else 0

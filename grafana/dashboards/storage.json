@@ -120,7 +120,7 @@
       "id": 1,
       "gridPos": {
         "h": 5,
-        "w": 10,
+        "w": 8,
         "x": 0,
         "y": 0
       },
@@ -216,13 +216,13 @@
       "id": 2,
       "gridPos": {
         "h": 5,
-        "w": 6,
-        "x": 10,
+        "w": 8,
+        "x": 8,
         "y": 0
       },
       "type": "stat",
       "title": "FLAC copies read back",
-      "description": "The files whose data starts in the time range, by the round trip through FLAC that every file makes from 0.3.0 on: its copy is written, read back from the disk and compared with the raw data, and the file's numbers are computed from the copy as read back. 'verified': equal bit for bit. That includes copies that are not kept (copies off, a small file, no usable time base, a full disk), which make the round trip in a scratch folder. 'not verified': no copy could be made and read back equal, so the file has no numbers; red from 1. The reason is in the table below; a file with status failed is tried again every hour. 'not read back': processed by a worker older than 0.3.0.",
+      "description": "The files whose data starts in the time range, by the round trip through FLAC that every file makes from 0.3.0 on: its copy is written, read back from the disk and compared with the raw data, and the file's numbers are computed from the copy as read back. 'verified': equal bit for bit. That includes copies that are not kept (copies off, a small file, no usable time base, a full disk), which make the round trip in a scratch folder. 'not verified': no copy could be made and read back equal, so the file has no numbers; red from 1. The reason is in the table below; a file with status failed is tried again every hour. 'not read back': processed by a worker older than 0.3.0. 'from the copy alone': processed again (a new worker version, a levitation added, poldq once --all) from the kept copy, without the raw file being read again; the copy must decode to the number of samples and the checksum stored.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -238,7 +238,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    count(*) FILTER (WHERE c.verified)::float8 AS verified,\n    count(*) FILTER (WHERE NOT c.verified)::float8 AS \"not verified\",\n    count(*) FILTER (WHERE c.verified IS NULL)::float8 AS \"not read back\"\nFROM compression c\nJOIN files f USING (path)\nWHERE $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})"
+          "rawSql": "SELECT\n    count(*) FILTER (WHERE c.verified)::float8 AS verified,\n    count(*) FILTER (WHERE NOT c.verified)::float8 AS \"not verified\",\n    count(*) FILTER (WHERE c.verified IS NULL)::float8 AS \"not read back\",\n    count(*) FILTER (WHERE f.from_copy)::float8 AS \"from the copy alone\"\nFROM compression c\nJOIN files f USING (path)\nWHERE $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})"
         }
       ],
       "fieldConfig": {
@@ -300,6 +300,18 @@
             "matcher": {
               "id": "byName",
               "options": "not read back"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "from the copy alone"
             },
             "properties": [
               {

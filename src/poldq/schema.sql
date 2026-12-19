@@ -86,12 +86,19 @@ CREATE TABLE IF NOT EXISTS files (
     -- start lies in; NULL in a file without a start time. And its filled_at
     -- as it was when the file's modes were read.
     levitation      text REFERENCES levitations (name) ON UPDATE CASCADE ON DELETE SET NULL,
-    filled_at       timestamptz
+    filled_at       timestamptz,
+    -- True if these rows were computed from the file's kept FLAC copy alone,
+    -- without reading the raw file again: the file was processed again with
+    -- the size and time stored, and its copy decoded to the number of
+    -- samples and the data_xxh64 stored. NULL in rows stored before this
+    -- column was added.
+    from_copy       boolean
 );
 ALTER TABLE files ADD COLUMN IF NOT EXISTS data_xxh64 text;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS levitation text
     REFERENCES levitations (name) ON UPDATE CASCADE ON DELETE SET NULL;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS filled_at timestamptz;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS from_copy boolean;
 CREATE INDEX IF NOT EXISTS files_run_t_start ON files (run, t_start);
 CREATE INDEX IF NOT EXISTS files_t_start ON files (t_start);
 
