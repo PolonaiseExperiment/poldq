@@ -72,12 +72,12 @@ NOT_TIME_RANGED = {("overview", "Worker"), ("overview", "Worker status"),
                    *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Panels that do not use the Run variable: those about the worker and the
 # newest data cover all runs (the wall displays show the overview's tiles),
-# the mode settings hold for every run, and the spectra of dashboard signal
-# are those of one file, which the File variable picks among the chosen runs.
+# and the mode settings hold for every run. (The spectra of dashboard signal
+# show one file, which the File variable picks among the chosen runs; they
+# use the Run variable for the file of a clicked time, see build.FILE_LINK.)
 # Every other panel must filter by run.
 NOT_RUN_FILTERED = {("overview", "Worker"), ("overview", "Worker status"),
-                    ("overview", "Newest data"), ("signal", "Amplitude spectrum of one file"),
-                    ("signal", "Low-frequency spectrum of one file"), ("signal", "Mode settings"),
+                    ("overview", "Newest data"), ("signal", "Mode settings"),
                     *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Template variables: name -> multi-value.
 VARIABLES_WANTED = {"run": True, "mode": True, "file": False}
@@ -85,6 +85,9 @@ VARIABLES_WANTED = {"run": True, "mode": True, "file": False}
 # that have them.
 WINDOW_BOXES = ["fmin", "fmax"]
 WINDOWED = {"signal", "precalibration"}
+# The hidden text-box variable of dashboard signal, which the URL alone
+# sets: the time of the point a link came from (build.FILE_LINK).
+CLICKED = "clicked"
 # Grafana reads at most this many rows from one SQL query (row_limit in the
 # [dataproxy] section of its configuration; 1,000,000 unless someone changed it).
 GRAFANA_ROW_LIMIT = 1_000_000
@@ -341,15 +344,17 @@ def test_variables():
     for name, dash in DASHBOARDS.items():
         variables = {v["name"]: v for v in dash["templating"]["list"]}
         assert "run" in variables, f"{name} has no run variable"
-        boxes = [v["name"] for v in variables.values() if v["type"] == "textbox"]
+        boxes = [v["name"] for v in variables.values() if v["type"] == "textbox" and v["hide"] == 0]
+        hidden = [v["name"] for v in variables.values() if v["type"] == "textbox" and v["hide"] != 0]
         assert boxes == (WINDOW_BOXES if name in WINDOWED else []), name
+        assert hidden == ([CLICKED] if name == "signal" else []), name
         for var_name, variable in variables.items():
-            if var_name in boxes:
+            if var_name in boxes + hidden:
                 continue
             assert var_name in multi, f"{name}: variable {var_name} is not in VARIABLES_WANTED"
             assert variable["multi"] is multi[var_name], f"{name}/${var_name}"
             assert variable["type"] == "query" and variable["query"]["rawSql"]
-        used |= set(variables) - set(boxes)
+        used |= set(variables) - set(boxes) - set(hidden)
         # A query may only use variables its own dashboard defines.
         for query in sqlcheck.find_queries(DASHBOARD_DIR / f"{name}.json"):
             for ref in re.findall(r"\$\{(\w+):sqlstring\}", query.raw):
@@ -362,6 +367,43 @@ def test_dashboards_link_to_each_other():
     for name, dash in DASHBOARDS.items():
         linked = {link["url"].removeprefix("/d/") for link in dash["links"]}
         assert linked == uids - {dash["uid"]}, name
+
+
+# Grafana's own quick ranges of the time picker (from, to, display), in its
+# order: packages/grafana-ui/src/components/DateTimePickers/options.ts, 13.3.2.
+GRAFANA_QUICK_RANGES = [
+    ("now-5m", "now", "Last 5 minutes"), ("now-15m", "now", "Last 15 minutes"),
+    ("now-30m", "now", "Last 30 minutes"), ("now-1h", "now", "Last 1 hour"), ("now-3h", "now", "Last 3 hours"),
+    ("now-6h", "now", "Last 6 hours"), ("now-12h", "now", "Last 12 hours"), ("now-24h", "now", "Last 24 hours"),
+    ("now-2d", "now", "Last 2 days"), ("now-7d", "now", "Last 7 days"), ("now-30d", "now", "Last 30 days"),
+    ("now-90d", "now", "Last 90 days"), ("now-6M", "now", "Last 6 months"), ("now-1y", "now", "Last 1 year"),
+    ("now-2y", "now", "Last 2 years"), ("now-5y", "now", "Last 5 years"),
+    ("now-1d/d", "now-1d/d", "Yesterday"), ("now-2d/d", "now-2d/d", "Day before yesterday"),
+    ("now-7d/d", "now-7d/d", "This day last week"), ("now-1w/w", "now-1w/w", "Previous week"),
+    ("now-1M/M", "now-1M/M", "Previous month"), ("now-1Q/fQ", "now-1Q/fQ", "Previous fiscal quarter"),
+    ("now-1y/y", "now-1y/y", "Previous year"), ("now-1y/fy", "now-1y/fy", "Previous fiscal year"),
+    ("now/d", "now/d", "Today"), ("now/d", "now", "Today so far"), ("now/w", "now/w", "This week"),
+    ("now/w", "now", "This week so far"), ("now/M", "now/M", "This month"), ("now/M", "now", "This month so far"),
+    ("now/y", "now/y", "This year"), ("now/y", "now", "This year so far"),
+    ("now/fQ", "now", "This fiscal quarter so far"), ("now/fQ", "now/fQ", "This fiscal quarter"),
+    ("now/fy", "now", "This fiscal year so far"), ("now/fy", "now/fy", "This fiscal year"),
+]
+
+
+def test_every_dashboard_offers_grafanas_quick_ranges_but_the_fiscal_ones():
+    """A dashboard that names quick ranges (timepicker.quick_ranges) gets them
+    in its time picker in place of Grafana's: transformSaveModelToScene.ts,
+    and through the server's conversion to the new dashboard schema
+    v1_to_v2alpha1.go and transformSaveModelSchemaV2ToScene.ts (13.3.2). The
+    same list on every dashboard: Grafana's, in its order and words, without
+    the fiscal ranges."""
+    wanted = [{"display": display, "from": start, "to": end}
+              for start, end, display in GRAFANA_QUICK_RANGES if "fiscal" not in display]
+    assert len(wanted) == len(GRAFANA_QUICK_RANGES) - 6 == 30
+    for name, dash in DASHBOARDS.items():
+        assert dash["timepicker"] == {"quick_ranges": wanted}, name
+        assert not [r for r in dash["timepicker"]["quick_ranges"]
+                    if "fiscal" in r["display"].lower() or "f" in r["from"] + r["to"]], name
 
 
 # --- panels ----------------------------------------------------------------------
@@ -975,8 +1017,9 @@ def as_grafana_sends_it(raw: str, time_from: str, time_to: str, **variables: lis
 
     ${name:sqlstring} becomes 'a','b' (an EMPTY string for no values), with
     ' doubled and " written \\" (sqlStringFormatter of @grafana/scenes); the
-    boxes of the frequency window are empty unless given. The time macros
-    become quoted RFC 3339 strings (macros.go of the data source).
+    boxes of the frequency window and the clicked time are empty unless
+    given. The time macros become quoted RFC 3339 strings (macros.go of the
+    data source).
     $__timeGroup is replaced only where its interval is written out ('1d');
     its fill argument is not part of the SQL.
     """
@@ -987,7 +1030,7 @@ def as_grafana_sends_it(raw: str, time_from: str, time_to: str, **variables: lis
     def quoted(value: str) -> str:
         return "'" + value.replace("'", "''").replace('"', '\\"') + "'"
 
-    variables = {box: [""] for box in WINDOW_BOXES} | variables
+    variables = {box: [""] for box in [*WINDOW_BOXES, CLICKED]} | variables
     sql = re.sub(r"\$\{(\w+):sqlstring\}", lambda m: ",".join(map(quoted, variables[m.group(1)])), raw)
     sql = re.sub(r"\$__timeFilter\(([^)]*)\)", rf"\1 BETWEEN '{time_from}' AND '{time_to}'", sql)
     sql = re.sub(r"\$__timeGroup\(([\w.]+), '(\w+)'(?:, [\w.-]+)?\)", time_group, sql)
@@ -1093,6 +1136,13 @@ def stand_in(real_views: tuple[str, ...] = ()) -> sqlite3.Connection:
     con.create_function("flags_of", -1, lambda *flags: " ".join(f for f in flags if f is not None))
     con.create_function("cardinality", 1, lambda flags: len(flags.split()))
     con.create_function("lpad", 3, lpad)
+    # substring(text, pattern) of PostgreSQL: the part that matches, or NULL.
+    # (SQLite's own substring takes a position.) to_timestamp: seconds since
+    # 1970 as the tests write times.
+    con.create_function("substring", 2, lambda text, pattern: None if text is None else next(
+        (m.group(0) for m in [re.search(pattern, text)] if m), None))
+    con.create_function("to_timestamp", 1, lambda seconds: None if seconds is None else datetime.fromtimestamp(
+        seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     con.create_aggregate("median", 1, Median)
     con.create_aggregate("most_common", 1, MostCommon)
     return con
@@ -1427,16 +1477,22 @@ def test_run_median_spectrum_is_taken_over_one_sample_rate():
     assert spectrum_rows(con, "R/chosen.tdms") == [(0.1, 1.0, pytest.approx(math.sqrt(2.0)))]
 
 
+# The two amplitude spectra of dashboard signal: on a linear frequency axis
+# with the modes marked, as on the wall, and every frequency on log axes.
+LINEAR = "Amplitude spectrum of one file"
+LOG_LOG = "Amplitude spectrum of one file, all frequencies (log-log)"
+
+
 def spectrum_rows(con: sqlite3.Connection, file: str) -> list[tuple]:
-    """What 'Amplitude spectrum of one file' returns for `file` over the last 24 hours."""
-    raw = panel_sql("signal", "Amplitude spectrum of one file")
+    """What the log-log amplitude spectrum returns for `file` over the last 24 hours."""
+    raw = panel_sql("signal", LOG_LOG)
     # SQLite has no percentile_cont; the aggregate `median` of stand_in() takes its place.
     raw, n = re.subn(r"percentile_cont\(0\.5\) WITHIN GROUP \(ORDER BY ([\w.]+)\)", r"median(\1)", raw)
     assert n == 1
     # Nor regexp_match: the boxes of the frequency window are empty.
     for box in WINDOW_BOXES:
         raw = raw.replace(build.box(box), "NULL")
-    return rows(con, as_grafana_sends_it(raw, *DAY, file=[file]))
+    return rows(con, as_grafana_sends_it(raw, *DAY, file=[file], run=[file.split("/")[0]]))
 
 
 def test_run_median_spectrum_reads_a_limited_number_of_files():
@@ -1445,10 +1501,11 @@ def test_run_median_spectrum_reads_a_limited_number_of_files():
     time range that is 6 million values for 30 days and 70 million for a
     year, on every refresh. So the median is taken over the newest files
     only, and the panel says how many."""
-    raw = panel_sql("signal", "Amplitude spectrum of one file")
+    raw = panel_sql("signal", LOG_LOG)
     limit = int(re.search(r"\bnewest AS \(.*?\bLIMIT (\d+)", raw, flags=re.DOTALL).group(1))
     assert limit * 1343 < 300_000
-    assert f"newest {limit}" in find_panel("signal", "Amplitude spectrum of one file")["description"]
+    for title in LINEAR, LOG_LOG:
+        assert f"newest {limit}" in find_panel("signal", title)["description"]
 
     con = stand_in()
     # Twice as many files as the limit, all in the time range: the older half
@@ -1890,17 +1947,22 @@ def test_the_precalibration_wall_shows_the_panels_of_the_others(dashboard, title
 
 def test_the_precalibration_spectra_are_those_of_the_signal_dashboard_for_the_newest_file():
     """The wall's spectra are Signal's queries with the newest file of the
-    chosen runs in place of the File variable."""
-    def with_file_variable(raw: str) -> str:
-        return re.sub(r"IN \(\n\s*SELECT n\.path\n.*?LIMIT 1\n\s*\)", "IN (${file:sqlstring})", raw, flags=re.DOTALL)
+    chosen runs in place of the file of the File variable; the curve of the
+    file is named for it."""
+    def the_file(raw: str) -> str:
+        raw = re.sub(r"IN \(\n\s*SELECT n\.path\n.*?LIMIT 1\n\s*\)", "IN (the file)", raw, flags=re.DOTALL)
+        raw = re.sub(r"IN \(\$\{file:sqlstring\}, \(\n\s*SELECT m\.path\n.*?LIMIT 1\n\s*\)\)", "IN (the file)", raw,
+                     flags=re.DOTALL)
+        return raw.replace('"newest file"', '"this file"')
 
-    low = find_panel("precalibration", "Low-frequency spectrum of the newest file")
-    assert with_file_variable(low["targets"][0]["rawSql"]) == panel_sql("signal", "Low-frequency spectrum of one file")
-    assert low["fieldConfig"] == find_panel("signal", "Low-frequency spectrum of one file")["fieldConfig"]
-    # The amplitude spectrum and its median, up to where the wall cuts it.
-    signal_start = panel_sql("signal", "Amplitude spectrum of one file").split(",\nasked AS (")[0]
-    for query in find_panel("precalibration", "Amplitude spectrum of the newest file")["targets"]:
-        assert with_file_variable(query["rawSql"]).startswith(signal_start + ",\ntop AS (")
+    for wall, signal in [("Low-frequency spectrum of the newest file", "Low-frequency spectrum of one file"),
+                         ("Amplitude spectrum of the newest file", LINEAR)]:
+        on_wall, on_signal = find_panel("precalibration", wall), find_panel("signal", signal)
+        assert len(on_wall["targets"]) == len(on_signal["targets"])
+        for mine, theirs in zip(on_wall["targets"], on_signal["targets"]):
+            assert "IN (the file)" in the_file(mine["rawSql"])
+            assert the_file(mine["rawSql"]) == the_file(theirs["rawSql"])
+        assert json.loads(the_file(json.dumps(on_wall["fieldConfig"]))) == on_signal["fieldConfig"]
 
 
 def test_the_calibration_tile_counts_the_modes_of_the_newest_levitation():
@@ -2961,10 +3023,14 @@ BEFORE_SPECTROGRAM = """
     GROUP BY 1, 2
     ORDER BY 1
 """
+# The linear spectrum of signal is new: with the file chosen, it returns what
+# the wall's spectrum returned before the boxes came for its newest file.
+BEFORE_LINEAR = [("precalibration", "Amplitude spectrum of the newest file", build.NEWEST_FILE.paths),
+                 ("signal", LINEAR, "${file:sqlstring}")]
 # (dashboard, title, number of the query) -> what it was before the boxes came
 BEFORE = {
     ("signal", "Spectrogram", 0): BEFORE_SPECTROGRAM,
-    ("signal", "Amplitude spectrum of one file", 0): BEFORE_SPECTRUM.format(paths="${file:sqlstring}") + """
+    ("signal", LOG_LOG, 0): BEFORE_SPECTRUM.format(paths="${file:sqlstring}") + """
         SELECT sel.freq_hz, sqrt(sel.psd) AS "this file", sqrt(nullif(med.psd, 0)) AS "run median"
         FROM sel
         LEFT JOIN med USING (freq_hz)
@@ -2973,11 +3039,10 @@ BEFORE = {
     """,
     ("signal", "Low-frequency spectrum of one file", 0): BEFORE_LOW.format(paths="${file:sqlstring}"),
     ("precalibration", "Spectrogram", 0): BEFORE_SPECTROGRAM,
-    ("precalibration", "Amplitude spectrum of the newest file", 0): BEFORE_NEWEST.format(
-        paths=build.NEWEST_FILE.paths) + """
+    **{(name, title, 0): BEFORE_NEWEST.format(paths=paths) + """
         SELECT freq_hz, "median of the time range", "newest file" FROM drawn ORDER BY freq_hz
-    """,
-    ("precalibration", "Amplitude spectrum of the newest file", 1): (BEFORE_NEWEST + """,
+    """ for name, title, paths in BEFORE_LINEAR},
+    **{(name, title, 1): (BEFORE_NEWEST + """,
     ends AS (
         SELECT min(least("median of the time range", "newest file")) AS y FROM drawn
         UNION ALL
@@ -2996,8 +3061,9 @@ BEFORE = {
     FROM marks m
     CROSS JOIN ends e
     ORDER BY m.n, m.f0_hz, e.y
-    """).format(paths=build.NEWEST_FILE.paths,
-                columns=", ".join(f'CASE m.n WHEN {n} THEN e.y END AS "f0 of mode {n}"' for n in range(1, 7))),
+    """).format(paths=paths, columns=", ".join(f'CASE m.n WHEN {n} THEN e.y END AS "f0 of mode {n}"'
+                                              for n in range(1, 7)))
+       for name, title, paths in BEFORE_LINEAR},
     ("precalibration", "Low-frequency spectrum of the newest file", 0): BEFORE_LOW.format(
         paths=build.NEWEST_FILE.paths),
 }
@@ -3084,7 +3150,8 @@ def test_each_panel_that_follows_the_boxes_says_so():
 # side of the point.
 NOT_A_NUMBER = ["abc", "15 Hz", "-5", "1e3", "'", '"', "\\'", "123456789012345678901234567890", "1.5.5", "NaN", " "]
 # (f min, f max) -> what each panel shows (None: as with empty boxes): the
-# spectrum of one file, the spectrum on the wall, the bands, the low end.
+# log-log spectrum of one file, the linear spectra (the wall's and the one of
+# signal, of the same file), the bands, the low end.
 WINDOW_CASES = {
     "a plain window": (("15", "70"), [16.1, 41.3125, 64.1875], [16.1, 41.3125, 64.1875], ["10", "20", "40"], None),
     "a decimal comma": (("41,3", "64,2"), [41.3125, 64.1875], [41.3125, 64.1875], ["40"], None),
@@ -3123,18 +3190,21 @@ def test_the_window_narrows_each_panel_and_a_window_with_nothing_in_it_is_ignore
         rows_ = window_rows(pg, panel_sql(dashboard, title), *boxes)
         return [freq for freq, *_ in rows_] if "spectrum" in title else sorted({b for _t, b, _v in rows_}, key=float)
 
-    assert shown("Amplitude spectrum of one file") == pytest.approx(spectrum or ALL_SPECTRUM)
+    assert shown(LOG_LOG) == pytest.approx(spectrum or ALL_SPECTRUM)
     assert shown("Amplitude spectrum of the newest file", "precalibration") == pytest.approx(newest or ALL_NEWEST)
+    assert shown(LINEAR) == pytest.approx(newest or ALL_NEWEST)
     assert shown("Spectrogram") == (bands or ALL_BANDS)
     assert shown("Low-frequency spectrum of one file") == pytest.approx(low or ALL_LOW)
 
 
-def test_the_wall_marks_only_the_modes_in_the_window_from_the_lowest_to_the_highest_point_drawn(pg):
+@pytest.mark.parametrize(("dashboard", "title"), [("precalibration", "Amplitude spectrum of the newest file"),
+                                                  ("signal", LINEAR)])
+def test_the_wall_marks_only_the_modes_in_the_window_from_the_lowest_to_the_highest_point_drawn(pg, dashboard, title):
     """Of the values drawn, the newest file has the lowest at 10 Hz (1) and
     the highest at 64.1875 Hz (8); 2 at 16.1, 100 and 150 Hz, and 4 at 41.3125
-    Hz. The medians lie between."""
+    Hz. The medians lie between. On signal, the newest file is the one chosen."""
     add_window_data(pg)
-    (_spectrum, markers) = find_panel("precalibration", "Amplitude spectrum of the newest file")["targets"]
+    (_spectrum, markers) = find_panel(dashboard, title)["targets"]
 
     def marks(fmin: str = "", fmax: str = "") -> list[tuple]:
         return [(f0, n, pytest.approx(y)) for f0, *ys in window_rows(pg, markers["rawSql"], fmin, fmax)
@@ -3149,6 +3219,229 @@ def test_the_wall_marks_only_the_modes_in_the_window_from_the_lowest_to_the_high
     assert marks("15", "50") == lines((2.0, 4.0), every[0])
     assert marks("100", "400") == []
     assert marks("170", "390") == marks()  # nothing in the window: ignored
+
+
+def test_the_linear_spectrum_of_signal_follows_the_file_variable(pg):
+    """Signal's linear spectrum is the wall's for the file chosen: up to 1.3
+    times the highest f0 of that file's levitation, with a line at each mode;
+    for a file of a levitation without modes, up to 500 Hz and no line."""
+    add_window_data(pg)
+    spectrum, markers = find_panel("signal", LINEAR)["targets"]
+
+    def drawn(query: dict, file: str) -> list[tuple]:
+        return pg.execute(as_grafana_sends_it(query["rawSql"], *DAY, run=["R"], file=[file])).fetchall()
+
+    old = drawn(spectrum, "R/old.tdms")
+    assert [f for f, _median, _file in old] == pytest.approx([10.0, 16.1, 41.3125, 60.0, 64.1875, 100.0, 150.0, 400.3])
+    assert [file for _f, _median, file in old] == [4.0] * 8
+    assert drawn(markers, "R/old.tdms") == []
+    assert [f for f, _median, _file in drawn(spectrum, "R/newest.tdms")] == pytest.approx(ALL_NEWEST)
+    assert sorted({f0 for f0, *_ in drawn(markers, "R/newest.tdms")}) == [41.3125, 64.1875, 89.5625]
+
+
+def test_each_spectrum_of_signal_says_when_to_use_the_other():
+    """The linear one for the modes, the log-log one for every frequency at once."""
+    linear, log_log = (find_panel("signal", title)["description"] for title in (LINEAR, LOG_LOG))
+    assert f"Use this panel for the modes; '{LOG_LOG}' beside it shows every frequency at once." in linear
+    assert f"For the modes themselves use '{LINEAR}' on the left" in log_log
+
+
+# --- from a point of a mode to its file ----------------------------------------------------
+# Each point of a plot with one line per mode links to dashboard signal,
+# which then shows the file of the point (build.FILE_LINK, clicked_file).
+# All times and names are invented.
+
+PER_MODE = [(name, panel) for name, panel in PANELS if shows_each_mode(panel)]
+
+
+def test_each_point_of_a_plot_of_the_modes_links_to_its_file_on_signal():
+    """A data link of the field, not one click: a click holds the tooltip,
+    which offers the link. It opens in the same tab and keeps the time range,
+    the runs and the modes; the time of the point goes to the hidden variable
+    `clicked` and to the File variable. Variables the link reads exist where
+    the panel is, those it sets exist on signal."""
+    assert sorted((name, panel["title"]) for name, panel in PER_MODE) == [
+        ("modes", "Force noise on each mode (aN/√Hz)"), ("modes", "Mode amplitude (rms of the line, volts)"),
+        ("modes", "Mode temperature (equipartition, kelvin)"),
+        ("precalibration", "Mode amplitude (rms of the line, volts)"),
+        ("precalibration", "Mode frequency, deviation from median"),
+        ("signal", "Detection noise beside each mode (pm/√Hz)"),
+        ("signal", "Mode SNR"), ("signal", "Mode frequency, deviation from median")]
+    signal = {v["name"]: v for v in DASHBOARDS["signal"]["templating"]["list"]}
+    for name, panel in PANELS:
+        links = panel["fieldConfig"]["defaults"].get("links", [])
+        if (name, panel) not in PER_MODE:
+            assert links == [], f"{name}/{panel['title']}"
+            continue
+        (link,) = links
+        assert link["title"] == "Open the file of this point on Signal"
+        assert link["targetBlank"] is False and "oneClick" not in link
+        address, query = link["url"].split("?")
+        assert address == "/d/" + DASHBOARDS["signal"]["uid"]
+        assert query.split("&") == ["${__url_time_range}", "${run:queryparam}", "${mode:queryparam}",
+                                    "var-clicked=${__value.time}", "var-file=${__value.time}"]
+        here = {v["name"] for v in DASHBOARDS[name]["templating"]["list"]}
+        assert {"run", "mode"} <= here & set(signal) and {CLICKED, "file"} <= set(signal)
+    assert (signal[CLICKED]["type"], signal[CLICKED]["hide"]) == ("textbox", 2)  # no box: set by the URL alone
+
+
+# The File variable as it was before the link came.
+FILE_BEFORE = """
+    SELECT
+        coalesce(f.name, '(no file in this time range)') AS __text,
+        coalesce(f.path, '(no file in this time range)') AS __value
+    FROM (SELECT 1) AS one
+    LEFT JOIN (
+        SELECT name, path, t_start
+        FROM files
+        WHERE t_end >= $__timeFrom()::timestamptz
+          AND t_start <= $__timeTo()::timestamptz
+          AND run IN (${run:sqlstring})
+        ORDER BY t_start DESC
+        LIMIT 1000
+    ) AS f ON true
+    ORDER BY f.t_start DESC
+"""
+# Run R: a and b one after the other, a pause of an hour, then c; a file
+# before the time range and one after it (as when the range ends before
+# now). Run S: d, over the pause, its chunks five minutes after those of R,
+# and e, short, inside c. Each file has a row of mode1 at the start of each
+# chunk, ten minutes apart. Run S is written first: of two rows at one time,
+# PostgreSQL then meets the one of S first, unless it orders them by path.
+CLICK_FILES = [("S/d.tdms", ago(hours=8, minutes=55), ago(hours=3, minutes=55)),
+               ("S/e.tdms", ago(hours=3, minutes=20), ago(hours=3, minutes=10)),
+               ("R/a.tdms", ago(hours=10), ago(hours=8)), ("R/b.tdms", ago(hours=8), ago(hours=6)),
+               ("R/c.tdms", ago(hours=5), ago(hours=3)), ("R/early.tdms", ago(hours=27), ago(hours=25)),
+               ("R/later.tdms", ago(hours=-2), ago(hours=-4))]
+CHUNK = timedelta(minutes=10)
+# Where a click lands -> (its time, the file of the point among run R, among
+# R and S; None: no file, as without a click)
+CLICKS = {
+    "inside a file": (ago(hours=9, minutes=3), "R/a.tdms", "R/a.tdms"),
+    "at the start of a file, the end of the one before": (ago(hours=8), "R/b.tdms", "R/b.tdms"),
+    "in the last chunk of a file": (ago(hours=8, minutes=3), "R/b.tdms", "R/b.tdms"),
+    "in a pause": (ago(hours=5, minutes=30), "R/c.tdms", "S/d.tdms"),
+    "before the first file": (ago(hours=12), "R/a.tdms", "R/a.tdms"),
+    "before the time range": (ago(hours=30), "R/a.tdms", "R/a.tdms"),
+    "in a long file, before a short one of another run": (ago(hours=3, minutes=30), "R/c.tdms", "R/c.tdms"),
+    "before two files with a row at one time": (ago(hours=3, minutes=25), "R/c.tdms", "R/c.tdms"),
+    "after the last file": (ago(hours=1), None, None),
+    "at the end of the last file": (ago(hours=3), None, None),
+}
+
+
+def chunk_starts(started: str, ended: str) -> list[datetime]:
+    """The start of each chunk of a file of CLICK_FILES."""
+    start, end = (datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) for t in (started, ended))
+    return [start + i * CHUNK for i in range(int((end - start) / CHUNK))]
+
+
+def add_click_files(conn) -> None:
+    """CLICK_FILES, each of the run its path starts with, and their rows of mode1."""
+    for path, started, ended in CLICK_FILES:
+        conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, worker_version)"
+                     " VALUES (%s, %s, %s, 1, now(), %s, %s, 5000.0, 'test')", (path, *path.split("/"), started, ended))
+        conn.cursor().executemany("INSERT INTO modes (path, t, mode, snr_db) VALUES (%s, %s, 'mode1', 20.0)",
+                                  [(path, t) for t in chunk_starts(started, ended)])
+
+
+def ms(time: str) -> str:
+    """A time as the link gives it: milliseconds since 1970."""
+    return str(int(datetime.strptime(time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()) * 1000)
+
+
+def file_options(conn, raw: str | None = None, **variables: list[str]) -> list[tuple]:
+    """The options (text, value) of the File variable over the last 24 hours."""
+    return conn.execute(as_grafana_sends_it(raw or variable_sql("signal", "file"), *DAY, **variables)).fetchall()
+
+
+@pytest.mark.parametrize(("clicked", "in_r", "in_r_and_s"), list(CLICKS.values()), ids=list(CLICKS))
+def test_the_file_of_the_clicked_time_comes_first_under_that_time(pg, clicked, in_r, in_r_and_s):
+    """So it is the default, and the link, which gives the File variable the
+    time as well, chooses it: also on a dashboard that Grafana keeps open
+    with an older choice. The other files follow as before. Without a file
+    for the time, the files are offered as without a click."""
+    add_click_files(pg)
+    for runs, chosen in [(["R"], in_r), (["R", "S"], in_r_and_s)]:
+        offered = file_options(pg, run=runs)
+        assert file_options(pg, clicked=[ms(clicked)], run=runs) == (offered if chosen is None else [
+            (chosen.split("/")[1], ms(clicked)), *(option for option in offered if option[1] != chosen)])
+
+
+@pytest.mark.parametrize("runs", [["R"], ["R", "S"]])
+def test_each_point_of_a_plot_of_the_modes_opens_a_file_with_rows_in_that_point(pg, runs):
+    """A point of a plot of the modes is made of the rows of a time bucket,
+    and its time is the start of the bucket. With buckets of 8 and 13
+    minutes some begin in the last chunk of a file and hold only rows of
+    the next file: the clicked time lies in a file that has no row in the
+    point. The file of the click has rows in the point all the same."""
+    add_click_files(pg)
+    rows_of = {path: chunk_starts(started, ended) for path, started, ended in CLICK_FILES if path.split("/")[0] in runs}
+    path_of = {path.split("/")[1]: path for path in rows_of}
+    begins_elsewhere = 0
+    for bucket in ("8m", "13m"):
+        raw = panel_sql("signal", "Mode SNR").replace("$__interval", f"'{bucket}'")
+        for start, _mode, _snr in pg.execute(as_grafana_sends_it(raw, *DAY, run=runs, mode=["mode1"])).fetchall():
+            clicked = str(int(start) * 1000)
+            begin = datetime.fromtimestamp(int(start), timezone.utc)
+            end = begin + timedelta(milliseconds=interval_ms(bucket))
+            in_point = {path for path, starts in rows_of.items() if any(begin <= t < end for t in starts)}
+            (name, value), *_others = file_options(pg, clicked=[clicked], run=runs)
+            assert value == clicked and path_of[name] in in_point, (bucket, begin)
+            begins_elsewhere += any(starts[0] <= begin < starts[-1] + CHUNK and path not in in_point
+                                    for path, starts in rows_of.items())
+    assert begins_elsewhere
+
+
+@pytest.mark.parametrize("clicked", ["", "12.5", "1234567890123456", *NOT_A_NUMBER])
+def test_without_a_click_the_file_variable_offers_what_it_did_before(pg, clicked):
+    """Nothing clicked, or anything but a whole number of milliseconds: the
+    files newest first, by their paths, and the placeholder without files."""
+    add_click_files(pg)
+    for runs in (["R"], ["R", "S"], ["T"]):
+        before = file_options(pg, FILE_BEFORE, run=runs)
+        assert before and file_options(pg, clicked=[clicked], run=runs) == before
+    assert file_options(pg, clicked=[ms(ago(hours=9))], run=["T"]) == [("(no file in this time range)",) * 2]
+
+
+def test_the_file_of_a_click_is_offered_among_more_than_a_thousand_files(pg):
+    """The list holds the newest 1000 files of the time range, and the file
+    of a click, the oldest here, comes first in it."""
+    pg.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, worker_version)"
+               " SELECT 'R/' || i || '.tdms', 'R', i || '.tdms', 1, now(), %s::timestamptz + i * interval '1 minute',"
+               " %s::timestamptz + (i + 1) * interval '1 minute', 5000.0, 'test' FROM generate_series(0, 1100) AS i",
+               (ago(hours=20), ago(hours=20)))
+    pg.execute("INSERT INTO modes (path, t, mode) SELECT path, t_start, 'mode1' FROM files")
+    clicked = ms(ago(hours=20))
+    options = file_options(pg, clicked=[clicked], run=["R"])
+    assert options[0] == ("0.tdms", clicked) and options[1] == ("1100.tdms", "R/1100.tdms") and len(options) == 1000
+
+
+def test_the_spectra_of_signal_show_the_file_of_the_clicked_time(pg):
+    """The File variable holds the time of the click; each panel that shows
+    the chosen file turns it into the file the variable names for it, and
+    shows nothing where it names none. A file picked afterwards is the only
+    one shown, while `clicked` still holds the time."""
+    add_click_files(pg)
+    for level, (path, *_times) in enumerate(CLICK_FILES, 1):
+        pg.execute("INSERT INTO spectra (path, freq_hz, psd) VALUES (%s, %s, %s)",
+                   (path, [10.0, 20.0], [float(level)] * 2))
+        pg.execute("INSERT INTO spectra_low (path, df_hz, psd) VALUES (%s, 0.25, %s)", (path, [float(level)] * 3))
+    spectra = [panel for panel in DASHBOARDS["signal"]["panels"] if "${file:sqlstring}" in json.dumps(panel["targets"])]
+    assert sorted(panel["title"] for panel in spectra) == [LINEAR, LOG_LOG, "Low-frequency spectrum of one file"]
+
+    def shown(query: dict, runs: list[str], file: str, clicked: str = "") -> list[tuple]:
+        return pg.execute(as_grafana_sends_it(query["rawSql"], *DAY, run=runs, file=[file],
+                                              clicked=[clicked])).fetchall()
+
+    for clicked, in_r, in_r_and_s in CLICKS.values():
+        for runs, chosen in [(["R"], in_r), (["R", "S"], in_r_and_s)]:
+            for panel in spectra:
+                for i, query in enumerate(panel["targets"]):
+                    wanted = shown(query, runs, chosen) if chosen else []
+                    assert shown(query, runs, ms(clicked)) == wanted, (clicked, panel["title"], i)
+                    assert wanted or i > 0 or not chosen  # the markers: no modes here
+                    assert shown(query, runs, "R/b.tdms", ms(clicked)) == shown(query, runs, "R/b.tdms")
 
 
 # --- Q per mode, from the volts alone --------------------------------------------------

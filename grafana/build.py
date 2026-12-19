@@ -98,6 +98,45 @@ SCHEMA_VERSION = 42
 # is the release the Grafana sources were read at.
 PLUGIN_VERSION = "13.3.1"
 GRID_COLUMNS = 24
+# The quick ranges of the time picker, on every dashboard: Grafana's own list
+# (options.ts of grafana-ui, 13.3.2), in its order and words, without its six
+# fiscal ranges. A fiscal year means nothing for these data, and Grafana's
+# starts in January, so "This fiscal year" would only be "This year" again
+# under another name.
+# Grafana shows this list in place of its own because each dashboard gives
+# it (timepicker.quick_ranges).
+QUICK_RANGES = [
+    ("Last 5 minutes", "now-5m", "now"),
+    ("Last 15 minutes", "now-15m", "now"),
+    ("Last 30 minutes", "now-30m", "now"),
+    ("Last 1 hour", "now-1h", "now"),
+    ("Last 3 hours", "now-3h", "now"),
+    ("Last 6 hours", "now-6h", "now"),
+    ("Last 12 hours", "now-12h", "now"),
+    ("Last 24 hours", "now-24h", "now"),
+    ("Last 2 days", "now-2d", "now"),
+    ("Last 7 days", "now-7d", "now"),
+    ("Last 30 days", "now-30d", "now"),
+    ("Last 90 days", "now-90d", "now"),
+    ("Last 6 months", "now-6M", "now"),
+    ("Last 1 year", "now-1y", "now"),
+    ("Last 2 years", "now-2y", "now"),
+    ("Last 5 years", "now-5y", "now"),
+    ("Yesterday", "now-1d/d", "now-1d/d"),
+    ("Day before yesterday", "now-2d/d", "now-2d/d"),
+    ("This day last week", "now-7d/d", "now-7d/d"),
+    ("Previous week", "now-1w/w", "now-1w/w"),
+    ("Previous month", "now-1M/M", "now-1M/M"),
+    ("Previous year", "now-1y/y", "now-1y/y"),
+    ("Today", "now/d", "now/d"),
+    ("Today so far", "now/d", "now"),
+    ("This week", "now/w", "now/w"),
+    ("This week so far", "now/w", "now"),
+    ("This month", "now/M", "now/M"),
+    ("This month so far", "now/M", "now"),
+    ("This year", "now/y", "now/y"),
+    ("This year so far", "now/y", "now"),
+]
 
 # --- time zone ------------------------------------------------------------------
 # The database stores UTC. Dashboards show Central European time: time axes
@@ -497,7 +536,7 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
                y_min: float | None = None, y_max: float | None = None,
                color: dict | None = None, line_at: float | None = None,
                min_interval: str | None = None, legend: bool = True,
-               overrides: list[dict] | None = None) -> dict:
+               overrides: list[dict] | None = None, per_mode: bool = False) -> dict:
     """Values over time. `style` is one of
 
     "points"        One point per row. For queries with one row per file:
@@ -511,6 +550,9 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
 
     `min_interval` is the smallest $__interval the panel asks for.
     `legend` False leaves the legend out.
+    `per_mode` True: one line per mode (column metric made from the mode's
+    name), in the colours of the modes (mode_colors()), and each point links
+    to its file on dashboard Signal (FILE_LINK).
     """
     if style == "points":
         custom = {"drawStyle": "points", "pointSize": 3, "showPoints": "always"}
@@ -530,7 +572,8 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
     custom["axisLabel"] = axis_label
     if log_y:
         custom["scaleDistribution"] = {"type": "log", "log": 10}
-    defaults: dict = {"unit": unit, "custom": custom, "color": color or fixed(SERIES_COLOR)}
+    defaults: dict = {"unit": unit, "custom": custom,
+                      "color": BY_MODE if per_mode else color or fixed(SERIES_COLOR)}
     if y_min is not None:
         defaults["min"] = y_min
     if y_max is not None:
@@ -539,10 +582,12 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
         # One dashed reference line. The base step is transparent on purpose.
         defaults["thresholds"] = thresholds(("transparent", None), (NEUTRAL, line_at))
         custom["thresholdsStyle"] = {"mode": "dashed"}
+    if per_mode:
+        defaults["links"] = [FILE_LINK]
     options = {"legend": LEGEND_ON if legend else LEGEND_OFF, "tooltip": {"mode": "multi", "sort": "none"}}
     extra = {"interval": min_interval} if min_interval else {}
     return panel("timeseries", title, description, w, query, "time_series",
-                 defaults, overrides or [], options, **extra)
+                 defaults, (overrides or []) + (mode_colors() if per_mode else []), options, **extra)
 
 
 def table(title: str, query: str, *, w: int, description: str,
@@ -1005,33 +1050,94 @@ def var_mode() -> dict:
     )
 
 
+# --- from a point of a mode to its file ----------------------------------------
+# Each point of a plot with one line per mode links to dashboard Signal
+# (FILE_LINK, see timeseries()). A click on the point holds its tooltip, and
+# the tooltip then offers the link. The link keeps the time range, the runs
+# and the modes, and gives the time of the point, in milliseconds since 1970,
+# to two variables of Signal: `clicked`, which is hidden, and File. Signal
+# then shows the file of that point (clicked_file()).
+#
+# File gets the time too, not `clicked` alone, because Grafana keeps the
+# value of a variable as long as its new options still hold it, and keeps a
+# dashboard once opened, with its values, until the page is loaded again
+# (MultiValueVariable of @grafana/scenes 9.1.1; DashboardScenePageStateManager
+# of Grafana 13.3.2). With `clicked` alone, a second click, or a click on
+# Signal itself, would leave the file of the first. So the File variable
+# offers the file of `clicked` under the value of `clicked`, the value the
+# link gives it, and the panels of Signal turn that value into the file
+# (FILE_VARIABLE). Without a click the variable and the panels are as they
+# were before the link existed.
+SIGNAL_SHORT = DASHBOARDS["signal"][1].split(" - ")[-1]
+FILE_LINK = {
+    "title": f"Open the file of this point on {SIGNAL_SHORT}",
+    "url": f"/d/{DASHBOARDS['signal'][0]}?${{__url_time_range}}&${{run:queryparam}}&${{mode:queryparam}}"
+           "&var-clicked=${__value.time}&var-file=${__value.time}",
+    "targetBlank": False,
+}
+
+
+def clicked_file(at: str) -> str:
+    """SQL: the file of a point of a plot with one line per mode. `at` is SQL
+    for a text that holds the time of the point, in milliseconds since 1970.
+    Such a plot puts each row of table modes in the time bucket that holds
+    the row's time, the start of its chunk, and the time of a point is the
+    start of its bucket. A bucket can begin in the last chunk of one file
+    and hold only rows of the next. So the file is that of the first row at
+    or after the time of the point, among the chosen runs and in the time
+    range; of two such rows, the one with the first path. A time before the
+    range gives the first file in it, as on the first point of a plot, whose
+    bucket can begin before the range. Nothing when no row follows, or when
+    `at` holds anything but such a number: the regular expression then gives
+    NULL, so no cast can fail, and no time is at or after NULL."""
+    return sql("""
+        SELECT m.path
+        FROM modes m
+        JOIN files c USING (path)
+        WHERE m.t >= to_timestamp(substring({at}, '^[0-9]{{1,15}}$')::float8 / 1000)
+          AND $__timeFilter(m.t)
+          AND c.run IN (${{run:sqlstring}})
+        ORDER BY m.t, m.path
+        LIMIT 1
+    """.format(at=at))
+
+
 def var_file() -> dict:
     # Files with data in the time range: a file that started before the range
     # and ends inside it counts too, otherwise "Last 1 hour" would rarely
     # offer any file (a 5 kHz file is 100 minutes long). Newest first, so the
-    # default is the latest file.
+    # default is the latest file. The file of a click (see FILE_LINK) comes
+    # first, under the value of `clicked`, so that it is the default then;
+    # also when more than 1000 files are in the range. Once the time range
+    # has moved past the file of a click, the click gives the first file in
+    # the range: SQL does not know how long the bucket of the point was, so
+    # it cannot tell such a time from that of a first point (clicked_file()).
     return variable(
         "file", "File", multi=False,
-        query="""
+        query=f"""
+            WITH clicked_file AS (
+{textwrap.indent(clicked_file("${clicked:sqlstring}"), " " * 16)}
+            )
             SELECT
                 coalesce(f.name, '(no file in this time range)') AS __text,
-                coalesce(f.path, '(no file in this time range)') AS __value
+                coalesce(CASE WHEN f.clicked THEN ${{clicked:sqlstring}} ELSE f.path END,
+                         '(no file in this time range)') AS __value
             FROM (SELECT 1) AS one
             LEFT JOIN (
-                SELECT name, path, t_start
+                SELECT name, path, t_start, path IN (SELECT path FROM clicked_file) AS clicked
                 FROM files
                 WHERE t_end >= $__timeFrom()::timestamptz
                   AND t_start <= $__timeTo()::timestamptz
-                  AND run IN (${run:sqlstring})
-                ORDER BY t_start DESC
+                  AND run IN (${{run:sqlstring}})
+                ORDER BY clicked DESC, t_start DESC
                 LIMIT 1000
             ) AS f ON true
-            ORDER BY f.t_start DESC
+            ORDER BY f.clicked DESC, f.t_start DESC
         """,
     )
 
 
-def text_box(name: str, label: str) -> dict:
+def text_box(name: str, label: str, *, hidden: bool = False) -> dict:
     """A box to type in (a text-box variable), empty by default; the URL
     sets it too (var-fmin=15). In SQL it is written ${name:sqlstring}:
     Grafana sends what is typed as one quoted string with ' doubled, and an
@@ -1039,9 +1145,18 @@ def text_box(name: str, label: str) -> dict:
     @grafana/scenes 9.1.1, which Grafana 13.3.2 uses). Grafana takes the
     value from "query" when "current" is empty. "query" must be a string:
     without it the value is missing, the variable becomes nothing at all
-    and the SQL breaks."""
+    and the SQL breaks. `hidden`: no box on the page, only the URL sets it
+    (hide 2, "hideVariable")."""
     return {"name": name, "label": label, "type": "textbox", "query": "",
-            "current": {"text": "", "value": ""}, "hide": 0}
+            "current": {"text": "", "value": ""}, "hide": 2 if hidden else 0}
+
+
+def var_clicked() -> dict:
+    """The time of the point a link came from, see FILE_LINK. Like the
+    boxes, it cannot stop the data source from expanding a macro inside
+    quotes: an address with var-clicked=$__timeFrom() makes the query of
+    the File variable fail. The link only ever writes digits."""
+    return text_box("clicked", "Clicked time", hidden=True)
 
 
 def var_window() -> list[dict]:
@@ -1105,6 +1220,8 @@ class Dashboard:
             "timezone": DISPLAY_TIMEZONE,
             "graphTooltip": 1,  # shared crosshair
             "time": {"from": self.time_from, "to": "now"},
+            "timepicker": {"quick_ranges": [{"display": display, "from": start, "to": end}
+                                            for display, start, end in QUICK_RANGES]},
             "refresh": self.refresh,
             "links": links,
             "templating": {"list": self.variables},
@@ -1865,11 +1982,18 @@ class FileChoice(NamedTuple):
     words: str
 
 
-FILE_VARIABLE = FileChoice("${file:sqlstring}", "one file", "the file chosen with the File variable")
+# The file of the File variable. Its value is the path of the file, or after
+# a click on a point of a mode the time of the point (see FILE_LINK), which
+# stands for the file of that point. A path holds a "/", so it is never read
+# as a time.
+FILE_VARIABLE = FileChoice(
+    "${file:sqlstring}, (\n" + textwrap.indent(clicked_file("${file:sqlstring}"), " " * 12) + "\n        )",
+    "one file", "the file chosen with the File variable")
 # Among the files that start in the time range, of the chosen runs, the
-# newest that has a spectrum: on the wall nobody chooses a file. Its lines
-# are indented to stand inside "IN (...)" of the queries below, which are
-# written at the left margin of this file so that they all take it alike.
+# newest that has a spectrum: on the wall nobody chooses a file. Its lines,
+# and those of FILE_VARIABLE, are indented to stand inside "IN (...)" of the
+# queries below, which are written at the left margin of this file so that
+# they all take it alike.
 NEWEST_FILE = FileChoice(
     """
             SELECT n.path
@@ -2040,9 +2164,138 @@ def spectrogram(*, w: int) -> dict:
     )
 
 
+# The linear spectrum of a file, on the wall the newest file's and on
+# dashboard Signal the chosen file's: from 0 Hz up to `top`, as CTE `drawn`,
+# with the file's own curve in column `line`. In a frequency window f min
+# takes the place of 0 Hz and f max that of `top`, so a window can reach
+# above `top`; so does f min alone at or above `top`, up to the end of the
+# spectrum. The median comes first, so that it is drawn behind the file.
+def linear_spectrum_sql(file: FileChoice, line: str) -> str:
+    return file_spectrum(file) + ",\n" + sql(f"""
+    top AS (
+        SELECT coalesce(ceil({SPECTRUM_HEADROOM} * max(s.f0_hz) / {SPECTRUM_STEP_HZ}) * {SPECTRUM_STEP_HZ},
+                        {SPECTRUM_TOP_HZ}) AS f_hz
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation
+        WHERE f.path IN ({file.paths})
+    )
+""") + ",\n" + frequency_window("sel", "freq_hz", top="(SELECT f_hz FROM top)") + ",\n" + sql(f"""
+    drawn AS (
+        SELECT
+            sel.freq_hz,
+            sqrt(nullif(med.psd, 0)) AS "median of the time range",
+            sqrt(sel.psd) AS "{line}"
+        FROM sel
+        CROSS JOIN shown
+        LEFT JOIN med USING (freq_hz)
+        WHERE {in_window("sel.freq_hz")}
+    )
+""")
+
+
+# A vertical line at the frequency setting f0 of each numbered mode: the mode
+# whose name ends in the number N (the rule of mode_colors()) is column N of
+# a second query of the spectrum panel, in the N-th of MODE_COLORS. A mode
+# gives two rows at its f0, next to each other, with the lowest and the
+# highest value drawn, and NULL in the other columns. The XY chart draws a
+# column as a line through its points; on the log y axis a NULL is outside
+# the plot and is left out (scatter.ts of Grafana 13.3), so each mode is one
+# line from the bottom to the top. One mode per number: two would be joined
+# by a diagonal. Only a mode whose f0 lies in the range drawn has a line: one
+# outside would stretch the frequency axis.
+F0_MARKERS = [f"f0 of mode {n}" for n in range(1, len(MODE_COLORS) + 1)]
+F0_MARKER_COLUMNS = ",\n".join(f'        CASE m.n WHEN {n} THEN e.y END AS "{name}"'
+                               for n, name in enumerate(F0_MARKERS, 1))
+
+
+def f0_markers_sql(file: FileChoice, line: str) -> str:
+    return linear_spectrum_sql(file, line) + ",\n" + sql(f"""
+    ends AS (
+        SELECT min(least("median of the time range", "{line}")) AS y
+        FROM drawn
+        UNION ALL
+        SELECT max(greatest("median of the time range", "{line}"))
+        FROM drawn
+    ),
+    marks AS (
+        SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation
+        CROSS JOIN shown
+        WHERE f.path IN ({file.paths})
+          AND {in_window("s.f0_hz")}
+          AND s.name ~ '(^|[^0-9.])[1-{len(MODE_COLORS)}]$'
+        ORDER BY n, s.name
+    )
+    SELECT
+        m.f0_hz AS freq_hz,
+{F0_MARKER_COLUMNS}
+    FROM marks m
+    CROSS JOIN ends e
+    ORDER BY m.n, m.f0_hz, e.y
+""")
+
+
+def linear_spectrum(file: FileChoice, line: str, *, w: int, colours_in: str, settings_in: str,
+                    moves_in: str, use: str = "") -> dict:
+    """The spectrum of `file`, with a line at the f0 of each mode. The words
+    of the description name what is elsewhere on the page: `colours_in`, the
+    panels with the colours of the modes; `settings_in`, where 'Edit mode
+    settings' is; `moves_in`, the panels that show a smaller move of a mode;
+    `use` is said last, before what the boxes do."""
+    panel = xychart(
+        f"Amplitude spectrum of {file.name}",
+        w=w,
+        x="freq_hz",
+        x_unit="hertz",
+        x_label="frequency",
+        y_unit="sci",
+        y_label="V/\u221aHz",
+        log_x=False,
+        colors={"median of the time range": VERDICT_COLORS["unknown"], line: NEUTRAL},
+        description=(
+            "The amplitude spectral density (the square root of the Welch PSD) of "
+            f"{file.words}, on a log axis against a linear frequency axis from 0 Hz to "
+            f"{SPECTRUM_HEADROOM:g} times the highest frequency setting f0 of the file's "
+            f"levitation, rounded up to {SPECTRUM_STEP_HZ} Hz ({SPECTRUM_TOP_HZ} Hz while no "
+            "mode has an f0). In a frequency window f min takes the place of 0 Hz and f max that of "
+            "the upper end; with f max empty, an f min at or above the upper end shows all from there up. "
+            "'median of the time range' (grey, behind) is the median, per "
+            "frequency bin, over the files of the same run and sample rate that start in the "
+            f"time range, the newest {MEDIAN_SPECTRUM_FILES} of them at most. The dashed "
+            "vertical lines stand at the f0 of the modes of the file's levitation that lie in the "
+            "range drawn, each in the "
+            f"colour of its mode in {colours_in} (the mode whose name ends in the number N, "
+            f"1 to {len(MODE_COLORS)}, has the N-th colour; another mode has no line). The "
+            "stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about "
+            "half a percent of the frequency apart: near 100 Hz about half a hertz, the "
+            "default half width of a search window. So a line of the spectrum that stands "
+            "beside its marker means that the mode has moved by a hertz or so, as after a "
+            "new levitation, and its frequency setting needs an update: in 'Edit mode settings' "
+            f"{settings_in}, or with a new levitation ('Begin a "
+            "levitation' there). A smaller move, such as a mode leaving its search window, "
+            f"shows in {moves_in}. A strong line without a marker is a mode that is not "
+            "tracked, or another line, such as one of a cooler. " + use + window_words()
+        ),
+        query=linear_spectrum_sql(file, line) + "\n" + sql(f"""
+            SELECT freq_hz, "median of the time range", "{line}"
+            FROM drawn
+            ORDER BY freq_hz
+        """),
+    )
+    panel["targets"].append(target(f0_markers_sql(file, line), "table", "B"))
+    # The markers stay out of the legend: their colours are those of the
+    # legend of the plots of the modes, and eight entries need two lines.
+    panel["fieldConfig"]["overrides"] += [
+        override(name, {"color": fixed(color), "custom.lineStyle": {"fill": "dash", "dash": [10, 10]},
+                        "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}})
+        for name, color in zip(F0_MARKERS, MODE_COLORS)]
+    return panel
+
+
 def signal() -> Dashboard:
     d = Dashboard("signal", time_from="now-24h", refresh="5m",
-                  variables=[var_run(), var_mode(), var_file(), *var_window()])
+                  variables=[var_run(), var_mode(), var_file(), var_clicked(), *var_window()])
 
     d.row(
         7,
@@ -2268,8 +2521,7 @@ def signal() -> Dashboard:
             "Mode frequency, deviation from median",
             w=9,
             unit="hertz",
-            color=BY_MODE,
-            overrides=mode_colors(),
+            per_mode=True,
             style="line",
             min_interval=MIN_BUCKET,
             description=(
@@ -2310,8 +2562,7 @@ def signal() -> Dashboard:
             "Mode SNR",
             w=9,
             unit="dB",
-            color=BY_MODE,
-            overrides=mode_colors(),
+            per_mode=True,
             style="line",
             min_interval=MIN_BUCKET,
             description=(
@@ -2410,11 +2661,28 @@ def signal() -> Dashboard:
         ),
     )
 
+    # The spectrogram across the page; below it two spectra of the chosen
+    # file: on the left the modes, on a linear frequency axis, on the right
+    # every frequency at once, on log axes.
+    d.row(10, spectrogram(w=GRID_COLUMNS))
+    whole = f"Amplitude spectrum of {FILE_VARIABLE.name}, all frequencies (log-log)"
     d.row(
         10,
-        spectrogram(w=14),
+        linear_spectrum(
+            FILE_VARIABLE, "this file",
+            w=14,
+            colours_in="the plots of the modes above",
+            settings_in="at the bottom of this page",
+            moves_in="'Mode frequency, deviation from median'",
+            use=(
+                "To see the file of a point of a plot with one line per mode, here or on dashboards "
+                f"{DASHBOARDS['modes'][1]} and {DASHBOARDS['precalibration'][1]}, click the point, then "
+                f"'{FILE_LINK['title']}': the File variable then holds the file of that point. Use this "
+                f"panel for the modes; '{whole}' beside it shows every frequency at once. "
+            ),
+        ),
         xychart(
-            "Amplitude spectrum of one file",
+            whole,
             w=10,
             x="freq_hz",
             x_unit="hertz",
@@ -2424,9 +2692,14 @@ def signal() -> Dashboard:
             colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
             description=(
                 "The amplitude spectral density (the square root of the Welch PSD) of the file "
-                "chosen with the File variable, on log-log axes. 'run median' is the median, per frequency bin, over the files of the "
-                "same run and sample rate that start in the time range, and over the newest "
-                f"{MEDIAN_SPECTRUM_FILES} of them if there are more. " + window_words()
+                "chosen with the File variable, on log-log axes, from the lowest frequency stored to "
+                "the highest. Use it to see the whole spectrum at once: the noise floor, broad bumps, "
+                "and lines far below or above the modes. For the modes themselves use "
+                f"'Amplitude spectrum of {FILE_VARIABLE.name}' on the left: its frequency axis is "
+                "linear, and it marks the modes. 'run median' is the median, per frequency bin, over "
+                "the files of the same run and sample rate that start in the time range, and over the "
+                f"newest {MEDIAN_SPECTRUM_FILES} of them if there are more ('median of the time range' "
+                "on the left). " + window_words()
             ),
             query=file_spectrum(FILE_VARIABLE) + ",\n" + frequency_window("sel", "freq_hz") + "\n" + sql(f"""
                 SELECT
@@ -2451,8 +2724,7 @@ def signal() -> Dashboard:
             unit="suffix: pm/\u221aHz",
             style="line",
             log_y=True,
-            color=BY_MODE,
-            overrides=mode_colors(),
+            per_mode=True,
             min_interval=MIN_BUCKET,
             description=(
                 "The detection noise near each mode, as a motion of the magnet (view "
@@ -3075,8 +3347,7 @@ def mode_amplitude(*, w: int) -> dict:
         unit="volt",
         style="line",
         log_y=True,
-        color=BY_MODE,
-        overrides=mode_colors(),
+        per_mode=True,
         min_interval=MIN_BUCKET,
         description=(
             "For each tracked mode, the rms of its line in the SQUID signal: the square root "
@@ -3210,8 +3481,7 @@ def modes() -> Dashboard:
             unit="kelvin",
             style="line",
             log_y=True,
-            color=BY_MODE,
-            overrides=mode_colors(),
+            per_mode=True,
             min_interval=MIN_BUCKET,
             description=(
                 "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean "
@@ -3252,8 +3522,7 @@ def modes() -> Dashboard:
             unit="suffix: aN/\u221aHz",
             style="line",
             log_y=True,
-            color=BY_MODE,
-            overrides=mode_colors(),
+            per_mode=True,
             min_interval=FORCE_BUCKET,
             description=(
                 "The random force on each mode, from how far its motion (amplitude and phase) "
@@ -3550,124 +3819,6 @@ def q_description(scope: str) -> str:
 # Dashboard 6: precalibration (the wall display before a calibration)
 # =============================================================================
 
-# The spectrum of NEWEST_FILE from 0 Hz up to `top`, as CTE `drawn`. In a
-# frequency window f min takes the place of 0 Hz and f max that of `top`,
-# so a window can reach above `top`; so does f min alone at or above `top`,
-# up to the end of the spectrum. The median comes first, so that it is
-# drawn behind the file.
-NEWEST_SPECTRUM = file_spectrum(NEWEST_FILE) + ",\n" + sql(f"""
-    top AS (
-        SELECT coalesce(ceil({SPECTRUM_HEADROOM} * max(s.f0_hz) / {SPECTRUM_STEP_HZ}) * {SPECTRUM_STEP_HZ},
-                        {SPECTRUM_TOP_HZ}) AS f_hz
-        FROM files f
-        JOIN mode_settings s ON s.levitation = f.levitation
-        WHERE f.path IN ({NEWEST_FILE.paths})
-    )
-""") + ",\n" + frequency_window("sel", "freq_hz", top="(SELECT f_hz FROM top)") + ",\n" + sql(f"""
-    drawn AS (
-        SELECT
-            sel.freq_hz,
-            sqrt(nullif(med.psd, 0)) AS "median of the time range",
-            sqrt(sel.psd) AS "newest file"
-        FROM sel
-        CROSS JOIN shown
-        LEFT JOIN med USING (freq_hz)
-        WHERE {in_window("sel.freq_hz")}
-    )
-""")
-
-# A vertical line at the frequency setting f0 of each numbered mode: the mode
-# whose name ends in the number N (the rule of mode_colors()) is column N of
-# a second query of the spectrum panel, in the N-th of MODE_COLORS. A mode
-# gives two rows at its f0, next to each other, with the lowest and the
-# highest value drawn, and NULL in the other columns. The XY chart draws a
-# column as a line through its points; on the log y axis a NULL is outside
-# the plot and is left out (scatter.ts of Grafana 13.3), so each mode is one
-# line from the bottom to the top. One mode per number: two would be joined
-# by a diagonal. Only a mode whose f0 lies in the range drawn has a line: one
-# outside would stretch the frequency axis.
-F0_MARKERS = [f"f0 of mode {n}" for n in range(1, len(MODE_COLORS) + 1)]
-F0_MARKER_COLUMNS = ",\n".join(f'        CASE m.n WHEN {n} THEN e.y END AS "{name}"'
-                               for n, name in enumerate(F0_MARKERS, 1))
-F0_MARKERS_SQL = NEWEST_SPECTRUM + ",\n" + sql(f"""
-    ends AS (
-        SELECT min(least("median of the time range", "newest file")) AS y
-        FROM drawn
-        UNION ALL
-        SELECT max(greatest("median of the time range", "newest file"))
-        FROM drawn
-    ),
-    marks AS (
-        SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n
-        FROM files f
-        JOIN mode_settings s ON s.levitation = f.levitation
-        CROSS JOIN shown
-        WHERE f.path IN ({NEWEST_FILE.paths})
-          AND {in_window("s.f0_hz")}
-          AND s.name ~ '(^|[^0-9.])[1-{len(MODE_COLORS)}]$'
-        ORDER BY n, s.name
-    )
-    SELECT
-        m.f0_hz AS freq_hz,
-{F0_MARKER_COLUMNS}
-    FROM marks m
-    CROSS JOIN ends e
-    ORDER BY m.n, m.f0_hz, e.y
-""")
-
-
-def newest_spectrum(*, w: int) -> dict:
-    """The spectrum of the newest file, with a line at the f0 of each mode."""
-    panel = xychart(
-        f"Amplitude spectrum of {NEWEST_FILE.name}",
-        w=w,
-        x="freq_hz",
-        x_unit="hertz",
-        x_label="frequency",
-        y_unit="sci",
-        y_label="V/\u221aHz",
-        log_x=False,
-        colors={"median of the time range": VERDICT_COLORS["unknown"], "newest file": NEUTRAL},
-        description=(
-            "The amplitude spectral density (the square root of the Welch PSD) of "
-            f"{NEWEST_FILE.words}, on a log axis against a linear frequency axis from 0 Hz to "
-            f"{SPECTRUM_HEADROOM:g} times the highest frequency setting f0 of the file's "
-            f"levitation, rounded up to {SPECTRUM_STEP_HZ} Hz ({SPECTRUM_TOP_HZ} Hz while no "
-            "mode has an f0). In a frequency window f min takes the place of 0 Hz and f max that of "
-            "the upper end; with f max empty, an f min at or above the upper end shows all from there up. "
-            "'median of the time range' (grey, behind) is the median, per "
-            "frequency bin, over the files of the same run and sample rate that start in the "
-            f"time range, the newest {MEDIAN_SPECTRUM_FILES} of them at most. The dashed "
-            "vertical lines stand at the f0 of the modes of the file's levitation that lie in the "
-            "range drawn, each in the "
-            "colour of its mode in 'Mode amplitude' (the mode whose name ends in the number N, "
-            f"1 to {len(MODE_COLORS)}, has the N-th colour; another mode has no line). The "
-            "stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about "
-            "half a percent of the frequency apart: near 100 Hz about half a hertz, the "
-            "default half width of a search window. So a line of the spectrum that stands "
-            "beside its marker means that the mode has moved by a hertz or so, as after a "
-            "new levitation, and its frequency setting needs an update: in 'Edit mode settings' "
-            f"on dashboard {DASHBOARDS['signal'][1]}, or with a new levitation ('Begin a "
-            "levitation' there). A smaller move, such as a mode leaving its search window, "
-            "shows in 'Mode frequency, deviation from median' and in the table 'Modes in "
-            "the newest hour'. A strong line without a marker is a mode that is not "
-            "tracked, or another line, such as one of a cooler. " + window_words()
-        ),
-        query=NEWEST_SPECTRUM + "\n" + sql("""
-            SELECT freq_hz, "median of the time range", "newest file"
-            FROM drawn
-            ORDER BY freq_hz
-        """),
-    )
-    panel["targets"].append(target(F0_MARKERS_SQL, "table", "B"))
-    # The markers stay out of the legend: their colours are those of the
-    # legend of 'Mode amplitude' beside it, and eight entries need two lines.
-    panel["fieldConfig"]["overrides"] += [
-        override(name, {"color": fixed(color), "custom.lineStyle": {"fill": "dash", "dash": [10, 10]},
-                        "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}})
-        for name, color in zip(F0_MARKERS, MODE_COLORS)]
-    return panel
-
 
 def precalibration() -> Dashboard:
     d = Dashboard("precalibration", time_from="now-24h", refresh="1m",
@@ -3727,15 +3878,24 @@ def precalibration() -> Dashboard:
         ),
         alerts_panel(w=4),
     )
-    d.row(10, mode_amplitude(w=12), newest_spectrum(w=12))
+    d.row(
+        10,
+        mode_amplitude(w=12),
+        linear_spectrum(
+            NEWEST_FILE, "newest file",
+            w=12,
+            colours_in="'Mode amplitude'",
+            settings_in=f"on dashboard {DASHBOARDS['signal'][1]}",
+            moves_in="'Mode frequency, deviation from median' and in the table 'Modes in the newest hour'",
+        ),
+    )
     d.row(
         8,
         timeseries(
             "Mode frequency, deviation from median",
             w=8,
             unit="hertz",
-            color=BY_MODE,
-            overrides=mode_colors(),
+            per_mode=True,
             style="line",
             min_interval=MIN_BUCKET,
             # A legend of one entry per mode and levitation takes several

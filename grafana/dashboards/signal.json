@@ -12,6 +12,160 @@
     "from": "now-24h",
     "to": "now"
   },
+  "timepicker": {
+    "quick_ranges": [
+      {
+        "display": "Last 5 minutes",
+        "from": "now-5m",
+        "to": "now"
+      },
+      {
+        "display": "Last 15 minutes",
+        "from": "now-15m",
+        "to": "now"
+      },
+      {
+        "display": "Last 30 minutes",
+        "from": "now-30m",
+        "to": "now"
+      },
+      {
+        "display": "Last 1 hour",
+        "from": "now-1h",
+        "to": "now"
+      },
+      {
+        "display": "Last 3 hours",
+        "from": "now-3h",
+        "to": "now"
+      },
+      {
+        "display": "Last 6 hours",
+        "from": "now-6h",
+        "to": "now"
+      },
+      {
+        "display": "Last 12 hours",
+        "from": "now-12h",
+        "to": "now"
+      },
+      {
+        "display": "Last 24 hours",
+        "from": "now-24h",
+        "to": "now"
+      },
+      {
+        "display": "Last 2 days",
+        "from": "now-2d",
+        "to": "now"
+      },
+      {
+        "display": "Last 7 days",
+        "from": "now-7d",
+        "to": "now"
+      },
+      {
+        "display": "Last 30 days",
+        "from": "now-30d",
+        "to": "now"
+      },
+      {
+        "display": "Last 90 days",
+        "from": "now-90d",
+        "to": "now"
+      },
+      {
+        "display": "Last 6 months",
+        "from": "now-6M",
+        "to": "now"
+      },
+      {
+        "display": "Last 1 year",
+        "from": "now-1y",
+        "to": "now"
+      },
+      {
+        "display": "Last 2 years",
+        "from": "now-2y",
+        "to": "now"
+      },
+      {
+        "display": "Last 5 years",
+        "from": "now-5y",
+        "to": "now"
+      },
+      {
+        "display": "Yesterday",
+        "from": "now-1d/d",
+        "to": "now-1d/d"
+      },
+      {
+        "display": "Day before yesterday",
+        "from": "now-2d/d",
+        "to": "now-2d/d"
+      },
+      {
+        "display": "This day last week",
+        "from": "now-7d/d",
+        "to": "now-7d/d"
+      },
+      {
+        "display": "Previous week",
+        "from": "now-1w/w",
+        "to": "now-1w/w"
+      },
+      {
+        "display": "Previous month",
+        "from": "now-1M/M",
+        "to": "now-1M/M"
+      },
+      {
+        "display": "Previous year",
+        "from": "now-1y/y",
+        "to": "now-1y/y"
+      },
+      {
+        "display": "Today",
+        "from": "now/d",
+        "to": "now/d"
+      },
+      {
+        "display": "Today so far",
+        "from": "now/d",
+        "to": "now"
+      },
+      {
+        "display": "This week",
+        "from": "now/w",
+        "to": "now/w"
+      },
+      {
+        "display": "This week so far",
+        "from": "now/w",
+        "to": "now"
+      },
+      {
+        "display": "This month",
+        "from": "now/M",
+        "to": "now/M"
+      },
+      {
+        "display": "This month so far",
+        "from": "now/M",
+        "to": "now"
+      },
+      {
+        "display": "This year",
+        "from": "now/y",
+        "to": "now/y"
+      },
+      {
+        "display": "This year so far",
+        "from": "now/y",
+        "to": "now"
+      }
+    ]
+  },
   "refresh": "5m",
   "links": [
     {
@@ -156,9 +310,9 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    coalesce(f.name, '(no file in this time range)') AS __text,\n    coalesce(f.path, '(no file in this time range)') AS __value\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT name, path, t_start\n    FROM files\n    WHERE t_end >= $__timeFrom()::timestamptz\n      AND t_start <= $__timeTo()::timestamptz\n      AND run IN (${run:sqlstring})\n    ORDER BY t_start DESC\n    LIMIT 1000\n) AS f ON true\nORDER BY f.t_start DESC"
+          "rawSql": "WITH clicked_file AS (\n    SELECT m.path\n    FROM modes m\n    JOIN files c USING (path)\n    WHERE m.t >= to_timestamp(substring(${clicked:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n      AND $__timeFilter(m.t)\n      AND c.run IN (${run:sqlstring})\n    ORDER BY m.t, m.path\n    LIMIT 1\n)\nSELECT\n    coalesce(f.name, '(no file in this time range)') AS __text,\n    coalesce(CASE WHEN f.clicked THEN ${clicked:sqlstring} ELSE f.path END,\n             '(no file in this time range)') AS __value\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT name, path, t_start, path IN (SELECT path FROM clicked_file) AS clicked\n    FROM files\n    WHERE t_end >= $__timeFrom()::timestamptz\n      AND t_start <= $__timeTo()::timestamptz\n      AND run IN (${run:sqlstring})\n    ORDER BY clicked DESC, t_start DESC\n    LIMIT 1000\n) AS f ON true\nORDER BY f.clicked DESC, f.t_start DESC"
         },
-        "definition": "SELECT\n    coalesce(f.name, '(no file in this time range)') AS __text,\n    coalesce(f.path, '(no file in this time range)') AS __value\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT name, path, t_start\n    FROM files\n    WHERE t_end >= $__timeFrom()::timestamptz\n      AND t_start <= $__timeTo()::timestamptz\n      AND run IN (${run:sqlstring})\n    ORDER BY t_start DESC\n    LIMIT 1000\n) AS f ON true\nORDER BY f.t_start DESC",
+        "definition": "WITH clicked_file AS (\n    SELECT m.path\n    FROM modes m\n    JOIN files c USING (path)\n    WHERE m.t >= to_timestamp(substring(${clicked:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n      AND $__timeFilter(m.t)\n      AND c.run IN (${run:sqlstring})\n    ORDER BY m.t, m.path\n    LIMIT 1\n)\nSELECT\n    coalesce(f.name, '(no file in this time range)') AS __text,\n    coalesce(CASE WHEN f.clicked THEN ${clicked:sqlstring} ELSE f.path END,\n             '(no file in this time range)') AS __value\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT name, path, t_start, path IN (SELECT path FROM clicked_file) AS clicked\n    FROM files\n    WHERE t_end >= $__timeFrom()::timestamptz\n      AND t_start <= $__timeTo()::timestamptz\n      AND run IN (${run:sqlstring})\n    ORDER BY clicked DESC, t_start DESC\n    LIMIT 1000\n) AS f ON true\nORDER BY f.clicked DESC, f.t_start DESC",
         "refresh": 2,
         "sort": 0,
         "multi": false,
@@ -166,6 +320,17 @@
         "options": [],
         "regex": "",
         "hide": 0
+      },
+      {
+        "name": "clicked",
+        "label": "Clicked time",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 2
       },
       {
         "name": "fmin",
@@ -962,7 +1127,14 @@
           },
           "color": {
             "mode": "palette-classic-by-name"
-          }
+          },
+          "links": [
+            {
+              "title": "Open the file of this point on Signal",
+              "url": "/d/poldq-signal?${__url_time_range}&${run:queryparam}&${mode:queryparam}&var-clicked=${__value.time}&var-file=${__value.time}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": [
           {
@@ -1114,7 +1286,14 @@
           },
           "color": {
             "mode": "palette-classic-by-name"
-          }
+          },
+          "links": [
+            {
+              "title": "Open the file of this point on Signal",
+              "url": "/d/poldq-signal?${__url_time_range}&${run:queryparam}&${mode:queryparam}&var-clicked=${__value.time}&var-file=${__value.time}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": [
           {
@@ -1547,7 +1726,7 @@
       "id": 14,
       "gridPos": {
         "h": 10,
-        "w": 14,
+        "w": 24,
         "x": 0,
         "y": 43
       },
@@ -1623,13 +1802,13 @@
       "id": 15,
       "gridPos": {
         "h": 10,
-        "w": 10,
-        "x": 14,
-        "y": 43
+        "w": 14,
+        "x": 0,
+        "y": 53
       },
       "type": "xychart",
       "title": "Amplitude spectrum of one file",
-      "description": "The amplitude spectral density (the square root of the Welch PSD) of the file chosen with the File variable, on log-log axes. 'run median' is the median, per frequency bin, over the files of the same run and sample rate that start in the time range, and over the newest 200 of them if there are more. The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (a log axis to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
+      "description": "The amplitude spectral density (the square root of the Welch PSD) of the file chosen with the File variable, on a log axis against a linear frequency axis from 0 Hz to 1.3 times the highest frequency setting f0 of the file's levitation, rounded up to 50 Hz (500 Hz while no mode has an f0). In a frequency window f min takes the place of 0 Hz and f max that of the upper end; with f max empty, an f min at or above the upper end shows all from there up. 'median of the time range' (grey, behind) is the median, per frequency bin, over the files of the same run and sample rate that start in the time range, the newest 200 of them at most. The dashed vertical lines stand at the f0 of the modes of the file's levitation that lie in the range drawn, each in the colour of its mode in the plots of the modes above (the mode whose name ends in the number N, 1 to 6, has the N-th colour; another mode has no line). The stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about half a percent of the frequency apart: near 100 Hz about half a hertz, the default half width of a search window. So a line of the spectrum that stands beside its marker means that the mode has moved by a hertz or so, as after a new levitation, and its frequency setting needs an update: in 'Edit mode settings' at the bottom of this page, or with a new levitation ('Begin a levitation' there). A smaller move, such as a mode leaving its search window, shows in 'Mode frequency, deviation from median'. A strong line without a marker is a mode that is not tracked, or another line, such as one of a cooler. To see the file of a point of a plot with one line per mode, here or on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Pre-calibration, click the point, then 'Open the file of this point on Signal': the File variable then holds the file of that point. Use this panel for the modes; 'Amplitude spectrum of one file, all frequencies (log-log)' beside it shows every frequency at once. The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (a log axis to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1645,7 +1824,337 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "WITH chosen AS (\n    SELECT run, round(fs_hz) AS fs\n    FROM files\n    WHERE path IN (${file:sqlstring})\n),\nsel AS (\n    SELECT freq_hz, psd\n    FROM spectra_long\n    WHERE path IN (${file:sqlstring})\n      AND freq_hz > 0\n      AND psd > 0\n),\nnewest AS (\n    SELECT f.path\n    FROM files f\n    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 200\n),\nmed AS (\n    SELECT\n        s.freq_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd\n    FROM newest\n    JOIN spectra_long s USING (path)\n    GROUP BY s.freq_hz\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, 'infinity') AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n)\nSELECT\n    sel.freq_hz,\n    sqrt(sel.psd) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nCROSS JOIN shown\nLEFT JOIN med USING (freq_hz)\nWHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\nORDER BY sel.freq_hz"
+          "rawSql": "WITH chosen AS (\n    SELECT run, round(fs_hz) AS fs\n    FROM files\n    WHERE path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n),\nsel AS (\n    SELECT freq_hz, psd\n    FROM spectra_long\n    WHERE path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n      AND freq_hz > 0\n      AND psd > 0\n),\nnewest AS (\n    SELECT f.path\n    FROM files f\n    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 200\n),\nmed AS (\n    SELECT\n        s.freq_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd\n    FROM newest\n    JOIN spectra_long s USING (path)\n    GROUP BY s.freq_hz\n),\ntop AS (\n    SELECT coalesce(ceil(1.3 * max(s.f0_hz) / 50) * 50,\n                    500) AS f_hz\n    FROM files f\n    JOIN mode_settings s ON s.levitation = f.levitation\n    WHERE f.path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, CASE WHEN a >= (SELECT f_hz FROM top) THEN 'infinity' ELSE (SELECT f_hz FROM top) END) AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n),\ndrawn AS (\n    SELECT\n        sel.freq_hz,\n        sqrt(nullif(med.psd, 0)) AS \"median of the time range\",\n        sqrt(sel.psd) AS \"this file\"\n    FROM sel\n    CROSS JOIN shown\n    LEFT JOIN med USING (freq_hz)\n    WHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\n)\nSELECT freq_hz, \"median of the time range\", \"this file\"\nFROM drawn\nORDER BY freq_hz"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH chosen AS (\n    SELECT run, round(fs_hz) AS fs\n    FROM files\n    WHERE path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n),\nsel AS (\n    SELECT freq_hz, psd\n    FROM spectra_long\n    WHERE path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n      AND freq_hz > 0\n      AND psd > 0\n),\nnewest AS (\n    SELECT f.path\n    FROM files f\n    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 200\n),\nmed AS (\n    SELECT\n        s.freq_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd\n    FROM newest\n    JOIN spectra_long s USING (path)\n    GROUP BY s.freq_hz\n),\ntop AS (\n    SELECT coalesce(ceil(1.3 * max(s.f0_hz) / 50) * 50,\n                    500) AS f_hz\n    FROM files f\n    JOIN mode_settings s ON s.levitation = f.levitation\n    WHERE f.path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, CASE WHEN a >= (SELECT f_hz FROM top) THEN 'infinity' ELSE (SELECT f_hz FROM top) END) AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n),\ndrawn AS (\n    SELECT\n        sel.freq_hz,\n        sqrt(nullif(med.psd, 0)) AS \"median of the time range\",\n        sqrt(sel.psd) AS \"this file\"\n    FROM sel\n    CROSS JOIN shown\n    LEFT JOIN med USING (freq_hz)\n    WHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\n),\nends AS (\n    SELECT min(least(\"median of the time range\", \"this file\")) AS y\n    FROM drawn\n    UNION ALL\n    SELECT max(greatest(\"median of the time range\", \"this file\"))\n    FROM drawn\n),\nmarks AS (\n    SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n\n    FROM files f\n    JOIN mode_settings s ON s.levitation = f.levitation\n    CROSS JOIN shown\n    WHERE f.path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n      AND s.f0_hz <= shown.hi AND s.f0_hz >= shown.lo\n      AND s.name ~ '(^|[^0-9.])[1-6]$'\n    ORDER BY n, s.name\n)\nSELECT\n    m.f0_hz AS freq_hz,\n    CASE m.n WHEN 1 THEN e.y END AS \"f0 of mode 1\",\n    CASE m.n WHEN 2 THEN e.y END AS \"f0 of mode 2\",\n    CASE m.n WHEN 3 THEN e.y END AS \"f0 of mode 3\",\n    CASE m.n WHEN 4 THEN e.y END AS \"f0 of mode 4\",\n    CASE m.n WHEN 5 THEN e.y END AS \"f0 of mode 5\",\n    CASE m.n WHEN 6 THEN e.y END AS \"f0 of mode 6\"\nFROM marks m\nCROSS JOIN ends e\nORDER BY m.n, m.f0_hz, e.y"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "sci",
+          "custom": {
+            "show": "lines",
+            "lineWidth": 1,
+            "axisLabel": "V/\u221aHz",
+            "scaleDistribution": {
+              "type": "log",
+              "log": 10
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "freq_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "hertz"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "frequency"
+              },
+              {
+                "id": "custom.scaleDistribution",
+                "value": {
+                  "type": "linear"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "median of the time range"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#808080"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "this file"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 of mode 1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#2e75a3"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": false
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 of mode 2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#f87004"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": false
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 of mode 3"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#29ae49"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": false
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 of mode 4"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d71712"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": false
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 of mode 5"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9169c4"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": false
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 of mode 6"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#b26c4d"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": true,
+                  "tooltip": false,
+                  "viz": false
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "mapping": "auto",
+        "series": [
+          {
+            "x": {
+              "matcher": {
+                "id": "byName",
+                "options": "freq_hz"
+              }
+            }
+          }
+        ],
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 16,
+      "gridPos": {
+        "h": 10,
+        "w": 10,
+        "x": 14,
+        "y": 53
+      },
+      "type": "xychart",
+      "title": "Amplitude spectrum of one file, all frequencies (log-log)",
+      "description": "The amplitude spectral density (the square root of the Welch PSD) of the file chosen with the File variable, on log-log axes, from the lowest frequency stored to the highest. Use it to see the whole spectrum at once: the noise floor, broad bumps, and lines far below or above the modes. For the modes themselves use 'Amplitude spectrum of one file' on the left: its frequency axis is linear, and it marks the modes. 'run median' is the median, per frequency bin, over the files of the same run and sample rate that start in the time range, and over the newest 200 of them if there are more ('median of the time range' on the left). The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (a log axis to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH chosen AS (\n    SELECT run, round(fs_hz) AS fs\n    FROM files\n    WHERE path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n),\nsel AS (\n    SELECT freq_hz, psd\n    FROM spectra_long\n    WHERE path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n      AND freq_hz > 0\n      AND psd > 0\n),\nnewest AS (\n    SELECT f.path\n    FROM files f\n    JOIN chosen ON chosen.run = f.run AND chosen.fs = round(f.fs_hz)\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 200\n),\nmed AS (\n    SELECT\n        s.freq_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY s.psd) AS psd\n    FROM newest\n    JOIN spectra_long s USING (path)\n    GROUP BY s.freq_hz\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, 'infinity') AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n)\nSELECT\n    sel.freq_hz,\n    sqrt(sel.psd) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nCROSS JOIN shown\nLEFT JOIN med USING (freq_hz)\nWHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\nORDER BY sel.freq_hz"
         }
       ],
       "fieldConfig": {
@@ -1735,12 +2244,12 @@
       }
     },
     {
-      "id": 16,
+      "id": 17,
       "gridPos": {
         "h": 9,
         "w": 14,
         "x": 0,
-        "y": 53
+        "y": 63
       },
       "type": "xychart",
       "title": "Low-frequency spectrum of one file",
@@ -1760,7 +2269,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "WITH chosen AS (\n    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    WHERE f.path IN (${file:sqlstring})\n),\nnewest AS (\n    SELECT l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 100\n),\nmed AS (\n    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd\n    FROM newest n\n    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)\n    GROUP BY u.i\n),\nsel AS (\n    SELECT u.i, (u.i - 1) * c.df_hz AS freq_hz, u.psd\n    FROM chosen c\n    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)\n    WHERE (u.i - 1) * c.df_hz >= 0.2\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, 'infinity') AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n)\nSELECT\n    sel.freq_hz,\n    sqrt(nullif(sel.psd, 0)) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nCROSS JOIN shown\nLEFT JOIN med USING (i)\nWHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\nORDER BY sel.i"
+          "rawSql": "WITH chosen AS (\n    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    WHERE f.path IN (${file:sqlstring}, (\n        SELECT m.path\n        FROM modes m\n        JOIN files c USING (path)\n        WHERE m.t >= to_timestamp(substring(${file:sqlstring}, '^[0-9]{1,15}$')::float8 / 1000)\n          AND $__timeFilter(m.t)\n          AND c.run IN (${run:sqlstring})\n        ORDER BY m.t, m.path\n        LIMIT 1\n    ))\n),\nnewest AS (\n    SELECT l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 100\n),\nmed AS (\n    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd\n    FROM newest n\n    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)\n    GROUP BY u.i\n),\nsel AS (\n    SELECT u.i, (u.i - 1) * c.df_hz AS freq_hz, u.psd\n    FROM chosen c\n    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)\n    WHERE (u.i - 1) * c.df_hz >= 0.2\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, 'infinity') AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n)\nSELECT\n    sel.freq_hz,\n    sqrt(nullif(sel.psd, 0)) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nCROSS JOIN shown\nLEFT JOIN med USING (i)\nWHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\nORDER BY sel.i"
         }
       ],
       "fieldConfig": {
@@ -1856,12 +2365,12 @@
       }
     },
     {
-      "id": 17,
+      "id": 18,
       "gridPos": {
         "h": 9,
         "w": 10,
         "x": 14,
-        "y": 53
+        "y": 63
       },
       "type": "timeseries",
       "title": "Detection noise beside each mode (pm/\u221aHz)",
@@ -1902,7 +2411,14 @@
           },
           "color": {
             "mode": "palette-classic-by-name"
-          }
+          },
+          "links": [
+            {
+              "title": "Open the file of this point on Signal",
+              "url": "/d/poldq-signal?${__url_time_range}&${run:queryparam}&${mode:queryparam}&var-clicked=${__value.time}&var-file=${__value.time}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": [
           {
@@ -2012,12 +2528,12 @@
       "interval": "2m"
     },
     {
-      "id": 18,
+      "id": 19,
       "gridPos": {
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 62
+        "y": 72
       },
       "type": "timeseries",
       "title": "Detected lines",
@@ -2073,12 +2589,12 @@
       }
     },
     {
-      "id": 19,
+      "id": 20,
       "gridPos": {
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 71
+        "y": 81
       },
       "type": "table",
       "title": "Mode settings",
@@ -2210,12 +2726,12 @@
       }
     },
     {
-      "id": 20,
+      "id": 21,
       "gridPos": {
         "h": 11,
         "w": 7,
         "x": 12,
-        "y": 71
+        "y": 81
       },
       "type": "volkovlabs-form-panel",
       "title": "Edit mode settings",
@@ -2456,12 +2972,12 @@
       }
     },
     {
-      "id": 21,
+      "id": 22,
       "gridPos": {
         "h": 11,
         "w": 5,
         "x": 19,
-        "y": 71
+        "y": 81
       },
       "type": "volkovlabs-form-panel",
       "title": "Begin a levitation",
