@@ -1878,12 +1878,15 @@ def test_readout_thresholds_are_those_of_the_view_and_the_worker():
 
     assert build.JUMP_MIN_V == Metrics.jump_min_v == EXAMPLE_CONFIG["metrics"]["jump_min_v"]
     assert build.JUMP_LAG_MS == pytest.approx(metrics.JUMP_LAG_S * 1e3)
-    assert build.JUMP_SIGMAS == metrics.JUMP_SIGMAS
-    # The strip and the rule say what the jump rule cannot see, in its numbers.
-    assert "30 times the usual spread" in build.JUMP_BLIND and "within 0.5 ms" in build.JUMP_BLIND
+    assert build.JUMP_MERGE_MS == pytest.approx(metrics.JUMP_MERGE_S * 1e3)
+    assert build.JUMP_APART_MS == pytest.approx((3 * metrics.JUMP_LAG_S + metrics.JUMP_MERGE_S) * 1e3)
+    # The strip and the rule say what counts as a jump, in its numbers.
+    assert "within about 0.5 ms, larger than about 0.1 V" in build.JUMP_RULE
+    assert "less than about 2 ms apart are one jump" in build.JUMP_RULE
+    assert "counts once per 3.5 ms" in build.JUMP_RULE
     for text in (find_panel("overview", "SQUID readout (inferred)")["description"],
                  alert_rule("poldq-readout")["annotations"]["description"]):
-        assert build.JUMP_BLIND in text
+        assert build.JUMP_RULE in text
 
     def dashed_line(title: str) -> float:
         defaults = find_panel("signal", title)["fieldConfig"]["defaults"]
@@ -1959,10 +1962,10 @@ def test_the_wall_fits_its_screen(wall, plots, fifth):
 # such a change, put the digests that the failing test prints here.
 WALL_WORDS = {
     "Runs shown": "ca1c8aa26add9ef7",
-    "SQUID readout (inferred)": "914af64adb316020",
+    "SQUID readout (inferred)": "096ffcaf4b523b87",
     "Newest data": "8c150d17174835d6",
     "Worker": "bb4042333da6c602",
-    "Calibration": "7b56332bf54cacc6",
+    "Calibration": "9176f1f8f24f04ae",
     "Mode lines": "55fe2eb6c037c665",
     "Alerts": "f88a3c228be9e6cc",
     "Mode amplitude (rms of the line, volts)": "a5115982ad4e9384",
@@ -2179,7 +2182,7 @@ def test_the_calibration_tile_counts_the_modes_of_the_newest_levitation():
     assert tile["fieldConfig"]["defaults"]["color"] == build.fixed(build.NEUTRAL)
     assert {"thresholds", "mappings"}.isdisjoint(
         p["id"] for o in tile["fieldConfig"]["overrides"] for p in o["properties"])
-    for needed in ("conv_per_v", "modal_mass", "quality factor Q", "'Edit mode settings'",
+    for needed in ("'calibration (m/V)'", "'mass (kg)'", "quality factor Q", "'Edit mode settings'",
                    DASHBOARDS["modes"]["title"]):
         assert needed in tile["description"]
 
@@ -2458,6 +2461,41 @@ def test_tables_show_times_as_central_european_text(name, panel):
         assert "Central European time" in panel["description"]
 
 
+# Names of the database that tables and legends once showed as they are.
+RAW_NAMES = {"heartbeat_at", "last_pass", "last_path", "t", "t_start", "name", "fs_hz", "duration_s", "gap_before_s",
+             "check_name", "mtime", "size_bytes", "n_jumps", "max_step_v", "flat_s", "lf_share", "p2p", "bits_on_disk",
+             "f0_hz", "half_width_hz", "check_snr", "conv_per_v", "modal_mass", "q", "source", "updated_by",
+             "updated_at"}
+
+
+def read_names(panel: dict) -> list[str]:
+    """What a person reads of a panel's columns: a table's headers, the
+    series of a plot's legend. Not the time, nor an xy chart's x column; nor
+    the value of a query with column 'metric', whose values name the series."""
+    if panel["type"] == "table":
+        hidden = set()
+    elif panel["type"] == "timeseries":
+        hidden = {"time"}
+    elif panel["type"] == "xychart":
+        hidden = {series["x"]["matcher"]["options"] for series in panel["options"]["series"]}
+    else:
+        return []
+    columns = [output_columns(parsed(query["rawSql"]), SCHEMA) for query in panel["targets"]]
+    return [column for each in columns if "metric" not in each for column in each if column not in hidden]
+
+
+@pytest.mark.parametrize("name", [*DASHBOARD_NAMES, *SETTINGS_PAGES])
+def test_headers_and_legends_are_words(name):
+    """Every header and legend entry is in words, as a physicist says it,
+    not a column name of the database."""
+    page = {**DASHBOARDS, **SETTINGS_PAGES}[name]
+    for panel in page["panels"]:
+        if panel["type"] == build.FORM_PANEL:
+            continue
+        for column in read_names(panel):
+            assert "_" not in column and column not in RAW_NAMES, (panel["title"], column)
+
+
 def test_local_time_names_the_zone():
     text = build.local_time("t")
     assert f"t AT TIME ZONE '{build.DISPLAY_TIMEZONE}'" in text
@@ -2476,8 +2514,8 @@ def test_daily_live_time_says_its_days_are_utc_days():
     ("overview", "Latest files"), ("overview", "Failed checks"),
     ("storage", "Skipped and failed compressions")])
 def test_per_file_tables_show_the_sample_rate(dashboard, title):
-    assert "fs_hz" in output_columns(parsed(panel_sql(dashboard, title)), SCHEMA)
-    assert override_value(dashboard, title, "fs_hz", "unit") == "hertz"  # 5 kHz, 50 kHz
+    assert "sample rate" in output_columns(parsed(panel_sql(dashboard, title)), SCHEMA)
+    assert override_value(dashboard, title, "sample rate", "unit") == "hertz"  # 5 kHz, 50 kHz
 
 
 def test_sample_rate_tile_shows_the_usual_rate_of_the_newest_run():
@@ -2971,13 +3009,32 @@ def test_timeline_shows_the_logbook():
 def test_mode_settings_table():
     raw = panel_sql("calibration", "Mode settings")
     assert output_columns(parsed(raw), SCHEMA) == [
-        "levitation", "since", "name", "f0_hz", "half_width_hz", "check_snr", "conv_per_v", "modal_mass", "q",
-        "missing", "source", "updated_by", "updated_at"]
+        "levitation", "since", "mode", "f0 (Hz)", "half width (Hz)", "check SNR", "calibration (m/V)", "mass (kg)",
+        "Q", "missing", "set by", "changed by", "changed at"]
     assert find_panel("calibration", "Mode settings")["datasource"] == build.DATASOURCE
     # The same table beside the forms, through their datasource.
     (beside,) = [p for p in SETTINGS["panels"] if p["title"] == "Mode settings"]
     assert beside["targets"][0]["rawSql"] == raw
+    assert beside["fieldConfig"] == find_panel("calibration", "Mode settings")["fieldConfig"]
     assert beside["datasource"] == beside["targets"][0]["datasource"] == build.SETTINGS_DATASOURCE
+
+
+def test_the_mode_settings_name_the_calibration_by_the_words_of_the_form():
+    """The table beside the form, and its 'missing', name each value by the
+    label of the field that fills it in: 'Calibration (m/V)' is
+    'calibration (m/V)' and 'calibration', 'Quality factor Q' is 'Q'."""
+    labels = {element["id"]: element["title"] for element in the_form()["options"]["elements"]}
+    raw = panel_sql("calibration", "Mode settings")
+    headers = {res.val.fields[-1].sval: res.name for res in parsed(raw).targetList
+               if isinstance(res.val, ast.ColumnRef)}
+    missing = re.findall(r"CASE WHEN s\.(\w+) IS NULL THEN '(\w+)", raw)
+    assert [column for column, _word in missing] == ["f0_hz", "conv_per_v", "modal_mass", "q"]
+    for column, word in missing:
+        label = labels[column]
+        assert re.search(rf"\b{word}\b", label, re.IGNORECASE), (word, label)
+        assert headers[column] in (label[0].lower() + label[1:], word), (headers[column], label)
+    for column in ("half_width_hz", "check_snr"):
+        assert headers[column] == labels[column][0].lower() + labels[column][1:]
 
 
 def test_the_forms_are_only_on_their_page_in_organisation_settings():
@@ -3546,7 +3603,7 @@ def test_the_precalibration_wall_shows_frequencies_per_levitation_without_weak_l
      ["f (Hz)", "tau (s)", "Q", "Q (means)", "time in lock / tau", "P median / mean", "step isotropy"]),
     ("precalibration", "Q per mode (newest levitation that gives one)",
      f"No chosen mode has {build.Q_MIN_STEPS} steps in lock", ["tau (s)", "Q"]),
-    ("storage", "Skipped and failed compressions", "none", ["fs_hz", "verified", "reason"])])
+    ("storage", "Skipped and failed compressions", "none", ["sample rate", "verified", "reason"])])
 def test_an_empty_table_says_so_and_an_empty_cell_is_a_dash(dashboard, title, words, cells):
     """An empty table names why in place of 'No data'; the words are the
     panel's noValue, so each column that can be NULL keeps a dash of its own."""
@@ -3843,13 +3900,13 @@ def test_the_calibration_page_says_what_a_temperature_needs(pg):
     rows_ = pg.execute(as_grafana_sends_it(raw, *DAY)).fetchall()
     columns = output_columns(parsed(raw), SCHEMA)
     got = [dict(zip(columns, row)) for row in rows_]
-    assert [(r["levitation"], r["name"], r["missing"]) for r in got] == [
+    assert [(r["levitation"], r["mode"], r["missing"]) for r in got] == [
         ("L2", "mode1", "nothing"),
-        ("L2", "mode3", "modal_mass, q (for T force)"),
-        ("L2", "mode2", "f0, conv_per_v, modal_mass, q (for T force)"),
-        ("L1", "mode1", "conv_per_v, modal_mass, q (for T force)")]
+        ("L2", "mode3", "mass, Q (for T force)"),
+        ("L2", "mode2", "f0, calibration, mass, Q (for T force)"),
+        ("L1", "mode1", "calibration, mass, Q (for T force)")]
     # An hour before NOW, 14:00 UTC, is 15:00 in Central European time.
-    assert (got[0]["updated_by"], got[0]["updated_at"]) == ("someone", "2026-11-26 15:00:00 CET")
+    assert (got[0]["changed by"], got[0]["changed at"]) == ("someone", "2026-11-26 15:00:00 CET")
     raw = panel_sql("calibration", "Levitations")
     assert pg.execute(as_grafana_sends_it(raw, *DAY)).fetchall() == [
         ("L2", "2026-11-26 04:00:00 CET", 2, "2026-11-26 14:00:00 CET", 3, 1, None, None),
@@ -5763,23 +5820,29 @@ def test_the_wall_orders_its_rows_by_the_frequency_of_each_rows_levitation(pg):
 # and one of a mode's name, mostly digits, up to 7.9 px, measured.
 SCREEN_PX, PAGE_PADDING_PX, GRID_GAP_PX, PANEL_CHROME_PX = 1920, 16, 8, 18
 AUTO_COLUMN_PX, CELL_CHROME_PX, VERDICT_CHAR_PX, LABEL_CHAR_PX = 150, 13, 7.5, 8.0
+# In a browser, not in kiosk, Grafana docks its menu by default: at 1920 px a
+# panel across the page then holds a table of 1494 px, not 1870 (measured in
+# the UI rig), as on a screen this much narrower.
+DOCKED_MENU_PX = 376
 WALL_TABLES = [(wall, panel["title"]) for wall in WALLS for panel in DASHBOARDS[wall]["panels"]
                if panel["type"] == "table"]
 
 
-def column_widths(dashboard: str, title: str) -> tuple[float, dict[str, float]]:
-    """The width of the table of a panel on the wall's screen, and of each of
-    its columns (px)."""
-    panel = find_panel(dashboard, title)
-    unit = (SCREEN_PX - 2 * PAGE_PADDING_PX - (build.GRID_COLUMNS - 1) * GRID_GAP_PX) / build.GRID_COLUMNS
+def column_widths(dashboard: str, title: str, screen_px: float = SCREEN_PX) -> tuple[float, dict[str, float]]:
+    """The width of the table of a panel on a screen of `screen_px`, the
+    wall's by default, and of each of its columns (px)."""
+    (panel,) = [p for p in (SETTINGS if dashboard == "settings" else DASHBOARDS[dashboard])["panels"]
+                if p["title"] == title]
+    unit = (screen_px - 2 * PAGE_PADDING_PX - (build.GRID_COLUMNS - 1) * GRID_GAP_PX) / build.GRID_COLUMNS
     w = panel["gridPos"]["w"]
     inner = w * unit + (w - 1) * GRID_GAP_PX - PANEL_CHROME_PX
     fixed = {override["matcher"]["options"]: prop["value"] for override in panel["fieldConfig"]["overrides"]
              for prop in override["properties"] if prop["id"] == "custom.width"}
+    least = panel["fieldConfig"]["defaults"].get("custom", {}).get("minWidth", AUTO_COLUMN_PX)
     columns = output_columns(parsed(panel["targets"][0]["rawSql"]), SCHEMA)
     auto = [column for column in columns if column not in fixed]
     share = (inner - sum(fixed.get(column, 0) for column in columns)) / max(len(auto), 1)
-    return inner, {column: fixed.get(column, max(AUTO_COLUMN_PX, share)) for column in columns}
+    return inner, {column: fixed.get(column, max(least, share)) for column in columns}
 
 
 @pytest.mark.parametrize(("wall", "title"), WALL_TABLES, ids=[f"{wall}/{title}" for wall, title in WALL_TABLES])
@@ -5795,7 +5858,7 @@ def test_the_columns_of_a_wall_table_fit_its_panel(wall, title):
 def test_a_table_of_files_shows_their_names_whole(dashboard, title):
     inner, widths = column_widths(dashboard, title)
     assert sum(widths.values()) <= inner, widths
-    assert len("TDMS_20260715_130500.tdms") * LABEL_CHAR_PX + CELL_CHROME_PX <= widths["name"]
+    assert len("TDMS_20260715_130500.tdms") * LABEL_CHAR_PX + CELL_CHROME_PX <= widths["file"]
     if "state" in widths:
         assert max(len(text) for _state, text, _color in build.READOUT_STATES) * LABEL_CHAR_PX \
             + CELL_CHROME_PX <= widths["state"]
@@ -5804,9 +5867,21 @@ def test_a_table_of_files_shows_their_names_whole(dashboard, title):
 def test_the_mode_settings_on_calibration_show_what_is_missing_and_the_times_whole():
     inner, widths = column_widths("calibration", "Mode settings")
     assert sum(widths.values()) <= inner, widths
-    assert len("f0, conv_per_v, modal_mass, q (for T force)") * LABEL_CHAR_PX + CELL_CHROME_PX <= widths["missing"]
-    for column in ("since", "updated_at"):
+    assert len("f0, calibration, mass, Q (for T force)") * LABEL_CHAR_PX + CELL_CHROME_PX <= widths["missing"]
+    for column in ("since", "changed at"):
         assert len("2026-07-15 13:05:00 CEST") * LABEL_CHAR_PX + CELL_CHROME_PX <= widths[column]
+
+
+@pytest.mark.parametrize(("dashboard", "title"), [("settings", "Mode settings"), ("calibration", "Mode settings"),
+                                                  ("overview", "Failed checks")])
+def test_with_the_menu_docked_every_header_is_whole_where_the_table_shows_it(dashboard, title):
+    """People open these pages in a browser, where the menu takes room: each
+    header fits its column, as far as the panel shows the column."""
+    inner, widths = column_widths(dashboard, title, SCREEN_PX - DOCKED_MENU_PX)
+    left = 0.0
+    for column, width in widths.items():
+        assert len(column) * VERDICT_CHAR_PX + CELL_CHROME_PX <= min(width, inner - left), (column, widths)
+        left += width
 
 
 def test_signals_mode_summary_shows_six_modes_and_all_its_columns_under_plain_names():

@@ -375,7 +375,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    t_start AS \"time\",\n    gap_before_s\nFROM file_timeline\nWHERE $__timeFilter(t_start)\n  AND run IN (${run:sqlstring})\n  AND gap_before_s > 0\nORDER BY 1"
+          "rawSql": "SELECT\n    t_start AS \"time\",\n    gap_before_s AS \"gap before\"\nFROM file_timeline\nWHERE $__timeFilter(t_start)\n  AND run IN (${run:sqlstring})\n  AND gap_before_s > 0\nORDER BY 1"
         }
       ],
       "fieldConfig": {

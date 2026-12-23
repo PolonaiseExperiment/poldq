@@ -55,7 +55,7 @@ in
 
 python3Packages.buildPythonApplication {
   pname = "poldq";
-  version = "0.5.0"; # keep equal to pyproject.toml and src/poldq/__init__.py
+  version = "0.6.0"; # keep equal to pyproject.toml and src/poldq/__init__.py
   pyproject = true;
 
   # Only what the build and the tests read, so that editing flake.nix or

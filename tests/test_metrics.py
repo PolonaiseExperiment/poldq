@@ -500,10 +500,126 @@ def test_jumps_below_the_floor_or_in_noise_are_not_counted():
     x[100_000:] += 0.05                  # 50 mV: below jump_min_v
     assert metrics.readout(x, 50_000.0, 0.1)["n_jumps"] == 0
     assert metrics.readout(x, 50_000.0, 0.01)["n_jumps"] == 1
-    # Noise so large that its changes over 100 us reach 0.1 V: 30 times
-    # their spread is the threshold, not 0.1 V.
-    noisy = np.random.default_rng(31).normal(0.0, 0.1, 500_000)
+    # An instant step peaks at twice its height in the third difference, so
+    # it counts when it is more than jump_min_v.
+    for volts, jumps in ((0.08, 0), (0.12, 1)):
+        x = readout_signal()
+        x[100_000:] += volts
+        assert metrics.readout(x, 50_000.0, 0.1)["n_jumps"] == jumps
+    x = np.zeros(10_000)                 # no noise, and numbers exact in binary
+    x[5_000:] = 0.125
+    assert metrics.readout(x, 50_000.0, 0.125)["n_jumps"] == 0
+    assert metrics.readout(x, 50_000.0, 0.12)["n_jumps"] == 1
+    # Noise so strong that 30 times the spread of its third differences,
+    # about 0.9 V, is the threshold, not the floor: a step of 0.3 V in it
+    # does not count either.
+    noisy = np.random.default_rng(31).normal(0.0, 0.01, 500_000)
     assert metrics.readout(noisy, 50_000.0, 0.1)["n_jumps"] == 0
+    noisy[250_000:] += 0.3
+    assert metrics.readout(noisy, 50_000.0, 0.1)["n_jumps"] == 0
+
+
+def strong_line(n=500_000, fs=50_000.0, volts=2.0, hz=43.0):
+    """A mode line of `volts` amplitude: its change over 0.5 ms reaches a few tenths of a volt."""
+    return volts * np.sin(2 * np.pi * hz * np.arange(n) / fs + 0.3)
+
+
+def test_steps_under_a_strong_line_are_jumps():
+    fs = 50_000.0
+    x = readout_signal() + strong_line()
+    x[200_000:] += 0.15
+    assert metrics.readout(x, fs, 0.1)["n_jumps"] == 1
+    # the readout smooths a step over a few tenths of a millisecond: from 0.3 V it counts
+    x = readout_signal() + strong_line()
+    x[200_000:] += 0.3 * (1.0 - np.exp(-np.arange(300_000) / fs / 4e-4))
+    assert metrics.readout(x, fs, 0.1)["n_jumps"] == 1
+    x = readout_signal() + strong_line()
+    x[200_000:] += 0.05
+    assert metrics.readout(x, fs, 0.1)["n_jumps"] == 0
+
+
+def test_lines_drifts_and_smooth_growth_are_no_jumps():
+    fs = 50_000.0
+    t = np.arange(500_000) / fs
+    several = sum(strong_line(volts=v, hz=f) for v, f in ((1.0, 23.0), (1.5, 43.0), (0.5, 61.0), (0.2, 137.0)))
+    growing = 0.02 * 100.0 ** np.clip(t - 4.0, 0.0, 1.0) * np.sin(2 * np.pi * 43.0 * t)   # x100 within 1 s
+    for x in (0.0, strong_line(), several, growing, 0.5 * t):
+        assert metrics.readout(readout_signal() + x, fs, 0.1)["n_jumps"] == 0
+
+
+def test_a_one_sample_spike_is_no_jump():
+    # A real step needs a few tenths of a millisecond to rise; one sample is
+    # no step of the readout. max_step_v still shows it.
+    x = readout_signal()
+    x[250_000] += 0.5
+    r = metrics.readout(x, 50_000.0, 0.1)
+    assert r["n_jumps"] == 0 and r["max_step_v"] == pytest.approx(0.5, abs=0.01)
+
+
+def test_a_readout_that_resets_often_has_thousands_of_jumps():
+    # A sawtooth that resets by 1.2 V, 200 times a second. The resets set the
+    # spread of the third differences: without the cap on the threshold
+    # (about 18 V then) it would count nothing.
+    fs = 50_000.0
+    t = np.arange(3_000_000) / fs
+    x = 1.2 * (t * 200 % 1.0) - 0.6 + 6e-4 * np.random.default_rng(33).standard_normal(t.size)
+    assert abs(metrics.readout(x, fs, 0.1)["n_jumps"] - 60 * 200) <= 1
+    # 500 times a second the third difference never falls below the threshold
+    # for 2 ms: one run over the 10 s, one jump per 3.5 ms of it (see JUMP_MERGE_S)
+    x = 1.2 * (np.arange(500_000) % 100 / 100) - 0.6 + 6e-4 * np.random.default_rng(34).standard_normal(500_000)
+    assert metrics.readout(x, fs, 0.1)["n_jumps"] == 2857
+
+
+def test_a_fast_line_above_the_cap_counts_as_jumps():
+    # The third difference passes a line of 1 kHz eight times larger: 0.2 V
+    # gives 1.6 V, above the cap of the threshold, and 0.1 V gives 0.8 V. It
+    # stays above the cap less than 2 ms apart: one run over the 10 s, one
+    # jump per 3.5 ms of it.
+    t = np.arange(500_000) / 50_000.0
+    for volts, jumps in ((0.1, 0), (0.2, 2857)):
+        x = readout_signal() + volts * np.sin(2 * np.pi * 1000.0 * t)
+        assert metrics.readout(x, 50_000.0, 0.1)["n_jumps"] == jumps
+
+
+@pytest.mark.parametrize(("volts", "rise_s"), [(0.3, 0.0), (0.3, 4e-4), (1.2, 0.0), (1.2, 4e-4), (1.2, 1e-3)])
+def test_one_step_instant_or_smoothed_is_one_jump(volts, rise_s):
+    # A smoothed step keeps the third difference above the threshold a little
+    # longer than three lags, still less than 3.5 ms.
+    x = readout_signal()
+    x[200_000:] += volts * np.clip((np.arange(300_000) + 1) / max(rise_s * 50_000, 1), 0.0, 1.0)
+    assert metrics.readout(x, 50_000.0, 0.1)["n_jumps"] == 1
+
+
+# One step of 0.3 V keeps the third difference above the threshold for three
+# lags (1.5 ms) before it, and a run longer than three lags plus 2 ms holds two
+# jumps: two such steps up to 2 ms (100 samples) apart are one jump, from
+# 2.02 ms on two. A step of 0.15 V passes the threshold of 0.2 V only in the
+# middle lag: two of them are two runs from 2.5 ms on, apart by more than 2 ms.
+@pytest.mark.parametrize(("volts", "apart_s", "jumps"), [
+    (0.3, 1e-3, 1), (0.3, 1.5e-3, 1), (0.3, 2e-3, 1), (0.3, 2.02e-3, 2), (0.3, 2.5e-3, 2), (0.3, 3e-3, 2),
+    (0.3, 5e-3, 2), (0.15, 2.48e-3, 1), (0.15, 2.5e-3, 2)])
+def test_steps_close_together_are_one_jump(volts, apart_s, jumps):
+    x = readout_signal()
+    x[200_000:] += volts
+    x[200_000 + round(apart_s * 50_000):] += volts
+    assert metrics.readout(x, 50_000.0, 0.1)["n_jumps"] == jumps
+
+
+@pytest.mark.parametrize("extra", [0, 1, 2])
+def test_readout_of_segments_of_about_three_lags(extra):
+    # The third difference needs more than three lags (75 samples at
+    # 50 kSa/s); one change needs more than one.
+    x = np.zeros(75 + extra)
+    x[40:] = 1.0
+    r = metrics.readout(x, 50_000.0, 0.1)
+    assert r["max_step_v"] == 1.0
+    assert r["n_jumps"] == (None if extra == 0 else 1)
+    assert metrics.readout(x[:25], 50_000.0, 0.1)["max_step_v"] is None
+
+
+def test_readout_of_a_constant_segment():
+    r = metrics.readout(np.full(1000, 0.25), 1000.0, 0.1)
+    assert (r["max_step_v"], r["n_jumps"], r["flat_s"]) == (0.0, 0, 1.0)
 
 
 def test_readout_stuck_at_a_rail():

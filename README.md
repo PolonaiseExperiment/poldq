@@ -154,7 +154,7 @@ internet, synthetic data, the replay, the wall display.
 
 ## Status
 
-Version 0.5.0. Tested with Python 3.14, PostgreSQL 17 and 18,
+Version 0.6.0. Tested with Python 3.14, PostgreSQL 17 and 18,
 Grafana 13.3 and NixOS 26.11, and on real experiment data: the FLAC copies
 are bit-exact, and amplitudes and temperatures agree with an independent
 computation from the raw files. What to know when reading the numbers:

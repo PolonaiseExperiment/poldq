@@ -143,7 +143,7 @@
       },
       "type": "volkovlabs-form-panel",
       "title": "Edit mode settings",
-      "description": "Choose a mode, change its values and press Save. From then on the row is yours: neither the worker nor its configuration changes it again. New files use the values from the worker's next pass; files already stored keep their results until they are processed again (poldq-reprocess), except that the calibration applies to every file of the levitation at once. To let the worker detect f0 again, empty the f0 field and save. updated_by holds the login the browser sends with the change ('trusted-network' from a trusted network without a login); Grafana does not check it.",
+      "description": "Choose a mode, change its values and press Save. From then on the row is yours: neither the worker nor its configuration changes it again. New files use the values from the worker's next pass; files already stored keep their results until they are processed again (poldq-reprocess), except that the calibration applies to every file of the levitation at once. To let the worker detect f0 again, empty the f0 field and save. 'changed by' holds the login the browser sends with the change ('trusted-network' from a trusted network without a login); Grafana does not check it.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-settings"
@@ -388,7 +388,7 @@
       },
       "type": "volkovlabs-form-panel",
       "title": "Begin a levitation",
-      "description": "The frequencies of the modes change every time the magnet is cooled down. Give the new levitation a name and the time it began; the worker then processes the files from that time on again, takes the strongest lines as the modes, the lowest as mode1, and measures those files once more with them. Then check the frequencies and set the calibration in 'Edit mode settings'. A name that exists moves the start of that levitation; a levitation entered by mistake is put out of use by a start far in the future. 'default' holds the data before the first levitation and cannot move, and every levitation begins after 1970.",
+      "description": "The frequencies of the modes change every time the magnet is levitated anew, as after a cool-down. Give the new levitation a name and the time it began; the worker then processes the files from that time on again, takes the strongest lines as the modes, the lowest as mode1, and measures those files once more with them. Then check the frequencies and set the calibration in 'Edit mode settings'. A name that exists moves the start of that levitation; a levitation entered by mistake is put out of use by a start far in the future. 'default' holds the data before the first levitation and cannot move, and every levitation begins after 1970.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-settings"
@@ -554,7 +554,7 @@
       },
       "type": "table",
       "title": "Mode settings",
-      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the quality factor q are the calibration. 'missing': what the mode still lacks for its temperature (f0, conv_per_v, modal_mass) and for the temperature its force noise stands for (q as well). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. updated_at: when the row last changed. Current state: not affected by the time range or the run.",
+      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. 'f0 (Hz)' empty: not known yet; the worker fills it from the detected lines ('set by' auto). 'calibration (m/V)' (metres per recorded volt), 'mass (kg)' and the quality factor 'Q' are the calibration. 'missing': what the mode still lacks for its temperature (f0, calibration, mass) and for the temperature its force noise stands for (Q as well). 'changed by': 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. 'changed at': when the row last changed. Current state: not affected by the time range or the run.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-settings"
@@ -570,7 +570,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    s.levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+          "rawSql": "SELECT\n    s.levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    s.name AS mode,\n    s.f0_hz AS \"f0 (Hz)\",\n    s.half_width_hz AS \"half width (Hz)\",\n    s.check_snr AS \"check SNR\",\n    s.conv_per_v AS \"calibration (m/V)\",\n    s.modal_mass AS \"mass (kg)\",\n    s.q AS \"Q\",\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'calibration' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'mass' END,\n        CASE WHEN s.q IS NULL THEN 'Q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source AS \"set by\",\n    s.updated_by AS \"changed by\",\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"changed at\"\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
         }
       ],
       "fieldConfig": {
@@ -588,12 +588,12 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "f0_hz"
+              "options": "f0 (Hz)"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "suffix:Hz"
+                "value": "none"
               },
               {
                 "id": "decimals",
@@ -619,19 +619,19 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "half_width_hz"
+              "options": "half width (Hz)"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "suffix:Hz"
+                "value": "none"
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "conv_per_v"
+              "options": "calibration (m/V)"
             },
             "properties": [
               {
@@ -647,7 +647,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "modal_mass"
+              "options": "mass (kg)"
             },
             "properties": [
               {
@@ -663,7 +663,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "q"
+              "options": "Q"
             },
             "properties": [
               {
@@ -673,6 +673,150 @@
               {
                 "id": "decimals",
                 "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "levitation"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "since"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 205
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mode"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0 (Hz)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "half width (Hz)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "check SNR"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "calibration (m/V)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 145
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mass (kg)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Q"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "set by"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "changed by"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "changed at"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 205
               }
             ]
           }

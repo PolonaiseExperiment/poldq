@@ -77,10 +77,10 @@ band_edges_hz = [0.5, 1.0, 2.0, 4.0, 8.0, 15.0]
 # frequency and its harmonics below the top band edge) are left out of the
 # bands and stored on their own (chunks.pt_power_v2).
 pulse_tube_hz = 0.0
-# The readout (view readout_state): a change over 0.5 ms counts as a jump
-# (a flux jump, or a reset of the flux-locked loop) when it is larger than
-# 30 times the usual spread of such changes and at least this many volts.
-# One flux quantum is typically a few tenths of a volt at the output.
+# The readout (view readout_state): an abrupt step of the output, within
+# about 0.5 ms, larger than this many volts counts as a jump (a flux jump, or
+# a reset of the flux-locked loop). One flux quantum is typically a few
+# tenths of a volt at the output.
 jump_min_v = 0.1
 # The spectrum at full resolution (table spectra_fine), which the dashboard
 # Mode zooms into: the mean PSD of the file's whole stretches of

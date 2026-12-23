@@ -916,7 +916,7 @@
       },
       "type": "table",
       "title": "Worker status",
-      "description": "What the worker said with its newest heartbeat: when (Central European time), whether its last pass worked, its message, the last file it stored and its version. last_pass 'failed' means the worker is running but cannot work (for example the archive is not mounted or the database refused it); the message says why. Current state: not affected by the time range or the run.",
+      "description": "What the worker said with its newest heartbeat: when (Central European time), whether its last pass worked, its message, the last file it stored and its version. 'last pass' 'failed' means the worker is running but cannot work (for example the archive is not mounted or the database refused it); the message says why. Current state: not affected by the time range or the run.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -932,7 +932,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN at AT TIME ZONE 'Europe/Berlin' - (at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS heartbeat_at,\n    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS last_pass,\n    message,\n    last_path,\n    version\nFROM heartbeat\nORDER BY at DESC\nLIMIT 1"
+          "rawSql": "SELECT\n    to_char(at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN at AT TIME ZONE 'Europe/Berlin' - (at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS heartbeat,\n    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS \"last pass\",\n    message,\n    last_path AS \"last file\",\n    version\nFROM heartbeat\nORDER BY at DESC\nLIMIT 1"
         }
       ],
       "fieldConfig": {
@@ -948,7 +948,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "heartbeat_at"
+              "options": "heartbeat"
             },
             "properties": [
               {
@@ -960,7 +960,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "last_pass"
+              "options": "last pass"
             },
             "properties": [
               {
@@ -1213,7 +1213,7 @@
       },
       "type": "state-timeline",
       "title": "SQUID readout (inferred)",
-      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. A jump counts only if the signal changes within 0.5 ms by more than 30 times the usual spread of such changes, and by 0.1 V or more: a strong fast signal (a loud mode, noise at high frequencies) widens that spread and hides smaller jumps, and a step that takes longer than 0.5 ms (one that settles slowly, a drift) is no jump. A chunk with only such jumps reads in lock. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk, or a chunk in the zeros at the end of a file, if they last 0.1 s or longer, an aborted acquisition) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours, whose data ended in the last 6 hours, also fires the alert 'poldq readout out of lock (inferred)'.",
+      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. A jump is an abrupt change of the output, within about 0.5 ms, larger than about 0.1 V: a flux jump or a reset of the loop, but also a signal switched on or off, or a gap. A mode line of a volt or two at a few tens of hertz does not hide it; a stronger or faster line raises the smallest jump that counts, up to about half a volt. A mode that grows smoothly, a drift or a spike of one sample is no jump; a spike of two samples, or very strong noise, counts. Steps less than about 2 ms apart are one jump; what stays above the threshold longer counts once per 3.5 ms. So a readout that resets all the time, or oscillates fast and strongly, has thousands of jumps a minute and reads out of lock. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk, or a chunk in the zeros at the end of a file, if they last 0.1 s or longer, an aborted acquisition) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours, whose data ended in the last 6 hours, also fires the alert 'poldq readout out of lock (inferred)'.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1306,7 +1306,7 @@
       },
       "type": "table",
       "title": "Latest files",
-      "description": "Newest first, at most 100. gap_before_s is the time since the end of the previous file of the same run. flags compare a file with its run (view file_timeline): DUR!= and FS!= mean that its length or sample rate is not the most common one among the files of the run; RMS_OUTLIER and ADC_STEP that its RMS or ADC step is far from the median of the run's files that are not bad; OVERLAP that it starts more than 1 s before the previous file ended. A file with a flag is warn at best. In a run with two sample rates every file at the less common rate has FS!=, and DUR!= too because its length is counted in samples. ratio is raw size / compressed size. t_start is the start of the data in Central European time.",
+      "description": "Newest first, at most 100. 'gap before' is the time since the end of the previous file of the same run. 'flags' compare a file with its run (view file_timeline): DUR!= and FS!= mean that its length or sample rate is not the most common one among the files of the run; RMS_OUTLIER and ADC_STEP that its RMS or ADC step is far from the median of the run's files that are not bad; OVERLAP that it starts more than 1 s before the previous file ended. A file with a flag is warn at best. In a run with two sample rates every file at the less common rate has FS!=, and DUR!= too because its length is counted in samples. 'ratio' is raw size / compressed size. 'start' is the start of the data in Central European time.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1322,7 +1322,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    t.name,\n    to_char(t.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t.t_start AT TIME ZONE 'Europe/Berlin' - (t.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t_start,\n    t.fs_hz,\n    t.duration_s,\n    t.gap_before_s,\n    array_to_string(t.flags, ' ') AS flags,\n    t.verdict,\n    c.ratio\nFROM file_timeline t\nLEFT JOIN compression c USING (path)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nORDER BY t.t_start DESC\nLIMIT 100"
+          "rawSql": "SELECT\n    t.name AS file,\n    to_char(t.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t.t_start AT TIME ZONE 'Europe/Berlin' - (t.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS start,\n    t.fs_hz AS \"sample rate\",\n    t.duration_s AS length,\n    t.gap_before_s AS \"gap before\",\n    array_to_string(t.flags, ' ') AS flags,\n    t.verdict,\n    c.ratio\nFROM file_timeline t\nLEFT JOIN compression c USING (path)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nORDER BY t.t_start DESC\nLIMIT 100"
         }
       ],
       "fieldConfig": {
@@ -1338,7 +1338,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "t_start"
+              "options": "start"
             },
             "properties": [
               {
@@ -1350,7 +1350,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "fs_hz"
+              "options": "sample rate"
             },
             "properties": [
               {
@@ -1362,7 +1362,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "duration_s"
+              "options": "length"
             },
             "properties": [
               {
@@ -1374,7 +1374,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "gap_before_s"
+              "options": "gap before"
             },
             "properties": [
               {
@@ -1465,7 +1465,7 @@
       },
       "type": "table",
       "title": "Failed checks",
-      "description": "Every per-file check that came out warn or bad, for files whose data starts in the time range. Files without a start time are not listed here: see 'Unreadable files', which gives the reason. Newest first, at most 200. t_start is the start of the data in Central European time.",
+      "description": "Every per-file check that came out warn or bad, for files whose data starts in the time range. Files without a start time are not listed here: see 'Unreadable files', which gives the reason. Newest first, at most 200. 'start' is the start of the data in Central European time.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1481,7 +1481,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t_start,\n    f.name,\n    f.fs_hz,\n    k.name AS check_name,\n    k.quality,\n    k.value,\n    k.detail\nFROM checks k\nJOIN files f USING (path)\nWHERE k.quality <> 'good'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY f.t_start DESC, k.name\nLIMIT 200"
+          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS start,\n    f.name AS file,\n    f.fs_hz AS \"sample rate\",\n    k.name AS \"check\",\n    k.quality,\n    k.value,\n    k.detail\nFROM checks k\nJOIN files f USING (path)\nWHERE k.quality <> 'good'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY f.t_start DESC, k.name\nLIMIT 200"
         }
       ],
       "fieldConfig": {
@@ -1497,7 +1497,19 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "t_start"
+              "options": "start"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 205
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "file"
             },
             "properties": [
               {
@@ -1509,19 +1521,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "name"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 215
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "fs_hz"
+              "options": "sample rate"
             },
             "properties": [
               {
@@ -1530,14 +1530,14 @@
               },
               {
                 "id": "custom.width",
-                "value": 75
+                "value": 100
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "check_name"
+              "options": "check"
             },
             "properties": [
               {
@@ -1591,7 +1591,7 @@
               },
               {
                 "id": "custom.width",
-                "value": 75
+                "value": 70
               }
             ]
           },
@@ -1603,7 +1603,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 80
+                "value": 70
               }
             ]
           },
@@ -1636,7 +1636,7 @@
       },
       "type": "table",
       "title": "Unreadable files",
-      "description": "Files without a usable start time (view unreadable_files): the worker could not read them, or their time base is unusable, for example because the DAQ clock was not set. reason is the worker's error message or, without one, the checks that came out bad. The worker tries a file it could not read again every hour. A file of a kind its reader does not take (several channels, NI scaling) is checked once and stays listed. The time range is applied to the file's modification time (mtime, Central European time). Newest first, at most 100. The sample rate of these files is not known.",
+      "description": "Files without a usable start time (view unreadable_files): the worker could not read them, or their time base is unusable, for example because the DAQ clock was not set. 'reason' is the worker's error message or, without one, the checks that came out bad. The worker tries a file it could not read again every hour. A file of a kind its reader does not take (several channels, NI scaling) is checked once and stays listed. The time range is applied to the file's modification time ('modified', Central European time). Newest first, at most 100. The sample rate of these files is not known.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1652,7 +1652,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(mtime AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN mtime AT TIME ZONE 'Europe/Berlin' - (mtime AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS mtime,\n    run,\n    name,\n    size_bytes,\n    reason\nFROM unreadable_files\nWHERE $__timeFilter(mtime)\n  AND run IN (${run:sqlstring})\nORDER BY unreadable_files.mtime DESC\nLIMIT 100"
+          "rawSql": "SELECT\n    to_char(mtime AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN mtime AT TIME ZONE 'Europe/Berlin' - (mtime AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS modified,\n    run,\n    name AS file,\n    size_bytes AS size,\n    reason\nFROM unreadable_files\nWHERE $__timeFilter(mtime)\n  AND run IN (${run:sqlstring})\nORDER BY unreadable_files.mtime DESC\nLIMIT 100"
         }
       ],
       "fieldConfig": {
@@ -1669,7 +1669,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "mtime"
+              "options": "modified"
             },
             "properties": [
               {
@@ -1681,7 +1681,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "size_bytes"
+              "options": "size"
             },
             "properties": [
               {

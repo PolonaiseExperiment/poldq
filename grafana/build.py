@@ -306,21 +306,28 @@ OUT_OF_LOCK_JUMPS = 10
 # ... or when the low bands and the pulse-tube lines hold less than this
 # share of its variance (column lf_share of the view).
 OUT_OF_LOCK_LF_SHARE = 0.1
-# The default of metrics.jump_min_v: the smallest change in volts that counts as a jump.
+# The default of metrics.jump_min_v: an abrupt step of this many volts counts as a jump.
 JUMP_MIN_V = 0.1
-# The worker looks for jumps in the change of the signal over this time
-# (JUMP_LAG_S of src/poldq/metrics.py), in milliseconds.
+# A jump is a step of the output within about this time (JUMP_LAG_S of
+# src/poldq/metrics.py), in milliseconds.
 JUMP_LAG_MS = 0.5
-# A jump is a change over that time larger than this many times the usual
-# spread of such changes, and at least JUMP_MIN_V (JUMP_SIGMAS of metrics.py).
-JUMP_SIGMAS = 30
-# What the jump rule cannot see, for the texts of the strip and the rule.
-JUMP_BLIND = (
-    f"A jump counts only if the signal changes within {JUMP_LAG_MS:g} ms by more than {JUMP_SIGMAS} "
-    f"times the usual spread of such changes, and by {JUMP_MIN_V:g} V or more: a strong fast signal "
-    "(a loud mode, noise at high frequencies) widens that spread and hides smaller jumps, and a "
-    f"step that takes longer than {JUMP_LAG_MS:g} ms (one that settles slowly, a drift) is no jump. "
-    "A chunk with only such jumps reads in lock."
+# Steps less than about this apart (milliseconds) count as one jump
+# (JUMP_MERGE_S of metrics.py).
+JUMP_MERGE_MS = 2.0
+# What stays above the threshold longer counts once per this many
+# milliseconds: one step stays above it for three lags, and the worker joins
+# what follows within JUMP_MERGE_MS.
+JUMP_APART_MS = 3.5
+# What the jump rule counts and what not, for the texts of the strip and the rule.
+JUMP_RULE = (
+    f"A jump is an abrupt change of the output, within about {JUMP_LAG_MS:g} ms, larger than about "
+    f"{JUMP_MIN_V:g} V: a flux jump or a reset of the loop, but also a signal switched on or off, or a "
+    "gap. A mode line of a volt or two at a few tens of hertz does not hide it; a stronger or faster line "
+    "raises the smallest jump that counts, up to about half a volt. A mode that grows smoothly, a drift or "
+    "a spike of one sample is no jump; a spike of two samples, or very strong noise, counts. Steps less "
+    f"than about {JUMP_MERGE_MS:g} ms apart are one jump; what stays above the threshold longer counts once "
+    f"per {JUMP_APART_MS:g} ms. So a readout that resets all the time, or oscillates fast and strongly, has "
+    "thousands of jumps a minute and reads out of lock."
 )
 # Title of the alert rule on the readout; descriptions on the dashboards name it.
 READOUT_ALERT_TITLE = "poldq readout out of lock (inferred)"
@@ -1992,7 +1999,7 @@ def readout_timeline(*, w: int, narrow: bool) -> dict:
             "it). Yellow, 'jump (inferred)': 1 to "
             f"{OUT_OF_LOCK_JUMPS - 1} jumps, each a flux jump or a reset of the flux-locked "
             "loop; the step also makes the mode amplitudes of that chunk read high. "
-            f"{JUMP_BLIND} Green, "
+            f"{JUMP_RULE} Green, "
             "'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the "
             "chunk, or a chunk in the zeros at the end of a file, if they last "
             f"{OUT_OF_LOCK_FLAT_S:g} s or longer, an aborted acquisition) or 'unknown' "
@@ -2218,7 +2225,7 @@ def overview() -> Dashboard:
             description=(
                 "What the worker said with its newest heartbeat: when (Central European "
                 "time), whether its last pass "
-                "worked, its message, the last file it stored and its version. last_pass "
+                "worked, its message, the last file it stored and its version. 'last pass' "
                 "'failed' means the worker is running but cannot work (for example the "
                 "archive is not mounted or the database refused it); the message says why. "
                 "Current state: not affected by the time range or the run."
@@ -2226,10 +2233,10 @@ def overview() -> Dashboard:
             # The same row the "Worker" tiles are computed from.
             query=f"""
                 SELECT
-                    {local_time("at")} AS heartbeat_at,
-                    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS last_pass,
+                    {local_time("at")} AS heartbeat,
+                    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS "last pass",
                     message,
-                    last_path,
+                    last_path AS "last file",
                     version
                 FROM heartbeat
                 ORDER BY at DESC
@@ -2237,8 +2244,8 @@ def overview() -> Dashboard:
             """,
             # Narrow fixed columns, so the message gets the room.
             overrides=[
-                override("heartbeat_at", {"custom.width": 260}),
-                override("last_pass", {
+                override("heartbeat", {"custom.width": 260}),
+                override("last pass", {
                     "custom.width": 90,
                     **colored_cell(value_mappings({text: (text, color)
                                                    for text, color in LAST_PASS.values()})),
@@ -2321,25 +2328,25 @@ def overview() -> Dashboard:
             "Latest files",
             w=24,
             description=(
-                "Newest first, at most 100. gap_before_s is the time since the end of the "
-                "previous file of the same run. flags compare a file with its run (view "
+                "Newest first, at most 100. 'gap before' is the time since the end of the "
+                "previous file of the same run. 'flags' compare a file with its run (view "
                 "file_timeline): DUR!= and FS!= mean that its length or sample rate is not "
                 "the most common one among the files of the run; RMS_OUTLIER and ADC_STEP "
                 "that its RMS or ADC step is far from the median of the run's files that are "
                 f"not bad; OVERLAP that it starts more than {OVERLAP_TOLERANCE_S:g} s before the "
                 "previous file ended. A file with a flag is warn at best. In a run with two "
                 "sample rates every file at the less common rate has FS!=, and DUR!= too "
-                "because its length is counted in samples. ratio is raw size / compressed size. "
-                "t_start is the start of the data in Central European time."
+                "because its length is counted in samples. 'ratio' is raw size / compressed size. "
+                "'start' is the start of the data in Central European time."
             ),
             # flags is text[]; array_to_string makes it one readable cell.
             query=f"""
                 SELECT
-                    t.name,
-                    {local_time("t.t_start")} AS t_start,
-                    t.fs_hz,
-                    t.duration_s,
-                    t.gap_before_s,
+                    t.name AS file,
+                    {local_time("t.t_start")} AS start,
+                    t.fs_hz AS "sample rate",
+                    t.duration_s AS length,
+                    t.gap_before_s AS "gap before",
                     array_to_string(t.flags, ' ') AS flags,
                     t.verdict,
                     c.ratio
@@ -2351,10 +2358,10 @@ def overview() -> Dashboard:
                 LIMIT 100
             """,
             overrides=[
-                override("t_start", {"custom.width": 260}),
-                override("fs_hz", {"unit": "hertz"}),
-                override("duration_s", {"unit": "dthms"}),
-                override("gap_before_s", {"unit": "s", "decimals": 2}),
+                override("start", {"custom.width": 260}),
+                override("sample rate", {"unit": "hertz"}),
+                override("length", {"unit": "dthms"}),
+                override("gap before", {"unit": "s", "decimals": 2}),
                 override("verdict", VERDICT_CELL),
                 override("ratio", {"unit": "none", "decimals": 2}),
             ],
@@ -2370,14 +2377,14 @@ def overview() -> Dashboard:
                 "Every per-file check that came out warn or bad, for files whose data starts "
                 "in the time range. Files without a start time are not listed here: see "
                 "'Unreadable files', which gives the reason. Newest first, at most 200. "
-                "t_start is the start of the data in Central European time."
+                "'start' is the start of the data in Central European time."
             ),
             query=f"""
                 SELECT
-                    {local_time("f.t_start")} AS t_start,
-                    f.name,
-                    f.fs_hz,
-                    k.name AS check_name,
+                    {local_time("f.t_start")} AS start,
+                    f.name AS file,
+                    f.fs_hz AS "sample rate",
+                    k.name AS "check",
                     k.quality,
                     k.value,
                     k.detail
@@ -2389,14 +2396,15 @@ def overview() -> Dashboard:
                 ORDER BY f.t_start DESC, k.name
                 LIMIT 200
             """,
-            # A file's name whole in a panel of 14 units; the detail takes the rest.
+            # A file's name whole in a panel of 14 units; the detail takes the
+            # rest, with Grafana's menu docked at least its header.
             overrides=[
-                override("t_start", {"custom.width": 215}),
-                override("name", {"custom.width": FILE_NAME_PX}),
-                override("fs_hz", {"unit": "hertz", "custom.width": 75}),
-                override("check_name", {"custom.width": 140}),
-                override("quality", {**VERDICT_CELL, "custom.width": 75}),
-                override("value", {"custom.width": 80}),
+                override("start", {"custom.width": 205}),
+                override("file", {"custom.width": FILE_NAME_PX}),
+                override("sample rate", {"unit": "hertz", "custom.width": 100}),
+                override("check", {"custom.width": 140}),
+                override("quality", {**VERDICT_CELL, "custom.width": 70}),
+                override("value", {"custom.width": 70}),
                 override("detail", {"custom.wrapText": True}),
             ],
         ),
@@ -2407,22 +2415,22 @@ def overview() -> Dashboard:
             description=(
                 "Files without a usable start time (view unreadable_files): the worker could "
                 "not read them, or their time base is unusable, for example because the DAQ "
-                "clock was not set. reason is the worker's error message or, without one, "
+                "clock was not set. 'reason' is the worker's error message or, without one, "
                 "the checks that came out bad. The worker tries a file it could not read "
                 "again every hour. A file of a kind its reader does not take (several "
                 "channels, NI scaling) is checked once and stays listed. The time range is "
-                "applied to the file's modification time (mtime, Central European time). "
+                "applied to the file's modification time ('modified', Central European time). "
                 "Newest first, at most 100. The sample rate of these files is not known."
             ),
             # These files have no t_start, so they are in no other panel.
             # `reason` comes from the view; no join with table checks here.
-            # ORDER BY names the table: a bare "mtime" would be the text column.
+            # ORDER BY the view's timestamp, not the text of column 'modified'.
             query=f"""
                 SELECT
-                    {local_time("mtime")} AS mtime,
+                    {local_time("mtime")} AS modified,
                     run,
-                    name,
-                    size_bytes,
+                    name AS file,
+                    size_bytes AS size,
                     reason
                 FROM unreadable_files
                 WHERE $__timeFilter(mtime)
@@ -2433,8 +2441,8 @@ def overview() -> Dashboard:
             # Narrow fixed columns, so the reason gets the room; it is wrapped
             # because it can be a long error message.
             overrides=[
-                override("mtime", {"custom.width": 260}),
-                override("size_bytes", {"unit": "decbytes", "custom.width": 90}),
+                override("modified", {"custom.width": 260}),
+                override("size", {"unit": "decbytes", "custom.width": 90}),
                 override("reason", {"custom.wrapText": True}),
             ],
         ),
@@ -2454,7 +2462,7 @@ def overview() -> Dashboard:
 CHUNK_SQL = """
     SELECT
         $__timeGroup(c.t, $__interval, NULL) AS "time",
-        {aggregate} AS {name}
+        {aggregate} AS "{name}"
     FROM chunks c
     JOIN files f USING (path)
     WHERE $__timeFilter(c.t)
@@ -2911,7 +2919,7 @@ def signal() -> Dashboard:
                 "Maximum minus minimum of each chunk. Each point is the largest value in one "
                 "time bucket. The line stops where a bucket has no data."
             ),
-            query=CHUNK_SQL.format(aggregate="max(c.p2p)", name="p2p"),
+            query=CHUNK_SQL.format(aggregate="max(c.p2p)", name="peak-to-peak"),
         ),
         timeseries(
             "Chunk kurtosis",
@@ -2933,7 +2941,7 @@ def signal() -> Dashboard:
     # the extreme of one time bucket, so that one chunk across a dashed line
     # is never averaged away.
     inferred = (f"'{READOUT_STATES[-1][1]}' in 'SQUID readout (inferred)' on dashboards "
-                f"{DASHBOARDS['modes'][1]} and {DASHBOARDS['overview'][1]}")
+                f"{DASHBOARDS['precalibration'][1]}, {DASHBOARDS['modes'][1]} and {DASHBOARDS['overview'][1]}")
     d.row(
         7,
         timeseries(
@@ -2973,16 +2981,17 @@ def signal() -> Dashboard:
             min_interval=MIN_BUCKET,
             description=(
                 f"The largest change of the signal over {JUMP_LAG_MS:g} ms in each chunk; each "
-                "point is the largest of one time bucket. A change counts as a jump (a flux "
-                "jump, or a reset of the flux-locked loop) when it is larger than 30 times the "
-                "usual spread of such changes in its chunk and at least metrics.jump_min_v; the "
-                f"dashed line is that floor, {JUMP_MIN_V:g} V by default. 1 to "
+                "point is the largest of one time bucket. A strong mode or a spike of one sample "
+                "raises it too. An abrupt change larger than about metrics.jump_min_v counts as a "
+                "jump (a flux jump, or a reset of the flux-locked loop), even beside a mode line of a "
+                f"volt or two at a few tens of hertz; the dashed line is that size, {JUMP_MIN_V:g} V by "
+                "default. 1 to "
                 f"{OUT_OF_LOCK_JUMPS - 1} jumps in a chunk make it '{READOUT_STATES[-2][1]}', "
                 f"{OUT_OF_LOCK_JUMPS} or more {inferred}. Log scale: a time bucket whose "
                 "output stood still all the time has a change of 0, which is not drawn; see "
                 "'Readout: longest flat run'."
             ),
-            query=CHUNK_SQL.format(aggregate="max(c.max_step_v)", name="max_step_v"),
+            query=CHUNK_SQL.format(aggregate="max(c.max_step_v)", name="largest step"),
         ),
         timeseries(
             "Readout: jumps per chunk",
@@ -2995,11 +3004,13 @@ def signal() -> Dashboard:
             description=(
                 "The number of jumps in a chunk (see 'Readout: largest step in "
                 f"{JUMP_LAG_MS:g} ms'); each point is the most of one chunk in the time bucket. "
-                "Changes less than 2 ms apart count as one jump. The dashed line is "
+                f"Steps less than about {JUMP_MERGE_MS:g} ms apart count as one jump; what stays above the "
+                f"threshold longer counts once per {JUMP_APART_MS:g} ms, so a readout that resets all the "
+                "time, or oscillates fast and strongly, shows thousands. The dashed line is "
                 f"{OUT_OF_LOCK_JUMPS}: from there a chunk is {inferred}; 1 to {OUT_OF_LOCK_JUMPS - 1} make it "
                 f"'{READOUT_STATES[-2][1]}'."
             ),
-            query=CHUNK_SQL.format(aggregate="max(c.n_jumps)", name="n_jumps"),
+            query=CHUNK_SQL.format(aggregate="max(c.n_jumps)", name="jumps"),
         ),
         timeseries(
             "Readout: longest flat run",
@@ -3015,7 +3026,7 @@ def signal() -> Dashboard:
                 "noise, and an unlocked loop rails at a constant value. The dashed line is "
                 f"{OUT_OF_LOCK_FLAT_S:g} s: from there a chunk is {inferred}. Log scale."
             ),
-            query=CHUNK_SQL.format(aggregate="max(c.flat_s)", name="flat_s"),
+            query=CHUNK_SQL.format(aggregate="max(c.flat_s)", name="flat run"),
         ),
     )
 
@@ -3057,26 +3068,26 @@ def signal() -> Dashboard:
             w=24,
             description=(
                 "Every chunk whose SQUID readout the worker infers to be not in lock (view "
-                "readout_state), with the rule that decided (reason): the output stood still, "
+                "readout_state), with the rule that decided ('reason'): the output stood still, "
                 f"many jumps, the low bands holding less than {100 * OUT_OF_LOCK_LF_SHARE:g} % "
-                "of the variance (lf_share), or 1 to "
+                "of the variance ('low-band share'), or 1 to "
                 f"{OUT_OF_LOCK_JUMPS - 1} jumps; 'no data' and 'unknown' chunks too. The state "
-                "is INFERRED from the signal: nothing records the lock. t is the start of the "
-                "chunk (Central European time); max_step_v the largest change over "
-                f"{JUMP_LAG_MS:g} ms (volts); flat_s the longest run of identical samples "
-                "(seconds). Newest first, at most 200."
+                "is INFERRED from the signal: nothing records the lock. 'chunk start' is the start of the "
+                "chunk (Central European time); 'largest step' the largest change over "
+                f"{JUMP_LAG_MS:g} ms; 'flat run' the longest run of identical samples. "
+                "Newest first, at most 200."
             ),
             query=f"""
                 SELECT
-                    {local_time("r.t")} AS t,
+                    {local_time("r.t")} AS "chunk start",
                     r.run,
-                    f.name,
+                    f.name AS file,
                     r.state,
                     r.reason,
-                    r.n_jumps,
-                    r.max_step_v,
-                    r.flat_s,
-                    r.lf_share
+                    r.n_jumps AS jumps,
+                    r.max_step_v AS "largest step",
+                    r.flat_s AS "flat run",
+                    r.lf_share AS "low-band share"
                 FROM readout_state r
                 JOIN files f USING (path)
                 WHERE $__timeFilter(r.t)
@@ -3094,14 +3105,14 @@ def signal() -> Dashboard:
             # A file's name and the state whole; run and reason share the rest,
             # the reason on more lines where it needs them.
             overrides=[
-                override("t", {"custom.width": 215}),
-                override("name", {"custom.width": FILE_NAME_PX}),
+                override("chunk start", {"custom.width": 215}),
+                override("file", {"custom.width": FILE_NAME_PX}),
                 override("state", {**colored_cell(value_mappings(
                     {state: (text, color) for state, text, color in READOUT_STATES})), "custom.width": 195}),
-                override("max_step_v", {**VOLTS, "custom.width": 110}),
-                override("flat_s", {"unit": "s", "custom.width": 90}),
-                override("lf_share", {"unit": "percentunit", "decimals": 1, "custom.width": 90}),
-                override("n_jumps", {"custom.width": 90}),
+                override("largest step", {**VOLTS, "custom.width": 110}),
+                override("flat run", {"unit": "s", "custom.width": 90}),
+                override("low-band share", {"unit": "percentunit", "decimals": 1, "custom.width": 125}),
+                override("jumps", {"custom.width": 90}),
                 override("reason", {"custom.wrapText": True}),
             ],
         ),
@@ -3405,58 +3416,66 @@ def mode_settings_table(*, w: int, datasource: dict) -> dict:
             "The modes of each levitation (tables mode_settings and levitations), the "
             "newest levitation first, as the worker uses them from its next pass. A "
             "levitation lasts from 'since' (Central European time) until the next one "
-            "begins. f0 empty: not known yet; the worker fills it from the detected lines "
-            "(source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the "
-            "quality factor q are the calibration. 'missing': what the mode still lacks for "
-            "its temperature (f0, conv_per_v, modal_mass) and for the temperature its force "
-            "noise stands for (q as well). updated_by: 'config', the row follows the "
+            "begins. 'f0 (Hz)' empty: not known yet; the worker fills it from the detected lines "
+            "('set by' auto). 'calibration (m/V)' (metres per recorded volt), 'mass (kg)' and the "
+            "quality factor 'Q' are the calibration. 'missing': what the mode still lacks for "
+            "its temperature (f0, calibration, mass) and for the temperature its force "
+            "noise stands for (Q as well). 'changed by': 'config', the row follows the "
             "worker's configuration; 'poldq', the worker made the row or found the "
             "frequency, and the configuration still wins where it gives a value; else the "
             "Grafana login sent with a change on page Settings (not checked; "
             f"'{TRUSTED_LOGIN}' from a trusted network without a login), and then nothing "
-            "else changes the row. updated_at: when the row last changed. Current state: "
+            "else changes the row. 'changed at': when the row last changed. Current state: "
             "not affected by the time range or the run."
         ),
         query=f"""
             SELECT
                 s.levitation,
                 {levitation_since("l")} AS since,
-                s.name,
-                s.f0_hz,
-                s.half_width_hz,
-                s.check_snr,
-                s.conv_per_v,
-                s.modal_mass,
-                s.q,
+                s.name AS mode,
+                s.f0_hz AS "f0 (Hz)",
+                s.half_width_hz AS "half width (Hz)",
+                s.check_snr AS "check SNR",
+                s.conv_per_v AS "calibration (m/V)",
+                s.modal_mass AS "mass (kg)",
+                s.q AS "Q",
                 coalesce(nullif(concat_ws(', ',
                     CASE WHEN s.f0_hz IS NULL THEN 'f0' END,
-                    CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,
-                    CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,
-                    CASE WHEN s.q IS NULL THEN 'q (for T force)' END
+                    CASE WHEN s.conv_per_v IS NULL THEN 'calibration' END,
+                    CASE WHEN s.modal_mass IS NULL THEN 'mass' END,
+                    CASE WHEN s.q IS NULL THEN 'Q (for T force)' END
                 ), ''), 'nothing') AS missing,
-                s.source,
-                s.updated_by,
-                {local_time("s.updated_at")} AS updated_at
+                s.source AS "set by",
+                s.updated_by AS "changed by",
+                {local_time("s.updated_at")} AS "changed at"
             FROM mode_settings s
             JOIN levitations l ON l.name = s.levitation
             ORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name
         """,
+        # The unit of a column is in its header, as on the form.
         overrides=[
-            override("f0_hz", {"unit": "suffix:Hz", "decimals": 4, "mappings": [
+            override("f0 (Hz)", {"unit": "none", "decimals": 4, "mappings": [
                 {"type": "special", "options": {
                     "match": "null",
                     "result": {"text": "not known yet", "index": 0},
                 }}]}),
-            override("half_width_hz", {"unit": "suffix:Hz"}),
-            override("conv_per_v", {"unit": "sci", "decimals": 2}),
-            override("modal_mass", {"unit": "sci", "decimals": 2}),
-            override("q", {"unit": "sci", "decimals": 2}),
+            override("half width (Hz)", {"unit": "none"}),
+            override("calibration (m/V)", {"unit": "sci", "decimals": 2}),
+            override("mass (kg)", {"unit": "sci", "decimals": 2}),
+            override("Q", {"unit": "sci", "decimals": 2}),
+            # Each column but 'missing' as wide as its header or its widest
+            # value, a time on one line; 'missing' takes the rest. Across the
+            # page at 1920 px the table is 1870 px wide in kiosk and 1494 px
+            # with Grafana's menu docked, its default in a browser: there
+            # 'missing' wraps, and no header is cut.
+            *(override(name, {"custom.width": width}) for name, width in (
+                ("levitation", 90), ("since", 205), ("mode", 75), ("f0 (Hz)", 110), ("half width (Hz)", 130),
+                ("check SNR", 90), ("calibration (m/V)", 145), ("mass (kg)", 85), ("Q", 70), ("set by", 70),
+                ("changed by", 95), ("changed at", 205))),
         ],
     )
-    # Thirteen columns. Grafana gives each at least 150 px (computeColWidths
-    # in TableNG of 13.3.2), and a panel across the page at 1920 px is about
-    # 1500 px wide: so at least the width of the widest name, and a time
-    # wraps onto two lines instead of being cut. A narrower page scrolls.
+    # A column without a width gets an even share of the rest, at least
+    # minWidth (computeColWidths in TableNG of 13.3.2). A narrower page scrolls.
     panel["fieldConfig"]["defaults"]["custom"].update({"minWidth": 110, "wrapText": True})
     return through(datasource, panel)
 
@@ -3492,18 +3511,18 @@ def calibration_notes(*, w: int) -> dict:
                 sees the tables of this page, which hold the same rows.
 
                 Per mode, with P the line power (V^2), f its measured frequency, D the
-                power the force feeds into it per second (V^2/s), c = conv_per_v,
-                M = modal_mass, k_B the Boltzmann constant:
+                power the force feeds into it per second (V^2/s), c the calibration (m/V),
+                M the mass (kg), k_B the Boltzmann constant:
 
                 - temperature: T = M (2 pi f)^2 c^2 P / k_B
                 - force noise: S_F = 4 M (M (2 pi f)^2 c^2) D
                 - temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)
                 - quality factor: Q = pi f tau, tau the ring-down time of the amplitude
 
-                conv_per_v is the motion per **recorded** volt: it holds for the gain of
+                The calibration is the motion per **recorded** volt: it holds for the gain of
                 the readout at which it was found. Nothing records the gain yet, so enter
                 a change of gain as a new levitation, from the time of the change; give
-                it the conv_per_v of the new gain, and check the f0 that the worker then
+                it the calibration of the new gain, and check the f0 that the worker then
                 fills in.
             """),
         },
@@ -3525,7 +3544,7 @@ def settings() -> Dashboard:
                 "use the values from the worker's next pass; files already stored keep their "
                 "results until they are processed again (poldq-reprocess), except that the "
                 "calibration applies to every file of the levitation at once. To let the "
-                "worker detect f0 again, empty the f0 field and save. updated_by holds the "
+                "worker detect f0 again, empty the f0 field and save. 'changed by' holds the "
                 f"login the browser sends with the change ('{TRUSTED_LOGIN}' from a trusted "
                 "network without a login); Grafana does not check it."
             ),
@@ -3534,7 +3553,8 @@ def settings() -> Dashboard:
             "Begin a levitation",
             w=12,
             description=(
-                "The frequencies of the modes change every time the magnet is cooled down. "
+                "The frequencies of the modes change every time the magnet is levitated anew, as after a "
+                "cool-down. "
                 "Give the new levitation a name and the time it began; the worker then "
                 "processes the files from that time on again, takes the strongest lines as "
                 "the modes, the lowest as mode1, and measures those files once more with "
@@ -3673,7 +3693,7 @@ def timeline() -> Dashboard:
             query="""
                 SELECT
                     t_start AS "time",
-                    gap_before_s
+                    gap_before_s AS "gap before"
                 FROM file_timeline
                 WHERE $__timeFilter(t_start)
                   AND run IN (${run:sqlstring})
@@ -3833,7 +3853,7 @@ def timeline() -> Dashboard:
 COMPRESSION_SQL = """
     SELECT
         f.t_start AS "time",
-        c.{column}
+        c.{column} AS "{name}"
     FROM compression c
     JOIN files f USING (path)
     WHERE c.status = 'done'
@@ -3943,7 +3963,7 @@ def storage() -> Dashboard:
             unit="none",
             axis_label="raw size / compressed size",
             description="One point per compressed file, at the start of its data.",
-            query=COMPRESSION_SQL.format(column="ratio"),
+            query=COMPRESSION_SQL.format(column="ratio", name="ratio"),
         ),
         timeseries(
             "Bits on disk per sample",
@@ -3954,7 +3974,7 @@ def storage() -> Dashboard:
                 "FLAC bytes x 8 / number of samples, one point per compressed file. The raw "
                 "files use 64 bits per sample."
             ),
-            query=COMPRESSION_SQL.format(column="bits_on_disk"),
+            query=COMPRESSION_SQL.format(column="bits_on_disk", name="bits on disk"),
         ),
     )
 
@@ -3973,19 +3993,19 @@ def storage() -> Dashboard:
                 "no numbers (check flac_copy in 'Failed checks' on dashboard "
                 f"{DASHBOARDS['overview'][1]}). The failed copies and the files that are not "
                 "verified come first, then the others; newest data first in each, at most "
-                "200. t_start is the start of the data in Central European time."
+                "200. 'start' is the start of the data in Central European time."
             ),
             # With copies off every file has a row here; what needs a look
             # comes first, so that the tiles that name this table lead to it.
             query=f"""
                 SELECT
-                    {local_time("f.t_start")} AS t_start,
-                    f.name,
-                    f.fs_hz,
+                    {local_time("f.t_start")} AS start,
+                    f.name AS file,
+                    f.fs_hz AS "sample rate",
                     c.status,
                     c.verified,
                     c.reason,
-                    f.size_bytes
+                    f.size_bytes AS size
                 FROM compression c
                 JOIN files f USING (path)
                 WHERE c.status IN ('skipped', 'failed')
@@ -3997,11 +4017,11 @@ def storage() -> Dashboard:
             # 'none' for an empty table; an empty cell keeps its dash.
             no_value="none",
             overrides=[
-                override("t_start", {"custom.width": 260}),
-                override("fs_hz", {"unit": "hertz", "noValue": "-"}),
+                override("start", {"custom.width": 260}),
+                override("sample rate", {"unit": "hertz", "noValue": "-"}),
                 override("verified", {"noValue": "-"}),
                 override("reason", {"noValue": "-"}),
-                override("size_bytes", {"unit": "decbytes"}),
+                override("size", {"unit": "decbytes"}),
             ],
         ),
     )
@@ -4139,9 +4159,9 @@ def calibration_tile(*, w: int) -> dict:
             "The modes of the levitation of the newest file that starts in the time "
             "range, among the chosen runs (table mode_settings): 'modes', how many it "
             "has, and 'calibrated', how many of them have a calibration. A mode "
-            "temperature needs two numbers per mode: conv_per_v, the motion per volt "
-            "(metres, or radians for a rotational mode), and modal_mass, the modal mass in "
-            "kg (for a rotational mode the moment of inertia); the temperature that the "
+            "temperature needs two numbers per mode: 'calibration (m/V)', the motion per volt "
+            "(metres, or radians for a rotational mode), and 'mass (kg)', the modal mass "
+            "(for a rotational mode the moment of inertia); the temperature that the "
             "force noise stands for needs the quality factor Q as well. Type them in "
             f"'Edit mode settings' {FORMS_AT}; dashboard {DASHBOARDS['modes'][1]} then "
             "shows the temperature and the force noise of each calibrated mode. Everything "
@@ -4473,10 +4493,10 @@ def modes() -> Dashboard:
             no_value=(f"No temperature in the time range: no data, or no chosen mode has m/V and mass "
                       f"(dashboard {CALIBRATION_TITLE})"),
             description=(
-                "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean "
+                "T = M (2 pi f)^2 c^2 P / k_B per mode (view mode_temperature): the mean "
                 "energy of the mode in units of k_B, from the line power P (V^2, as in the "
                 "amplitude panel), the measured frequency f, and the calibration of the mode "
-                "in its levitation (conv in m/V, modal mass M in kg; table 'Mode settings' on "
+                "in its levitation (c in m/V, the mass M in kg; table 'Mode settings' on "
                 f"dashboard {DASHBOARDS['calibration'][1]}). A mode without a calibration has no "
                 "line. Each point is the mean over one time bucket. The energy of a thermal "
                 "mode changes over about half its ring-down time (hours for Q ~ 1e6), so a "
@@ -5080,15 +5100,7 @@ def calibration() -> Dashboard:
     that is changed: the forms are on the page of organisation Settings."""
     d = Dashboard("calibration", time_from="now-24h", refresh="1m", variables=[var_run()])
     d.row(4, calibration_tile(w=6), lines_tile(w=18))
-    settings = mode_settings_table(w=GRID_COLUMNS, datasource=DATASOURCE)
-    # Across the page, each column as wide as its widest value, so that
-    # 'missing' and the times are whole; updated_at takes the rest.
-    settings["fieldConfig"]["overrides"] += [
-        override(name, {"custom.width": width}) for name, width in (
-            ("levitation", 100), ("since", 215), ("name", 80), ("f0_hz", 120), ("half_width_hz", 120),
-            ("check_snr", 95), ("conv_per_v", 100), ("modal_mass", 105), ("q", 80), ("missing", 360),
-            ("source", 80), ("updated_by", 110))]
-    d.row(12, settings)
+    d.row(12, mode_settings_table(w=GRID_COLUMNS, datasource=DATASOURCE))
     d.row(
         12,
         table(
@@ -5101,7 +5113,7 @@ def calibration() -> Dashboard:
                 "whose data start in that span is measured with its modes. 'files': how many "
                 "files of all runs lie in it, 'newest file' when the newest of them starts. "
                 "'modes' and 'calibrated': how many modes it has, and how many of them have "
-                "conv_per_v and modal_mass. updated_by: 'config', from the worker's "
+                "a calibration and a mass. 'changed by': 'config', from the worker's "
                 "configuration; else the Grafana login that entered it. A new one is entered "
                 f"with 'Begin a levitation' on page {SETTINGS_TITLE} (see the text beside). "
                 "Current state: not affected by the time range or the run."
@@ -5114,7 +5126,7 @@ def calibration() -> Dashboard:
                     coalesce({local_time("f.newest")}, 'no file') AS "newest file",
                     coalesce(s.modes, 0) AS modes,
                     coalesce(s.calibrated, 0) AS calibrated,
-                    l.updated_by,
+                    l.updated_by AS "changed by",
                     l.note
                 FROM levitations l
                 LEFT JOIN (
@@ -6088,11 +6100,12 @@ def mode_files(*, w: int) -> dict:
             f"average, ± how much that scatters (about {N_SPREAD:g} times its root: neighbouring bins share "
             f"their fluctuations; {N_BY_CHANCE_WORDS}). 'jumps': the jumps of the readout in the file "
             "(chunks.n_jumps; orange from one): a jump spreads over the whole spectrum of the file and lifts "
-            "its floor and wings. 'T (K)': the energy in the line as a temperature, M (2πf)^2 (m/V)^2 P / "
-            f"k_B, with its error as for 'rms'; it needs m/V and the mass (dashboard {calibration}). The "
-            "energy of a mode changes over its ring-down time, so beyond that error one file scatters by "
-            "about 100 % for a ring-down longer than the file. The force-noise temperature from the wings, "
-            "and the errors that go with it, wait for a trial on real files. Times in Central European time."
+            "its floor and wings. 'T (K)': the energy in the line as a temperature, M (2πf)^2 c^2 P / k_B, "
+            "with c the calibration (m/V) and M the mass (kg), and its error as for 'rms'; it needs both "
+            f"(dashboard {calibration}). The energy of a mode changes over its ring-down time, so beyond "
+            "that error one file scatters by about 100 % for a ring-down longer than the file. The force-noise "
+            "temperature from the wings, and the errors that go with it, wait for a trial on real files. Times "
+            "in Central European time."
         ),
         overrides=[
             # Room for 'CEST, shown above' after the time, which marks the file of the plots.
@@ -6436,7 +6449,7 @@ def alert_rules() -> dict:
                 f"when the output stood still for {OUT_OF_LOCK_FLAT_S:g} s or longer, when it "
                 f"holds {OUT_OF_LOCK_JUMPS} or more jumps, or when the low-frequency bands and "
                 f"the pulse-tube lines hold less than {100 * OUT_OF_LOCK_LF_SHARE:g} % of its "
-                f"variance. {JUMP_BLIND} This rule counts the files checked in the last "
+                f"variance. {JUMP_RULE} This rule counts the files checked in the last "
                 f"{bad_file_window} with at least one such chunk, if their data ended in the last "
                 f"{new_data}. A file stops counting {bad_file_window} after it was checked, or "
                 f"{new_data} after its data ended if that comes first; the alert ends when no file "
@@ -6446,7 +6459,8 @@ def alert_rules() -> dict:
                 "files checked again do not count. A chunk in the zeros at the end of a file, if they last "
                 f"{OUT_OF_LOCK_FLAT_S:g} s or longer (an aborted acquisition), reads 'no data', "
                 "not out of lock. See 'SQUID readout (inferred)' on dashboards "
-                f"{DASHBOARDS['modes'][1]} and {overview_title}, and the 'Readout' panels on "
+                f"{DASHBOARDS['precalibration'][1]}, {DASHBOARDS['modes'][1]} and {overview_title}, and the "
+                "'Readout' panels on "
                 f"dashboard {DASHBOARDS['signal'][1]}. If the readout did lose lock, check the "
                 "SQUID electronics and lock it again."
             ),

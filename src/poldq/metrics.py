@@ -453,35 +453,63 @@ def drive_rates(lines: list[Line | None], chunk_s: float) -> list[Step | None]:
 # -- the readout ---------------------------------------------------------------------
 
 # Jumps of the readout (a flux jump, or a reset of the flux-locked loop) are
-# looked for in the change of the signal over JUMP_LAG_S. One flux quantum is
-# a few tenths of a volt at the usual gains; the signal itself moves a few
-# millivolts in that time. Not shorter: the readout's filters can smooth a
-# reset over a few tenths of a millisecond, and over 0.1 ms only a part of
-# the step shows.
+# abrupt steps of its output. One flux quantum is a few tenths of a volt at
+# the usual gains, and the readout's filters spread a step over a few tenths
+# of a millisecond. The steps are looked for in the third difference of the
+# signal at the lag L = JUMP_LAG_S (at least one sample),
+#     td[i] = y[i+3L] - 3 y[i+2L] + 3 y[i+L] - y[i].
+# An instant step of height h shows in td as the lobes h, -2h, h. A sine of
+# frequency f passes only with the factor (2 sin(pi f L / fs))^3, so a strong
+# mode line at some tens of hertz shrinks several hundred times and cannot
+# hide a step, and a slow drift or a mode that grows smoothly leaves almost
+# nothing. Not shorter: over 0.1 ms only a part of a smoothed step shows.
 JUMP_LAG_S = 5e-4
-# A jump is a change larger than JUMP_SIGMAS times the usual spread of these
-# changes, and at least metrics.jump_min_v. The spread is half the distance
-# between their 16th and 84th percentiles: one standard deviation for
-# Gaussian noise, and not inflated by the jumps themselves.
+# y is the running median of 3 neighbouring samples. A one-sample spike cannot
+# be a step of the readout, which needs a few tenths of a millisecond to rise,
+# and it would weigh three times its height in td. The median removes it and
+# leaves a monotone rise as it is.
+#
+# A jump is |td| above JUMP_SIGMAS times the usual spread of td, so that the
+# noise and what is left of the lines do not count. The spread is half the
+# distance between the 16th and 84th percentiles of td: one standard deviation
+# for Gaussian noise, and not inflated by the jumps themselves.
 JUMP_SIGMAS = 30.0
-# Changes above the threshold closer than this are one jump.
+# The threshold is at least 2 x metrics.jump_min_v: an instant step of more
+# than jump_min_v counts, and a step smoothed over a few tenths of a
+# millisecond needs to be a little higher. It is at most JUMP_CAP_V (volts):
+# a readout that resets a hundred times a second raises the spread of its own
+# td, and with a threshold from the spread alone it would count nothing. With
+# the cap a step of more than about half a volt always counts, and such a
+# readout reads as thousands of jumps a minute: it is not in lock.
+JUMP_CAP_V = 1.0
+# Samples above the threshold no farther apart than this form one run. One
+# step keeps |td| above it for three lags (1.5 ms; a little more if the
+# readout smooths it), and what follows within JUMP_MERGE_S belongs to it. A
+# longer run holds more than one jump: it counts one for every three lags
+# plus JUMP_MERGE_S (3.5 ms) it lasts. So steps less than about 2 ms apart
+# are one jump, and a readout that resets or oscillates all the time, above
+# the threshold the whole minute, counts about 17000: it is not in lock.
 JUMP_MERGE_S = 2e-3
-# The spread is taken from every JUMP_SPREAD_STRIDE-th change: nearly the
-# same number, for a fraction of the work.
+# The spread is taken from every JUMP_SPREAD_STRIDE-th value of td: nearly
+# the same number, for a fraction of the work.
 JUMP_SPREAD_STRIDE = 16
 
 
 def readout(segment: np.ndarray, fs: float, jump_min_v: float) -> dict:
     """What the samples say about the readout itself (columns of table `chunks`).
 
-    min and max (V); max_step_v, the largest change over JUMP_LAG_S (0.5 ms,
-    at least one sample); n_jumps (see JUMP_SIGMAS and JUMP_MERGE_S); flat_s,
-    the longest run of identical samples in seconds. A working readout
-    always shows some noise, so a long flat run means the output is stuck,
-    for example at a rail after the loop lost lock.
+    min and max (V); max_step_v, the largest change of the samples over
+    JUMP_LAG_S (0.5 ms, at least one sample); n_jumps, the number of jumps
+    (see JUMP_LAG_S to JUMP_MERGE_S); flat_s, the longest run of identical
+    samples in seconds. A working readout always shows some noise, so a long
+    flat run means the output is stuck, for example at a rail after the loop
+    lost lock.
 
-    The segment must be finite and not empty. A jump that falls exactly on
-    the border between two chunks is not seen.
+    The segment must be finite and not empty. max_step_v is None if it is not
+    longer than the lag, n_jumps if it is not longer than three lags. A jump
+    that falls exactly on the border between two chunks is not seen, and one
+    less than a lag from either end of the segment shows only one lobe in td,
+    so it counts only from twice the height.
     """
     n = segment.size
     row = {"min": float(segment.min()), "max": float(segment.max()),
@@ -493,14 +521,25 @@ def readout(segment: np.ndarray, fs: float, jump_min_v: float) -> dict:
     lag = max(1, round(JUMP_LAG_S * fs))
     if n <= lag:
         return row
-    step = segment[lag:] - segment[:-lag]
-    size = np.abs(step)
-    row["max_step_v"] = float(size.max())
-    q16, q84 = np.percentile(step[::JUMP_SPREAD_STRIDE], [16.0, 84.0])
-    threshold = max(JUMP_SIGMAS * float(q84 - q16) / 2.0, jump_min_v)
-    above = np.flatnonzero(size > threshold)
-    row["n_jumps"] = (1 + int(np.count_nonzero(np.diff(above) > round(JUMP_MERGE_S * fs)))
-                      if above.size else 0)
+    work = segment[lag:] - segment[:-lag]
+    row["max_step_v"] = float(max(work.max(), -work.min()))
+    if n <= 3 * lag:
+        return row
+    # mode "nearest" keeps the first and the last sample as they are
+    y = median_filter(segment, size=3, mode="nearest")
+    # td in place, with `work` as the second buffer: a chunk has millions of samples
+    td = np.multiply(y[2 * lag:-lag], 3.0)
+    np.subtract(y[3 * lag:], td, out=td)
+    td += np.multiply(y[lag:-2 * lag], 3.0, out=work[:td.size])
+    td -= y[:-3 * lag]
+    q16, q84 = np.percentile(td[::JUMP_SPREAD_STRIDE], [16.0, 84.0])
+    threshold = min(max(JUMP_SIGMAS * float(q84 - q16) / 2.0, 2.0 * jump_min_v), JUMP_CAP_V)
+    above = np.flatnonzero(np.abs(td, out=td) > threshold)
+    # the first and the last sample of each run (none without samples above)
+    gap = round(JUMP_MERGE_S * fs)
+    cut = np.flatnonzero(np.diff(above) > gap)
+    first, last = np.r_[above[:1], above[cut + 1]], np.r_[above[cut], above[-1:]]
+    row["n_jumps"] = int(np.sum(1 + (last - first) // (3 * lag + gap)))
     return row
 
 

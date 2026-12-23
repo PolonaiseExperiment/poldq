@@ -316,7 +316,7 @@
       },
       "type": "stat",
       "title": "Calibration",
-      "description": "The modes of the levitation of the newest file that starts in the time range, among the chosen runs (table mode_settings): 'modes', how many it has, and 'calibrated', how many of them have a calibration. A mode temperature needs two numbers per mode: conv_per_v, the motion per volt (metres, or radians for a rotational mode), and modal_mass, the modal mass in kg (for a rotational mode the moment of inertia); the temperature that the force noise stands for needs the quality factor Q as well. Type them in 'Edit mode settings' on page Settings (linked from dashboard Calibration); dashboard POLONAISE DQ - Modes then shows the temperature and the force noise of each calibrated mode. Everything on dashboard POLONAISE DQ - Pre-calibration is in volts and hertz and needs no calibration.",
+      "description": "The modes of the levitation of the newest file that starts in the time range, among the chosen runs (table mode_settings): 'modes', how many it has, and 'calibrated', how many of them have a calibration. A mode temperature needs two numbers per mode: 'calibration (m/V)', the motion per volt (metres, or radians for a rotational mode), and 'mass (kg)', the modal mass (for a rotational mode the moment of inertia); the temperature that the force noise stands for needs the quality factor Q as well. Type them in 'Edit mode settings' on page Settings (linked from dashboard Calibration); dashboard POLONAISE DQ - Modes then shows the temperature and the force noise of each calibrated mode. Everything on dashboard POLONAISE DQ - Pre-calibration is in volts and hertz and needs no calibration.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -479,7 +479,7 @@
       },
       "type": "table",
       "title": "Mode settings",
-      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the quality factor q are the calibration. 'missing': what the mode still lacks for its temperature (f0, conv_per_v, modal_mass) and for the temperature its force noise stands for (q as well). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. updated_at: when the row last changed. Current state: not affected by the time range or the run.",
+      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. 'f0 (Hz)' empty: not known yet; the worker fills it from the detected lines ('set by' auto). 'calibration (m/V)' (metres per recorded volt), 'mass (kg)' and the quality factor 'Q' are the calibration. 'missing': what the mode still lacks for its temperature (f0, calibration, mass) and for the temperature its force noise stands for (Q as well). 'changed by': 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. 'changed at': when the row last changed. Current state: not affected by the time range or the run.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -495,7 +495,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    s.levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+          "rawSql": "SELECT\n    s.levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    s.name AS mode,\n    s.f0_hz AS \"f0 (Hz)\",\n    s.half_width_hz AS \"half width (Hz)\",\n    s.check_snr AS \"check SNR\",\n    s.conv_per_v AS \"calibration (m/V)\",\n    s.modal_mass AS \"mass (kg)\",\n    s.q AS \"Q\",\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'calibration' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'mass' END,\n        CASE WHEN s.q IS NULL THEN 'Q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source AS \"set by\",\n    s.updated_by AS \"changed by\",\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"changed at\"\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
         }
       ],
       "fieldConfig": {
@@ -513,12 +513,12 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "f0_hz"
+              "options": "f0 (Hz)"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "suffix:Hz"
+                "value": "none"
               },
               {
                 "id": "decimals",
@@ -544,35 +544,19 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "half_width_hz"
+              "options": "half width (Hz)"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "suffix:Hz"
+                "value": "none"
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "conv_per_v"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "sci"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "modal_mass"
+              "options": "calibration (m/V)"
             },
             "properties": [
               {
@@ -588,7 +572,23 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "q"
+              "options": "mass (kg)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Q"
             },
             "properties": [
               {
@@ -609,7 +609,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 100
+                "value": 90
               }
             ]
           },
@@ -621,50 +621,110 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 215
+                "value": 205
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "name"
+              "options": "mode"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 80
+                "value": 75
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "f0_hz"
+              "options": "f0 (Hz)"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 120
+                "value": 110
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "half_width_hz"
+              "options": "half width (Hz)"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 120
+                "value": 130
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "check_snr"
+              "options": "check SNR"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "calibration (m/V)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 145
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mass (kg)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Q"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "set by"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "changed by"
             },
             "properties": [
               {
@@ -676,72 +736,12 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "conv_per_v"
+              "options": "changed at"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 100
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "modal_mass"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 105
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "q"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 80
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "missing"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 360
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "source"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 80
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "updated_by"
-            },
-            "properties": [
-              {
-                "id": "custom.width",
-                "value": 110
+                "value": 205
               }
             ]
           }
@@ -762,7 +762,7 @@
       },
       "type": "table",
       "title": "Levitations",
-      "description": "Each levitation of the magnet (table levitations), the newest first. It lasts from 'since' (Central European time) until the next one begins, and every file whose data start in that span is measured with its modes. 'files': how many files of all runs lie in it, 'newest file' when the newest of them starts. 'modes' and 'calibrated': how many modes it has, and how many of them have conv_per_v and modal_mass. updated_by: 'config', from the worker's configuration; else the Grafana login that entered it. A new one is entered with 'Begin a levitation' on page Settings (see the text beside). Current state: not affected by the time range or the run.",
+      "description": "Each levitation of the magnet (table levitations), the newest first. It lasts from 'since' (Central European time) until the next one begins, and every file whose data start in that span is measured with its modes. 'files': how many files of all runs lie in it, 'newest file' when the newest of them starts. 'modes' and 'calibrated': how many modes it has, and how many of them have a calibration and a mass. 'changed by': 'config', from the worker's configuration; else the Grafana login that entered it. A new one is entered with 'Begin a levitation' on page Settings (see the text beside). Current state: not affected by the time range or the run.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -778,7 +778,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    l.name AS levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    coalesce(f.files, 0) AS files,\n    coalesce(to_char(f.newest AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.newest AT TIME ZONE 'Europe/Berlin' - (f.newest AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END, 'no file') AS \"newest file\",\n    coalesce(s.modes, 0) AS modes,\n    coalesce(s.calibrated, 0) AS calibrated,\n    l.updated_by,\n    l.note\nFROM levitations l\nLEFT JOIN (\n    SELECT levitation, count(*) AS files, max(t_start) AS newest\n    FROM files\n    GROUP BY levitation\n) AS f ON f.levitation = l.name\nLEFT JOIN (\n    SELECT\n        levitation,\n        count(*) AS modes,\n        count(*) FILTER (WHERE conv_per_v IS NOT NULL AND modal_mass IS NOT NULL) AS calibrated\n    FROM mode_settings\n    GROUP BY levitation\n) AS s ON s.levitation = l.name\nORDER BY l.since DESC"
+          "rawSql": "SELECT\n    l.name AS levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    coalesce(f.files, 0) AS files,\n    coalesce(to_char(f.newest AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.newest AT TIME ZONE 'Europe/Berlin' - (f.newest AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END, 'no file') AS \"newest file\",\n    coalesce(s.modes, 0) AS modes,\n    coalesce(s.calibrated, 0) AS calibrated,\n    l.updated_by AS \"changed by\",\n    l.note\nFROM levitations l\nLEFT JOIN (\n    SELECT levitation, count(*) AS files, max(t_start) AS newest\n    FROM files\n    GROUP BY levitation\n) AS f ON f.levitation = l.name\nLEFT JOIN (\n    SELECT\n        levitation,\n        count(*) AS modes,\n        count(*) FILTER (WHERE conv_per_v IS NOT NULL AND modal_mass IS NOT NULL) AS calibrated\n    FROM mode_settings\n    GROUP BY levitation\n) AS s ON s.levitation = l.name\nORDER BY l.since DESC"
         }
       ],
       "fieldConfig": {
@@ -817,7 +817,7 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "The mode settings and the levitations are changed on page\n[Settings](/d/poldq-settings?orgId=2), with 'Edit mode settings' and\n'Begin a levitation'. Grafana opens it after a login with an account\nthat its admin has made a member of organisation Settings,\nand without a login from a network this machine trusts (a VPN, for\nexample) and, if it trusts itself, from this machine. Everyone else\nsees the tables of this page, which hold the same rows.\n\nPer mode, with P the line power (V^2), f its measured frequency, D the\npower the force feeds into it per second (V^2/s), c = conv_per_v,\nM = modal_mass, k_B the Boltzmann constant:\n\n- temperature: T = M (2 pi f)^2 c^2 P / k_B\n- force noise: S_F = 4 M (M (2 pi f)^2 c^2) D\n- temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)\n- quality factor: Q = pi f tau, tau the ring-down time of the amplitude\n\nconv_per_v is the motion per **recorded** volt: it holds for the gain of\nthe readout at which it was found. Nothing records the gain yet, so enter\na change of gain as a new levitation, from the time of the change; give\nit the conv_per_v of the new gain, and check the f0 that the worker then\nfills in."
+        "content": "The mode settings and the levitations are changed on page\n[Settings](/d/poldq-settings?orgId=2), with 'Edit mode settings' and\n'Begin a levitation'. Grafana opens it after a login with an account\nthat its admin has made a member of organisation Settings,\nand without a login from a network this machine trusts (a VPN, for\nexample) and, if it trusts itself, from this machine. Everyone else\nsees the tables of this page, which hold the same rows.\n\nPer mode, with P the line power (V^2), f its measured frequency, D the\npower the force feeds into it per second (V^2/s), c the calibration (m/V),\nM the mass (kg), k_B the Boltzmann constant:\n\n- temperature: T = M (2 pi f)^2 c^2 P / k_B\n- force noise: S_F = 4 M (M (2 pi f)^2 c^2) D\n- temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)\n- quality factor: Q = pi f tau, tau the ring-down time of the amplitude\n\nThe calibration is the motion per **recorded** volt: it holds for the gain of\nthe readout at which it was found. Nothing records the gain yet, so enter\na change of gain as a new levitation, from the time of the change; give\nit the calibration of the new gain, and check the f0 that the worker then\nfills in."
       }
     }
   ]

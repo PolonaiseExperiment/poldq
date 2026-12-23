@@ -124,8 +124,8 @@ class Metrics:
     # Frequency of a pulse-tube cooler (Hz). Its lines are left out of the
     # bands and summed in chunks.pt_power_v2. 0 = none.
     pulse_tube_hz: float = 0.0
-    # The smallest change over 0.5 ms that counts as a jump of the readout
-    # (volts; chunks.n_jumps).
+    # An abrupt step of the output larger than this counts as a jump of the
+    # readout (volts; chunks.n_jumps; see metrics.JUMP_LAG_S).
     jump_min_v: float = 0.1
     # The spectrum at full resolution (table spectra_fine): from 0 Hz to
     # fine_top_hz, in bins of 1 / fine_stretch_s.

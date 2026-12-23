@@ -659,7 +659,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    c.ratio\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1"
+          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    c.ratio AS \"ratio\"\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -724,7 +724,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    c.bits_on_disk\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1"
+          "rawSql": "SELECT\n    f.t_start AS \"time\",\n    c.bits_on_disk AS \"bits on disk\"\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status = 'done'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -773,7 +773,7 @@
       },
       "type": "table",
       "title": "Skipped and failed compressions",
-      "description": "Files whose FLAC copy is not kept, with the reason. 'skipped': copies are off, or the file is small, was not read cleanly or has no usable time base, or no copy of it can be made at all. 'failed': the copy could not be made or kept, for example on a full disk; the worker tries again every hour. 'verified': the copy, made in a scratch folder if it is not kept, was read back equal to the raw data, so the file has its numbers; false: the file has no numbers (check flac_copy in 'Failed checks' on dashboard POLONAISE DQ - Overview). The failed copies and the files that are not verified come first, then the others; newest data first in each, at most 200. t_start is the start of the data in Central European time.",
+      "description": "Files whose FLAC copy is not kept, with the reason. 'skipped': copies are off, or the file is small, was not read cleanly or has no usable time base, or no copy of it can be made at all. 'failed': the copy could not be made or kept, for example on a full disk; the worker tries again every hour. 'verified': the copy, made in a scratch folder if it is not kept, was read back equal to the raw data, so the file has its numbers; false: the file has no numbers (check flac_copy in 'Failed checks' on dashboard POLONAISE DQ - Overview). The failed copies and the files that are not verified come first, then the others; newest data first in each, at most 200. 'start' is the start of the data in Central European time.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -789,7 +789,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t_start,\n    f.name,\n    f.fs_hz,\n    c.status,\n    c.verified,\n    c.reason,\n    f.size_bytes\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status IN ('skipped', 'failed')\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC\nLIMIT 200"
+          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS start,\n    f.name AS file,\n    f.fs_hz AS \"sample rate\",\n    c.status,\n    c.verified,\n    c.reason,\n    f.size_bytes AS size\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status IN ('skipped', 'failed')\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC\nLIMIT 200"
         }
       ],
       "fieldConfig": {
@@ -806,7 +806,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "t_start"
+              "options": "start"
             },
             "properties": [
               {
@@ -818,7 +818,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "fs_hz"
+              "options": "sample rate"
             },
             "properties": [
               {
@@ -858,7 +858,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "size_bytes"
+              "options": "size"
             },
             "properties": [
               {

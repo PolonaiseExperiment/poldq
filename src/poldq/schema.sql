@@ -18,7 +18,7 @@
 --   * All times are timestamptz in UTC.
 
 -- Levitations ----------------------------------------------------------------
--- The magnet settles in another place every time it is cooled down, and its
+-- The magnet settles in another place every time it is levitated anew, and its
 -- mode frequencies and their calibration change with it. So these belong to a
 -- levitation: the time from `since` until the next levitation begins. Change
 -- `since` or add a levitation at any time: the worker processes the files
@@ -127,9 +127,12 @@ CREATE TABLE IF NOT EXISTS chunks (
     max      double precision,
     -- Largest change over 0.5 ms (at least one sample), volts.
     max_step_v double precision,
-    -- Jumps: changes over 0.5 ms larger than 30 times their usual spread
-    -- and at least metrics.jump_min_v; such changes less than 2 ms apart
-    -- count as one jump (a flux jump, or a reset of the flux-locked loop).
+    -- Jumps: abrupt steps of the output, within about 0.5 ms, larger than
+    -- about metrics.jump_min_v, seen in the third difference of the samples
+    -- (metrics.readout): a flux jump, or a reset of the flux-locked loop.
+    -- Steps less than about 2 ms apart count as one jump; what stays above
+    -- the threshold longer counts once per 3.5 ms, so a readout that resets
+    -- all the time, or oscillates fast and strongly, has thousands a minute.
     n_jumps  integer,
     flat_s   double precision,               -- longest run of identical samples, seconds
     -- V^2: the lines of the pulse-tube cooler, metrics.pulse_tube_hz and its

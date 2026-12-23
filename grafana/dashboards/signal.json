@@ -465,7 +465,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    avg(c.rms) AS rms\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    avg(c.rms) AS \"rms\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -534,7 +534,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.p2p) AS p2p\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.p2p) AS \"peak-to-peak\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -603,7 +603,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.kurtosis) AS kurtosis\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.kurtosis) AS \"kurtosis\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -744,7 +744,7 @@
       },
       "type": "timeseries",
       "title": "Readout: largest step in 0.5 ms",
-      "description": "The largest change of the signal over 0.5 ms in each chunk; each point is the largest of one time bucket. A change counts as a jump (a flux jump, or a reset of the flux-locked loop) when it is larger than 30 times the usual spread of such changes in its chunk and at least metrics.jump_min_v; the dashed line is that floor, 0.1 V by default. 1 to 9 jumps in a chunk make it 'jump (inferred)', 10 or more 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview. Log scale: a time bucket whose output stood still all the time has a change of 0, which is not drawn; see 'Readout: longest flat run'.",
+      "description": "The largest change of the signal over 0.5 ms in each chunk; each point is the largest of one time bucket. A strong mode or a spike of one sample raises it too. An abrupt change larger than about metrics.jump_min_v counts as a jump (a flux jump, or a reset of the flux-locked loop), even beside a mode line of a volt or two at a few tens of hertz; the dashed line is that size, 0.1 V by default. 1 to 9 jumps in a chunk make it 'jump (inferred)', 10 or more 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Pre-calibration, POLONAISE DQ - Modes and POLONAISE DQ - Overview. Log scale: a time bucket whose output stood still all the time has a change of 0, which is not drawn; see 'Readout: longest flat run'.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -760,7 +760,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.max_step_v) AS max_step_v\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.max_step_v) AS \"largest step\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -833,7 +833,7 @@
       },
       "type": "timeseries",
       "title": "Readout: jumps per chunk",
-      "description": "The number of jumps in a chunk (see 'Readout: largest step in 0.5 ms'); each point is the most of one chunk in the time bucket. Changes less than 2 ms apart count as one jump. The dashed line is 10: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview; 1 to 9 make it 'jump (inferred)'.",
+      "description": "The number of jumps in a chunk (see 'Readout: largest step in 0.5 ms'); each point is the most of one chunk in the time bucket. Steps less than about 2 ms apart count as one jump; what stays above the threshold longer counts once per 3.5 ms, so a readout that resets all the time, or oscillates fast and strongly, shows thousands. The dashed line is 10: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Pre-calibration, POLONAISE DQ - Modes and POLONAISE DQ - Overview; 1 to 9 make it 'jump (inferred)'.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -849,7 +849,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.n_jumps) AS n_jumps\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.n_jumps) AS \"jumps\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -919,7 +919,7 @@
       },
       "type": "timeseries",
       "title": "Readout: longest flat run",
-      "description": "The longest stretch of identical samples in each chunk, in seconds; each point is the longest of one time bucket. A working readout always shows some noise, and an unlocked loop rails at a constant value. The dashed line is 0.1 s: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview. Log scale.",
+      "description": "The longest stretch of identical samples in each chunk, in seconds; each point is the longest of one time bucket. A working readout always shows some noise, and an unlocked loop rails at a constant value. The dashed line is 0.1 s: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Pre-calibration, POLONAISE DQ - Modes and POLONAISE DQ - Overview. Log scale.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -935,7 +935,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.flat_s) AS flat_s\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
+          "rawSql": "SELECT\n    $__timeGroup(c.t, $__interval, NULL) AS \"time\",\n    max(c.flat_s) AS \"flat run\"\nFROM chunks c\nJOIN files f USING (path)\nWHERE $__timeFilter(c.t)\n  AND f.run IN (${run:sqlstring})\nGROUP BY 1\nORDER BY 1"
         }
       ],
       "fieldConfig": {
@@ -1008,7 +1008,7 @@
       },
       "type": "timeseries",
       "title": "Band power",
-      "description": "The power of the signal in each low-frequency band (table band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where the springs of a vibration isolation resonate), and in the lines of a pulse-tube cooler alone ('pulse-tube lines', chunks.pt_power_v2; only with metrics.pulse_tube_hz), in V^2. Each point is the mean over one time bucket. The pulse-tube lines and the tracked modes of the sample are left out of the bands. A band's shade is the darker the higher its frequency; the pulse-tube lines are dashed. With a working readout these bands and lines hold most of the signal's variance; when they hold less than 10 % of it, a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Modes and POLONAISE DQ - Overview. Dashboard POLONAISE DQ - Modes shows the square root of the same numbers, in volts. Log scale.",
+      "description": "The power of the signal in each low-frequency band (table band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where the springs of a vibration isolation resonate), and in the lines of a pulse-tube cooler alone ('pulse-tube lines', chunks.pt_power_v2; only with metrics.pulse_tube_hz), in V^2. Each point is the mean over one time bucket. The pulse-tube lines and the tracked modes of the sample are left out of the bands. A band's shade is the darker the higher its frequency; the pulse-tube lines are dashed. With a working readout these bands and lines hold most of the signal's variance; when they hold less than 10 % of it, a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Pre-calibration, POLONAISE DQ - Modes and POLONAISE DQ - Overview. Dashboard POLONAISE DQ - Modes shows the square root of the same numbers, in volts. Log scale.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1182,7 +1182,7 @@
       },
       "type": "table",
       "title": "Readout: chunks not in lock (inferred)",
-      "description": "Every chunk whose SQUID readout the worker infers to be not in lock (view readout_state), with the rule that decided (reason): the output stood still, many jumps, the low bands holding less than 10 % of the variance (lf_share), or 1 to 9 jumps; 'no data' and 'unknown' chunks too. The state is INFERRED from the signal: nothing records the lock. t is the start of the chunk (Central European time); max_step_v the largest change over 0.5 ms (volts); flat_s the longest run of identical samples (seconds). Newest first, at most 200.",
+      "description": "Every chunk whose SQUID readout the worker infers to be not in lock (view readout_state), with the rule that decided ('reason'): the output stood still, many jumps, the low bands holding less than 10 % of the variance ('low-band share'), or 1 to 9 jumps; 'no data' and 'unknown' chunks too. The state is INFERRED from the signal: nothing records the lock. 'chunk start' is the start of the chunk (Central European time); 'largest step' the largest change over 0.5 ms; 'flat run' the longest run of identical samples. Newest first, at most 200.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1198,7 +1198,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(r.t AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN r.t AT TIME ZONE 'Europe/Berlin' - (r.t AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t,\n    r.run,\n    f.name,\n    r.state,\n    r.reason,\n    r.n_jumps,\n    r.max_step_v,\n    r.flat_s,\n    r.lf_share\nFROM readout_state r\nJOIN files f USING (path)\nWHERE $__timeFilter(r.t)\n  AND r.state <> 'in lock'\n  AND r.path = ANY (ARRAY(\n      SELECT f2.path\n      FROM files f2\n      WHERE f2.t_end >= $__timeFrom()::timestamptz\n        AND f2.t_start <= $__timeTo()::timestamptz\n        AND f2.run IN (${run:sqlstring})\n  ))\nORDER BY r.t DESC\nLIMIT 200"
+          "rawSql": "SELECT\n    to_char(r.t AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN r.t AT TIME ZONE 'Europe/Berlin' - (r.t AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"chunk start\",\n    r.run,\n    f.name AS file,\n    r.state,\n    r.reason,\n    r.n_jumps AS jumps,\n    r.max_step_v AS \"largest step\",\n    r.flat_s AS \"flat run\",\n    r.lf_share AS \"low-band share\"\nFROM readout_state r\nJOIN files f USING (path)\nWHERE $__timeFilter(r.t)\n  AND r.state <> 'in lock'\n  AND r.path = ANY (ARRAY(\n      SELECT f2.path\n      FROM files f2\n      WHERE f2.t_end >= $__timeFrom()::timestamptz\n        AND f2.t_start <= $__timeTo()::timestamptz\n        AND f2.run IN (${run:sqlstring})\n  ))\nORDER BY r.t DESC\nLIMIT 200"
         }
       ],
       "fieldConfig": {
@@ -1214,7 +1214,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "t"
+              "options": "chunk start"
             },
             "properties": [
               {
@@ -1226,7 +1226,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "name"
+              "options": "file"
             },
             "properties": [
               {
@@ -1292,7 +1292,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "max_step_v"
+              "options": "largest step"
             },
             "properties": [
               {
@@ -1308,7 +1308,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "flat_s"
+              "options": "flat run"
             },
             "properties": [
               {
@@ -1324,7 +1324,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "lf_share"
+              "options": "low-band share"
             },
             "properties": [
               {
@@ -1337,14 +1337,14 @@
               },
               {
                 "id": "custom.width",
-                "value": 90
+                "value": 125
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "n_jumps"
+              "options": "jumps"
             },
             "properties": [
               {
