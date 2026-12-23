@@ -62,13 +62,15 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   stopped, bad file, no new data, SQUID readout out of lock as inferred from
   the signal).
   Times are stored in UTC and shown in Central European time. Anyone may
-  look without logging in; the mode settings and the levitations change only
-  on a page of their own, after a login or from a network the machine trusts
-  (the machine itself too, if it trusts itself).
+  look without logging in; the mode settings and the levitations change,
+  and the logbook is written, only on pages of their own, after a login or
+  from a network the machine trusts (the machine itself too, if it trusts
+  itself). The logbook's entries show as marks on the plots.
 - **Runs as NixOS services** (`services.poldq`): worker, PostgreSQL and
-  Grafana, with no need for the internet. Options add a wall display (one
-  dashboard full screen on the machine's monitor), a replay of old data as
-  if it were being taken now, and synthetic data for demos.
+  Grafana, with no need for the internet, and a daily copy of what people
+  typed into the forms (`/var/lib/poldq/backup`). Options add a wall
+  display (one dashboard full screen on the machine's monitor), a replay of
+  old data as if it were being taken now, and synthetic data for demos.
 
 ## Layout
 

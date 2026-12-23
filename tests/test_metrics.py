@@ -1,4 +1,5 @@
 import math
+import tracemalloc
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -205,6 +206,58 @@ def test_the_fine_spectrum_of_few_bins_is_computed_in_parts(m):
     rows = metrics.fine_spectrum(x, fs, Metrics(fine_top_hz=20.0, fine_stretch_s=6.0))
     np.testing.assert_allclose(fine_psd(rows)[1], padded_periodogram(x, fs, 6000)[:120], rtol=1.2e-3)
 
+
+
+def fine_psd_0_5_0(segment: np.ndarray, fs: float, n: int, bins: int) -> np.ndarray:
+    """metrics._fine_psd() as worker 0.5.0 computes it, frozen."""
+    m = segment.size
+    parts = max(d for d in range(1, math.isqrt(n) + 1) if n % d == 0 and n // d >= 2 * (bins - 1))
+    mean = segment.mean()
+    spectrum = 0.0
+    sum_w2 = 0.0
+    for p in range(min(parts, m)):
+        x = segment[p::parts] - mean
+        for start in range(0, x.size, 1 << 20):
+            i = p + parts * np.arange(start, min(x.size, start + (1 << 20)))
+            w = 0.5 - 0.5 * np.cos(2.0 * np.pi * i / m)
+            x[start:start + w.size] *= w
+            sum_w2 += float(np.dot(w, w))
+        part = np.fft.rfft(x, n // parts)[:bins]
+        if p:
+            part *= np.exp(-2j * np.pi * p / n * np.arange(bins))
+        spectrum = spectrum + part
+    psd = (spectrum.real ** 2 + spectrum.imag ** 2) / (fs * sum_w2)
+    psd[1:min(bins, (n + 1) // 2)] *= 2.0
+    return psd
+
+
+@pytest.mark.parametrize(("fs", "m"), [(50_000.0, 1_000_000), (51_200.0, 1_000_000), (5_000.0, 3_000_000),
+                                       (1_000.0, 600_000), (400.0, 240_000)])
+def test_at_ordinary_sample_rates_the_fine_spectrum_is_that_of_worker_0_5_0_bit_for_bit(fs, m):
+    # Stretches of 600 s: 30 and 30.72 million samples (in a file shorter
+    # than one), 3 million, 600000 and 240000, the last up to half the
+    # sample rate. Another value for a file already processed would need a
+    # new version, and the whole archive would be computed again.
+    n = round(600.0 * fs)
+    bins = min(metrics._first_bin(math.ceil(min(250.0, fs / 2) - 1e-9), fs / n), n // 2 + 1)
+    x = np.random.default_rng(46).normal(0.3, 1.0, m)
+    assert np.array_equal(metrics._fine_psd(x, fs, n, bins), fine_psd_0_5_0(x, fs, n, bins))
+
+
+@pytest.mark.parametrize("m", [1_000_003, 4_321])   # a whole stretch, a shorter file
+def test_a_stretch_of_a_prime_number_of_samples_takes_memory_for_its_bins_not_its_samples(m):
+    # In one part, the transform of 1000003 samples would take some 20
+    # copies of the stretch; in blocks, a few arrays of 3 x 1001 bins.
+    fs, n = 1000.0, 1_000_003
+    x = np.random.default_rng(47).normal(0.3, 1.0, m)
+    tracemalloc.start()
+    rows = metrics.fine_spectrum(x, fs, Metrics(fine_top_hz=1.0, fine_stretch_s=n / fs))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 8 * n / 10                        # a tenth of the stretch
+    f, psd = fine_psd(rows)
+    assert psd.size == 1001 and f[-1] == pytest.approx(1000 * fs / n)
+    np.testing.assert_allclose(psd, padded_periodogram(x, fs, n)[:1001], rtol=1.2e-3)
 
 def test_compute_gives_the_fine_spectrum():
     x = np.random.default_rng(44).normal(0.0, 1.0, 12_000)

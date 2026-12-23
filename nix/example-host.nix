@@ -86,6 +86,8 @@
     # display manager.
     kiosk.enable = true;
     kiosk.dashboard = "poldq-modes";
+    # Back to that dashboard 30 minutes after someone last used the display.
+    # kiosk.returnAfter = 30;
   };
   networking.firewall.interfaces.wg0.allowedTCPPorts = [ 3000 ];
 }

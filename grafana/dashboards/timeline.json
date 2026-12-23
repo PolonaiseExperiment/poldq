@@ -251,6 +251,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Logbook",
+      "url": "/d/poldq-logbook?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Logbook",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
     }
   ],
   "templating": {
@@ -311,6 +323,27 @@
           "rawQuery": true,
           "format": "table",
           "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1 DESC\nLIMIT 500"
+        }
+      },
+      {
+        "name": "Logbook",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "#17becf",
+        "target": {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t AS \"time\",\n    t_end AS \"timeEnd\",\n    replace(replace(replace(replace(text, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>')\n      || CASE WHEN who = '' THEN '' ELSE ' - ' || replace(replace(replace(replace(who, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>') END\n      || ' (#' || id || ')' AS text\nFROM logbook\nWHERE struck_at IS NULL\n  AND t <= $__timeTo()::timestamptz\n  AND coalesce(t_end, t) >= $__timeFrom()::timestamptz\nORDER BY coalesce(t_end, t) DESC\nLIMIT 200"
         }
       }
     ]
@@ -377,7 +410,14 @@
                 "value": 5.0
               }
             ]
-          }
+          },
+          "links": [
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Gap%20before%20each%20file%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": []
       },
@@ -404,7 +444,7 @@
       },
       "type": "barchart",
       "title": "Files per flag",
-      "description": "Number of files carrying each run-relative flag of view file_timeline. DUR!= and FS!=: the length or the sample rate is not the most common one among the files of the run. RMS_OUTLIER and ADC_STEP: the RMS or the ADC step is far from the median of the run's files that are not bad. OVERLAP: the file starts more than 1 s before the previous one ended. 'No data' means no file in the time range is flagged.",
+      "description": "Number of files carrying each run-relative flag of view file_timeline, in plain words with its code in brackets, as the other panels show it. DUR!= and FS!=: the length or the sample rate is not the most common one among the files of the run. RMS_OUTLIER and ADC_STEP: the RMS or the ADC step is far from the median of the run's files that are not bad. OVERLAP: the file starts more than 1 s before the previous one ended. 'No data' means no file in the time range is flagged.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -420,7 +460,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    u.flag,\n    count(*) AS files\nFROM file_timeline t\nCROSS JOIN LATERAL unnest(t.flags) AS u (flag)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nGROUP BY u.flag\nORDER BY u.flag"
+          "rawSql": "SELECT\n    CASE u.flag WHEN 'DUR!=' THEN 'length not the run''s usual (DUR!=)' WHEN 'FS!=' THEN 'sample rate not the run''s usual (FS!=)' WHEN 'OVERLAP' THEN 'starts before the previous file ended (OVERLAP)' WHEN 'RMS_OUTLIER' THEN 'rms far from the run''s (RMS_OUTLIER)' WHEN 'ADC_STEP' THEN 'ADC step not the run''s (ADC_STEP)' ELSE u.flag END AS flag,\n    count(*) AS files\nFROM file_timeline t\nCROSS JOIN LATERAL unnest(t.flags) AS u (flag)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nGROUP BY u.flag\nORDER BY u.flag"
         }
       ],
       "fieldConfig": {
@@ -564,7 +604,14 @@
             "fixedColor": "blue"
           },
           "min": 0,
-          "max": 24
+          "max": 24,
+          "links": [
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Daily%20live%20time%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": [
           {
@@ -610,6 +657,53 @@
           "mode": "multi",
           "sort": "none"
         }
+      }
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "type": "table",
+      "title": "Logbook",
+      "description": "The entries of the logbook (table logbook) that touch the time range and are not crossed out, the latest 'when' first, at most 200; times in Central European time, 'until' for a period. They are the marks on the plots too (switch 'Logbook', at the top), at most 200 on a plot, those that end latest. To write one, click a point of a plot and follow 'Write in the logbook at this time', or open page Logbook (link at the top). Writing needs page Logbook, in Grafana's organisation Settings: it opens without a login from a network this machine trusts (a VPN, for example) and, if it trusts itself, from this machine, and after a login with an account that is a member of Settings. 'who' is what the writer typed; nothing checks it. For all runs.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    to_char(t AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t AT TIME ZONE 'Europe/Berlin' - (t AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"when\",\n    to_char(t_end AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t_end AT TIME ZONE 'Europe/Berlin' - (t_end AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"until\",\n    text,\n    who,\n    id AS number\nFROM logbook\nWHERE struck_at IS NULL\n  AND t <= $__timeTo()::timestamptz\n  AND coalesce(t_end, t) >= $__timeFrom()::timestamptz\nORDER BY t DESC\nLIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "wrapText": true
+          },
+          "noValue": "-"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
       }
     }
   ]

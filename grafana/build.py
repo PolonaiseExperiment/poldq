@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Generate every Grafana file of poldq: eight dashboards, the page of the
-forms and the alert rules.
+"""Generate every Grafana file of poldq: eight dashboards, the two pages of
+organisation Settings (the forms and the logbook) and the alert rules.
 
     python grafana/build.py           write the files
     python grafana/build.py --check   exit 1 if the committed files are stale
@@ -21,6 +21,8 @@ Output (committed; never edit by hand, edit this file and re-run):
     grafana/alerting/rules.json        four alert rules, group "poldq"
     grafana/settings/settings.json     uid poldq-settings   the two forms, in organisation
                                        Settings (see SETTINGS_ORG_ID)
+    grafana/settings/logbook.json      uid poldq-logbook    the logbook's forms and entries,
+                                       in organisation Settings too
 
 Standard library only. All table and column names come from
 src/poldq/schema.sql. Check the SQL with:
@@ -29,7 +31,7 @@ src/poldq/schema.sql. Check the SQL with:
 How to read this file: each dashboard is one function near the bottom. It is
 a list of `d.row(height, panel, panel, ...)` calls. Panels are made by seven
 helpers (stat, timeseries, table, state_timeline, heatmap, xychart, barchart)
-plus form() for the two plugin panels, alerts_panel() for Grafana's list of
+plus form() for the plugin panels, alerts_panel() for Grafana's list of
 alerts and calibration_notes() for the one text, and each panel carries its
 SQL as a multi-line string right next to it. `Dashboard.row` gives out panel
 ids and grid positions, so two panels can never share an id or overlap.
@@ -69,6 +71,7 @@ import sys
 import textwrap
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 DASHBOARD_DIR = HERE / "dashboards"
@@ -125,12 +128,17 @@ MAIN_ORG_ID = 1
 SETTINGS_ORG_ID = 2
 SETTINGS_ORG_NAME = "Settings"
 TRUSTED_LOGIN = "trusted-network"
-# The page of the forms, the only dashboard of that organisation.
-SETTINGS_PAGE = {"settings": ("poldq-settings", "POLONAISE DQ - Settings")}
-SETTINGS_URL = f"/d/{SETTINGS_PAGE['settings'][0]}?orgId={SETTINGS_ORG_ID}"
-SETTINGS_TITLE = SETTINGS_PAGE["settings"][1].split(" - ")[-1]
+# The pages of that organisation, its only dashboards: the forms of the
+# settings, and the logbook. The order is that of their links.
+SETTINGS_PAGES = {"settings": ("poldq-settings", "POLONAISE DQ - Settings"),
+                  "logbook": ("poldq-logbook", "POLONAISE DQ - Logbook")}
+SETTINGS_URL = f"/d/{SETTINGS_PAGES['settings'][0]}?orgId={SETTINGS_ORG_ID}"
+SETTINGS_TITLE = SETTINGS_PAGES["settings"][1].split(" - ")[-1]
+LOGBOOK_URL = f"/d/{SETTINGS_PAGES['logbook'][0]}?orgId={SETTINGS_ORG_ID}"
+LOGBOOK_TITLE = SETTINGS_PAGES["logbook"][1].split(" - ")[-1]
 # Where a text sends people to the forms: dashboard Calibration links to them.
-FORMS_AT = f"on page {SETTINGS_TITLE} (linked from dashboard {DASHBOARDS['calibration'][1].split(' - ')[-1]})"
+CALIBRATION_TITLE = DASHBOARDS["calibration"][1].split(" - ")[-1]
+FORMS_AT = f"on page {SETTINGS_TITLE} (linked from dashboard {CALIBRATION_TITLE})"
 
 # --- Grafana facts (see the module docstring) --------------------------------
 # The version of the classic dashboard JSON that Grafana 13 writes.
@@ -220,6 +228,13 @@ NO_NEW_FILE_EXAMPLES = ((20 * 60, 5 * 60), (60 * 60, 15 * 60))
 # (RETRY_FAILED_AFTER in src/poldq/worker.py), so such a file is still in
 # the window when its next try is stored.
 BAD_FILE_WINDOW_S = 2 * 3600
+# The bad-file and readout rules count a file only while its data are new,
+# ended this long ago or less, so that processing old data again pages nobody
+# (see alert_rules()) ...
+NEW_DATA_S = 6 * 3600
+# ... and an unreadable file, which has no end time, only while it was
+# modified this long ago or less.
+NEW_UNREADABLE_S = 24 * 3600
 
 # --- two numbers of src/poldq/schema.sql ---------------------------------------
 # View file_timeline starts a new segment after a gap longer than the first,
@@ -258,6 +273,11 @@ SPECTRUM_TOP_HZ = 500
 # that a green line is never read as "good".
 VERDICT_COLORS = {"good": "green", "warn": "yellow", "bad": "red", "unknown": "#808080"}
 SERIES_COLOR = "blue"
+# Volts with an SI prefix and three significant digits ("1.23 mV", "45.6 uV"):
+# without "decimals" Grafana picks them for the scaled value
+# (getDecimalsForValue and scaledUnits of valueFormats/baseFormatters.ts of
+# Grafana 13.3.2). A whole number shows without decimals ("120 mV").
+VOLTS = {"unit": "volt"}
 NEUTRAL = "text"  # Grafana's name for the theme's text colour
 
 # One line per mode: numbered modes have fixed colours, the same on every
@@ -291,6 +311,17 @@ JUMP_MIN_V = 0.1
 # The worker looks for jumps in the change of the signal over this time
 # (JUMP_LAG_S of src/poldq/metrics.py), in milliseconds.
 JUMP_LAG_MS = 0.5
+# A jump is a change over that time larger than this many times the usual
+# spread of such changes, and at least JUMP_MIN_V (JUMP_SIGMAS of metrics.py).
+JUMP_SIGMAS = 30
+# What the jump rule cannot see, for the texts of the strip and the rule.
+JUMP_BLIND = (
+    f"A jump counts only if the signal changes within {JUMP_LAG_MS:g} ms by more than {JUMP_SIGMAS} "
+    f"times the usual spread of such changes, and by {JUMP_MIN_V:g} V or more: a strong fast signal "
+    "(a loud mode, noise at high frequencies) widens that spread and hides smaller jumps, and a "
+    f"step that takes longer than {JUMP_LAG_MS:g} ms (one that settles slowly, a drift) is no jump. "
+    "A chunk with only such jumps reads in lock."
+)
 # Title of the alert rule on the readout; descriptions on the dashboards name it.
 READOUT_ALERT_TITLE = "poldq readout out of lock (inferred)"
 # The states of the view from best to worst: (state, text shown, colour).
@@ -436,14 +467,26 @@ def sql(text: str) -> str:
     return textwrap.dedent(text).strip()
 
 
+# Wide enough for a file's name as the DAQ writes it, 'TDMS_YYYYMMDD_HHMMSS.tdms'.
+FILE_NAME_PX = 215
+
+
 def local_time(column: str) -> str:
-    """SQL: a timestamptz as text in DISPLAY_TIMEZONE with zone and offset,
-    e.g. '2026-12-15 13:05:00 CET (UTC+01:00)', whatever the session's time
-    zone. Europe/Berlin has been UTC+1 (CET) or UTC+2 (CEST) since 1980."""
+    """SQL: a timestamptz as text in DISPLAY_TIMEZONE with its zone, e.g.
+    '2030-01-15 13:05:00 CET', whatever the session's time zone.
+    Europe/Berlin has been UTC+1 (CET) or UTC+2 (CEST) since 1980."""
     local = f"{column} AT TIME ZONE '{DISPLAY_TIMEZONE}'"
     return (f"to_char({local}, 'YYYY-MM-DD HH24:MI:SS')"
             f" || CASE WHEN {local} - ({column} AT TIME ZONE 'UTC') = interval '2 hours'"
-            " THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END")
+            " THEN ' CEST' ELSE ' CET' END")
+
+
+def levitation_since(levitation: str) -> str:
+    """SQL: when a levitation (a row of levitations) began, as local_time()
+    gives it; 'from the start' for 'default', whose since is 1970 only to
+    lie before all data."""
+    return (f"CASE WHEN {levitation}.name = 'default' THEN 'from the start'"
+            f" ELSE {local_time(levitation + '.since')} END")
 
 
 def in_words(seconds: float) -> str:
@@ -560,7 +603,7 @@ def panel(kind: str, title: str, description: str, w: int, query: str, fmt: str,
 def stat(title: str, query: str, *, w: int, description: str,
          overrides: list[dict], no_value: str = "no data",
          text_mode: str = "value_and_name", wide_layout: bool = True,
-         fields: str = "") -> dict:
+         fields: str = "", text: dict | None = None) -> dict:
     """Big numbers: one tile per numeric column of a one-row table query.
 
     Units and colours differ per tile, so they are given as overrides.
@@ -570,6 +613,7 @@ def stat(title: str, query: str, *, w: int, description: str,
     Grafana otherwise puts the name beside the value and gives the value a
     third of the width (BigValueLayout, WideNoChartLayout); the strip of
     short tiles on the wall needs the name above the value.
+    `text`: fixed sizes of name and value in px (see STRIP_COUNTS).
     """
     defaults = {"color": fixed(NEUTRAL), "noValue": no_value}
     options = {
@@ -581,6 +625,8 @@ def stat(title: str, query: str, *, w: int, description: str,
         "orientation": "auto",
         "wideLayout": wide_layout,
     }
+    if text:
+        options["text"] = text
     return panel("stat", title, description, w, query, "table", defaults, overrides, options)
 
 
@@ -589,7 +635,8 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
                y_min: float | None = None, y_max: float | None = None,
                color: dict | None = None, line_at: float | None = None,
                min_interval: str | None = None, legend: bool = True,
-               overrides: list[dict] | None = None, per_mode: bool = False) -> dict:
+               overrides: list[dict] | None = None, per_mode: bool = False,
+               no_value: str | None = None) -> dict:
     """Values over time. `style` is one of
 
     "points"        One point per row. For queries with one row per file:
@@ -606,7 +653,13 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
     `per_mode` True: one line per mode (column metric made from the mode's
     name), in the colours of the modes (mode_colors()), and each point links
     to its mode on dashboard Mode (MODE_LINK) and to its file on dashboard
-    Signal (FILE_LINK).
+    Signal (FILE_LINK). Every point links to the logbook (logbook_link()).
+    `no_value`: what the panel says in place of Grafana's "No data" when the
+    query returns no rows (PanelDataErrorView.tsx of Grafana 13.3.2 shows
+    fieldConfig.defaults.noValue). The series drop it again: the tooltip
+    lists a point without a value, in a gap, with its field's noValue
+    (getContentItems in VizTooltip/utils.ts), and an override to null
+    removes it from the field (setDynamicConfigValue in fieldOverrides.ts).
     """
     if style == "points":
         custom = {"drawStyle": "points", "pointSize": 3, "showPoints": "always"}
@@ -636,20 +689,26 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
         # One dashed reference line. The base step is transparent on purpose.
         defaults["thresholds"] = thresholds(("transparent", None), (NEUTRAL, line_at))
         custom["thresholdsStyle"] = {"mode": "dashed"}
-    if per_mode:
-        defaults["links"] = [MODE_LINK, FILE_LINK]
+    defaults["links"] = ([MODE_LINK, FILE_LINK] if per_mode else []) + [logbook_link(title)]
+    overrides = (overrides or []) + (mode_colors() if per_mode else [])
+    if no_value is not None:
+        defaults["noValue"] = no_value
+        overrides.append({"matcher": {"id": "byType", "options": "number"},
+                          "properties": [{"id": "noValue", "value": None}]})
     options = {"legend": LEGEND_ON if legend else LEGEND_OFF, "tooltip": {"mode": "multi", "sort": "none"}}
     extra = {"interval": min_interval} if min_interval else {}
     return panel("timeseries", title, description, w, query, "time_series",
-                 defaults, (overrides or []) + (mode_colors() if per_mode else []), options, **extra)
+                 defaults, overrides, options, **extra)
 
 
 def table(title: str, query: str, *, w: int, description: str,
-          overrides: list[dict] | None = None, no_value: str | None = None) -> dict:
+          overrides: list[dict] | None = None, no_value: str | None = None, wrap: bool = False) -> dict:
     """Rows as they come from the query (sort and LIMIT in SQL). `no_value`
     is shown instead of an empty table, and in every empty cell of a column
-    whose override sets no noValue of its own."""
-    defaults: dict = {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}}
+    whose override sets no noValue of its own. `wrap`: a long text goes on
+    over more lines instead of being cut."""
+    defaults: dict = {"custom": {"align": "auto", "cellOptions": {"type": "auto"},
+                                 **({"wrapText": True} if wrap else {})}}
     if no_value is not None:
         defaults["noValue"] = no_value
     options = {"showHeader": True, "cellHeight": "sm"}
@@ -690,14 +749,20 @@ def state_timeline(title: str, query: str, *, w: int, description: str,
 
 
 def heatmap(title: str, query: str, *, w: int, description: str,
-            y_unit: str, cell_unit: str, value_name: str) -> dict:
+            y_unit: str, cell_unit: str, value_name: str, y_label: str = "") -> dict:
     """Pre-bucketed heatmap. The query returns long rows (time, metric, value).
     Grafana makes each metric one y bucket, all of the same height, sorted by
-    the metric read as a number: metric is the lower edge of the band as text."""
+    the metric read as a number: metric is the lower edge of the band as text.
+    Each label of the y axis is that text read as a number in `y_unit`, its
+    decimals chosen by the unit; with `y_unit` "", the text as the query
+    writes it, under the axis label `y_label` (rowsToCellsHeatmap of
+    public/app/features/transformers/calculateHeatmap/heatmap.ts, Grafana
+    13.3.2, formats the labels only when a unit or decimals are set)."""
     options = {
         "calculate": False,
         "rowsFrame": {"layout": "ge", "value": value_name},
-        "yAxis": {"axisPlacement": "left", "unit": y_unit, "reverse": False},
+        "yAxis": {"axisPlacement": "left", **({"unit": y_unit} if y_unit else {"axisLabel": y_label}),
+                  "reverse": False},
         "cellValues": {"unit": cell_unit},
         # One hue, low values fade into the background. Blue, because green,
         # yellow, orange and red mean a verdict on these dashboards.
@@ -751,6 +816,20 @@ def xychart(title: str, query: str, *, w: int, description: str, x: str,
     return panel("xychart", title, description, w, query, "table", defaults, overrides, options)
 
 
+# The run-relative flags of view file_timeline in plain words, each with its
+# code, which the other panels and the view show.
+FLAG_WORDS = {
+    "DUR!=": "length not the run's usual",
+    "FS!=": "sample rate not the run's usual",
+    "OVERLAP": "starts before the previous file ended",
+    "RMS_OUTLIER": "rms far from the run's",
+    "ADC_STEP": "ADC step not the run's",
+}
+FLAG_CASE = "CASE u.flag " + " ".join(
+    f"WHEN '{code}' THEN '" + f"{words} ({code})".replace("'", "''") + "'"
+    for code, words in FLAG_WORDS.items()) + " ELSE u.flag END"
+
+
 def barchart(title: str, query: str, *, w: int, description: str, x: str) -> dict:
     """One horizontal bar per row of a table query; column `x` is the label."""
     defaults = {"unit": "none", "color": fixed(SERIES_COLOR),
@@ -769,7 +848,7 @@ def barchart(title: str, query: str, *, w: int, description: str, x: str) -> dic
 
 
 # =============================================================================
-# The forms that edit tables mode_settings and levitations (Business Forms)
+# The forms that edit tables mode_settings, levitations and logbook (Business Forms)
 # =============================================================================
 # Read from the plugin's source at tag v6.3.6 (github.com/grafana/business-forms:
 # src/types/panel.ts, src/components/FormPanel/FormPanel.tsx, src/utils/request.ts,
@@ -782,14 +861,24 @@ def barchart(title: str, query: str, *, w: int, description: str, x: str) -> dic
 #     getPayload returns ready SQL literals and nothing a user typed.
 #   * After the initial request every element with a `fieldName` takes the
 #     value of that column in the last row of the result.
-#   * A "number" element turns an empty input into 0, so f0 is a "string"
-#     element: empty means NULL.
-#   * `elementValueChanged` runs after every change; here it reloads the row
-#     of the chosen mode. `sync` false: a dashboard refresh does not overwrite
+#   * A "number" element turns an empty input into 0, and takes what is typed
+#     only when it loses the focus: a click on Save right after typing then
+#     only takes the focus away, and Save, still disabled, does nothing. So
+#     every number is a "string" element, checked by getPayload; empty means
+#     NULL where a column may be empty.
+#   * `elementValueChanged` runs after every change (not after one made by
+#     code); here it reloads the row of the chosen mode, or checks the entry
+#     of the logbook. `sync` false: a dashboard refresh does not overwrite
 #     what someone is typing.
-# The only SQL that writes: UPDATE_MODE_SQL and BEGIN_LEVITATION_SQL.
-# poldq.sqlcheck lets them through because each is the update payload of a
-# form panel, and only in these shapes.
+#   * The "code" of a request, and elementValueChanged, also pass through
+#     Grafana's variable interpolation, before they run as JavaScript. So no
+#     form code names a dashboard variable: the address sets them, and
+#     whatever an address holds must reach code as data. The logbook's form
+#     reads the address through the location service the plugin hands it.
+# The only SQL that writes: UPDATE_MODE_SQL, BEGIN_LEVITATION_SQL,
+# LOGBOOK_WRITE_SQL and LOGBOOK_STRIKE_SQL. poldq.sqlcheck lets them through
+# because each is the update payload of a form panel, and only in these
+# shapes.
 
 _JS_VALUES = sql("""
     const value = {};
@@ -805,15 +894,18 @@ READ_MODE_PAYLOAD = _JS_VALUES + "\n" + _JS_KEY + "\nreturn { levitation, name }
 
 # A value that is not a valid number becomes a fixed text, which PostgreSQL
 # refuses with "invalid input syntax for type double precision: <the text>";
-# the panel shows that error and nothing is saved.
-UPDATE_MODE_PAYLOAD = _JS_VALUES + "\n" + _JS_KEY + "\n" + sql("""
+# the panel shows that error and nothing is saved. A number is written in
+# decimals, with or without an exponent: Number() alone would also read
+# 0x10 as 16.
+UPDATE_MODE_PAYLOAD = _JS_VALUES + "\n" + _JS_KEY + "\n" + sql(r"""
+    const decimal = (text) => /^[+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(text) ? Number(text) : NaN;
     const optional = (raw, what) => {
       const text = String(raw ?? '').trim();
-      const number = Number(text);
+      const number = decimal(text);
       return text === '' ? 'NULL'
         : (Number.isFinite(number) && number > 0 ? String(number) : "'" + what + " must be empty or a positive number'");
     };
-    const halfWidth = Number(value.half_width_hz);
+    const halfWidth = decimal(String(value.half_width_hz ?? '').trim());
     return {
       levitation,
       name,
@@ -913,26 +1005,34 @@ def form_request(query: str, payload_code: str, code: str) -> dict:
     }
 
 
+# Room for the longest label and its info icon on one line, in units of 8 px.
+LABEL_WIDTH = 20
+
+
 def form_element(id_: str, title: str, kind: str, tooltip: str, **extra) -> dict:
     return {"uid": f"mode-settings-{id_}", "id": id_, "title": title, "type": kind,
-            "labelWidth": 14, "width": None, "tooltip": tooltip, "section": "", "unit": "",
+            "labelWidth": LABEL_WIDTH, "width": None, "tooltip": tooltip, "section": "", "unit": "",
             "hidden": False, **extra}
 
 
 def form(title: str, *, w: int, description: str, query: str, elements: list[dict],
-         initial: dict, update: dict, modal: dict, on_change: str = "") -> dict:
-    """One form panel. `query` is the panel's own, for the choices of a select."""
+         initial: dict, update: dict, modal: dict, on_change: str = "", submit: str = "Save",
+         update_enabled: str = "auto") -> dict:
+    """One form panel. `query` is the panel's own, for the choices of a select.
+    `submit`: the text of the button that sends the update request.
+    `update_enabled` "auto": the button works once a value has changed;
+    "manual": once the panel's code calls enableSubmit()."""
     button = {"variant": "hidden", "text": "", "icon": "process",
               "foregroundColor": "", "backgroundColor": ""}
     options = {
         "sync": False,
         "initial": initial,
-        "updateEnabled": "auto",
+        "updateEnabled": update_enabled,
         "update": update,
         "resetAction": {"mode": "initial", "code": "", "datasource": "", "getPayload": "",
                         "payload": {}, "confirm": False},
         "buttonGroup": {"orientation": "left", "size": "md"},
-        "submit": {"variant": "primary", "text": "Save", "icon": "save",
+        "submit": {"variant": "primary", "text": submit, "icon": "save",
                    "foregroundColor": "", "backgroundColor": ""},
         "reset": {**button, "text": "Reset"},
         "saveDefault": {"variant": "hidden", "text": "Save Default", "icon": "save"},
@@ -943,7 +1043,7 @@ def form(title: str, *, w: int, description: str, query: str, elements: list[dic
             **modal,
             "columns": {"include": ["name", "oldValue", "newValue"], "name": "Field",
                         "oldValue": "Old value", "newValue": "New value"},
-            "confirm": "Save",
+            "confirm": submit,
             "cancel": "Cancel",
             "elementDisplayMode": "all",
         },
@@ -985,8 +1085,8 @@ def mode_settings_form(title: str, *, w: int, description: str) -> dict:
             form_element("f0_hz", "f0 (Hz)", "string",
                          "Centre frequency. Empty: not known, the worker detects it.",
                          value="", fieldName="f0_hz"),
-            form_element("half_width_hz", "Half width (Hz)", "number",
-                         "The peak is searched within f0 +- this.", value=0.5, min=0.001,
+            form_element("half_width_hz", "Half width (Hz)", "string",
+                         "The peak is searched within f0 +- this, a positive number.", value="",
                          fieldName="half_width_hz"),
             form_element("check_snr", "Check SNR", "boolean",
                          "Whether a weak line makes a file warn.", value=False,
@@ -1019,6 +1119,237 @@ def levitation_form(title: str, *, w: int, description: str) -> dict:
                          "exists moves the start of that levitation; 'default' cannot move.", value=""),
             form_element("since", "Since", "string",
                          "When it began, Central European time, like 2030-03-10 14:00.", value=""),
+        ])
+
+
+# --- the logbook ---------------------------------------------------------------
+# An entry is written on page Logbook, typed there or opened from a point of
+# a plot (LOGBOOK_LINK): the link gives the point's time, in milliseconds
+# since 1970, and some words about it in var-at and var-about.
+
+# Most characters of an entry and of who wrote it (the CHECKs of table logbook).
+LOGBOOK_TEXT_MAX = 500
+LOGBOOK_WHO_MAX = 40
+# How much of var-about the form takes into the text.
+LOGBOOK_ABOUT_MAX = 200
+
+# Shared by the write form's three pieces of code. berlin(): a time in
+# milliseconds as it is typed, "2030-03-10 14:00:07", in DISPLAY_TIMEZONE.
+# typedTime(): a typed time with or without seconds as "2030-03-10
+# 14:00:00", or null if it is none. logbookEntry(): the values of the form,
+# trimmed, and in `problem` what keeps it from being saved, in plain words
+# (none holds a quote, a backslash or a dollar: they become a SQL literal).
+# A length counts characters (code points), as PostgreSQL does.
+_JS_LOGBOOK = sql(r"""
+    const berlin = (ms) => {
+      const part = {};
+      new Intl.DateTimeFormat('en-GB', { timeZone: 'ZONE', hourCycle: 'h23', year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        .formatToParts(new Date(ms)).forEach((p) => { part[p.type] = p.value; });
+      return part.year + '-' + part.month + '-' + part.day + ' ' + part.hour + ':' + part.minute + ':' + part.second;
+    };
+    const typedTime = (typed) => {
+      const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec(typed);
+      if (!m) {
+        return null;
+      }
+      const [y, mo, d, h, mi, s] = m.slice(1).map((n) => Number(n || 0));
+      const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+      const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+      return y >= 1 && days && d >= 1 && d <= days && h < 24 && mi < 60 && s < 60
+        ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + (m[6] || '00') : null;
+    };
+    const logbookEntry = (value) => {
+      const when = String(value.when ?? '').trim();
+      const until = String(value.until ?? '').trim();
+      const text = String(value.text ?? '').trim();
+      const who = String(value.who ?? '').trim();
+      const t = when === '' ? null : typedTime(when);
+      const tEnd = until === '' ? null : typedTime(until);
+      const length = Array.from(text).length;
+      const problem = when !== '' && !t
+        ? 'When is not a time. Write it like 2030-03-10 14:00, or leave it empty for now.'
+        : until !== '' && !tEnd ? 'Until is not a time. Write it like 2030-03-10 16:30, or leave it empty.'
+        : tEnd && tEnd <= (t || berlin(Date.now())) ? 'Until must be later than When.'
+        : length === 0 ? 'Nothing to save yet: write a text.'
+        : length > TEXT_MAX ? 'The text has ' + length + ' characters. At most TEXT_MAX fit.'
+        : Array.from(who).length > WHO_MAX ? 'Who has more than WHO_MAX characters.'
+        : (text + who).includes('\u0000') ? 'The text or Who holds a character that cannot be stored (NUL).'
+        : '';
+      return { problem, t, tEnd, text, who };
+    };
+""").replace("ZONE", DISPLAY_TIMEZONE).replace("TEXT_MAX", str(LOGBOOK_TEXT_MAX)).replace(
+    "WHO_MAX", str(LOGBOOK_WHO_MAX))
+# Whether the page was opened from a point of a plot: var-at, all digits.
+_JS_AT = sql(r"""
+    const search = context.grafana.locationService.getSearchObject();
+    const at = String(search['var-at'] ?? '');
+    const fromPoint = /^\d{1,15}$/.test(at);
+""")
+
+# The form's values as SQL literals: a time in DISPLAY_TIMEZONE, now() or
+# NULL; free text as the hex of its UTF-8 bytes, so that no character of it
+# reaches the JSON text of the request or the data source's macros. Save
+# works only for an entry without a problem (LOGBOOK_ON_CHANGE); should one
+# get here anyway, `t` is the problem, which PostgreSQL refuses as a time.
+LOGBOOK_WRITE_PAYLOAD = _JS_VALUES + "\n" + _JS_LOGBOOK + "\n" + sql("""
+    const hex = (text) => "'" + Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, '0'))
+      .join('') + "'";
+    const entry = logbookEntry(value);
+    return {
+      t: entry.problem ? "'" + entry.problem + "'" : entry.t ? "'" + entry.t + " ZONE'" : 'now()',
+      t_end: entry.tEnd ? "'" + entry.tEnd + " ZONE'" : 'NULL',
+      text: hex(entry.text),
+      who: hex(entry.who),
+    };
+""").replace("ZONE", DISPLAY_TIMEZONE)
+
+LOGBOOK_WRITE_SQL = """
+    INSERT INTO logbook (t, t_end, text, who, entered_as)
+    VALUES (${payload.t}, ${payload.t_end},
+            convert_from(decode(${payload.text}, 'hex'), 'UTF8'),
+            convert_from(decode(${payload.who}, 'hex'), 'UTF8'),
+            ${__user.login:sqlstring})
+    RETURNING id
+"""
+
+# From a point of a plot: When is the point's time, to the second, and the
+# text begins with var-about, its runs of blanks made one (a series name can
+# begin with blanks, see MODE_SERIES). Both come from the address as data,
+# and Save works only if they make an entry: a time of a hand-made address
+# can lie past the year 9999. The panel's error line is not open to this
+# code (requestCodeParameters of Business Forms 6.3.6), so a message says it.
+LOGBOOK_PREFILL = _JS_LOGBOOK + "\n" + _JS_AT + "\n" + sql(r"""
+    if (fromPoint) {
+      const about = Array.from(String(search['var-about'] ?? '').replace(/\s+/g, ' ').trim())
+        .slice(0, ABOUT_MAX).join('');
+      const filled = { when: berlin(Number(at)), text: about === '' ? '' : about + ': ' };
+      context.panel.patchFormValue(filled);
+      const problem = logbookEntry(filled).problem;
+      if (about !== '' && !problem) {
+        context.panel.enableSubmit();
+      } else if (about !== '') {
+        context.grafana.notifyError(['Logbook', problem]);
+      }
+    }
+""").replace("ABOUT_MAX", str(LOGBOOK_ABOUT_MAX))
+
+# After every change: Save works only for an entry without a problem, and
+# the problem shows under the button.
+LOGBOOK_ON_CHANGE = _JS_VALUES + "\n" + _JS_LOGBOOK + "\n" + sql("""
+    const problem = logbookEntry(value).problem;
+    context.panel.setError(problem);
+    if (problem) {
+      context.panel.disableSubmit();
+    } else {
+      context.panel.enableSubmit();
+    }
+""")
+
+# Saved: the text is emptied for the next entry. Opened from a point, the
+# browser goes back to the plot, after a second in which the message shows.
+# The page before is loaded anew (it is in another organisation), and
+# Grafana has written the wall display's ?kiosk into its address as
+# "kiosk=", which does not switch kiosk mode on (only "kiosk" and "kiosk=1"
+# do: setKioskModeFromUrl of Grafana 13.3.2). So a dashboard of this Grafana
+# that the browser names as the page before is opened in place of this page
+# with a bare "kiosk"; anything else is left by the browser's Back. Opened
+# without a point, the tables show the new entry.
+LOGBOOK_SAVED = _JS_AT + "\n" + sql("""
+    const frames = (context.panel.response && context.panel.response.data) || [];
+    if (!context.panel.response) {
+      return;
+    }
+    if (frames.some((frame) => frame.length > 0)) {
+      context.grafana.notifySuccess(['Logbook', 'Saved.']);
+      context.panel.patchFormValue({ text: '' });
+      context.panel.disableSubmit();
+      const before = document.referrer ? new URL(document.referrer) : null;
+      const back = () => {
+        if (before && before.origin === window.location.origin && before.pathname.startsWith('/d/')) {
+          window.location.replace(before.pathname + before.search.replace(/([?&]kiosk)=(?=&|$)/, (all, key) => key));
+        } else {
+          context.grafana.locationService.getHistory().goBack();
+        }
+      };
+      if (fromPoint) {
+        setTimeout(back, 1000);
+      } else {
+        context.grafana.refresh();
+      }
+    } else {
+      context.grafana.notifyError(['Logbook', 'Nothing saved.']);
+    }
+""")
+
+# The entry chosen to cross out, as digits, or NULL (matches no entry).
+LOGBOOK_STRIKE_PAYLOAD = _JS_VALUES + "\n" + sql(r"""
+    const id = String(value.entry ?? '');
+    return { id: /^\d{1,18}$/.test(id) ? id : 'NULL' };
+""")
+
+LOGBOOK_STRIKE_SQL = "UPDATE logbook SET struck_at = now() WHERE id = ${payload.id} AND struck_at IS NULL RETURNING id"
+
+# Newest entries that stand, offered to cross out, and how many: as many
+# as table Entries shows. Typing "#12," finds entry 12. The list takes no
+# typed value of its own (allowCustomValue): Enter after a typed 12 picks
+# the first entry whose label holds a 12, not entry 12.
+LOGBOOK_CHOICES = 500
+# Rows of the table of all entries on page Logbook, and of the logbook on
+# dashboard Timeline.
+LOGBOOK_TABLE_ROWS = 500
+LOGBOOK_TIMELINE_ROWS = 200
+
+
+def logbook_write_form(title: str, *, w: int, description: str) -> dict:
+    """Write an entry: When, Until, Text, Who, Save (no dialog)."""
+    return form(
+        title, w=w, description=description, query="SELECT id FROM logbook WHERE id IS NULL",
+        initial={**form_request("SELECT id FROM logbook WHERE id IS NULL", "return {};", LOGBOOK_PREFILL),
+                 "confirm": False},
+        update={**form_request(LOGBOOK_WRITE_SQL, LOGBOOK_WRITE_PAYLOAD, LOGBOOK_SAVED), "confirm": False},
+        on_change=LOGBOOK_ON_CHANGE,
+        update_enabled="manual",
+        modal={"title": "", "body": ""},
+        elements=[
+            form_element("when", "When", "string", "Like 2030-03-10 14:00, Central European time; "
+                         "seconds allowed. Empty: now.", value=""),
+            form_element("until", "Until", "string", "Optional: the end, for a period. Like "
+                         "2030-03-10 16:30, Central European time.", value=""),
+            # isEscaping false: else the plugin stores a line break as a
+            # backslash and an n (migration.ts of Business Forms 6.3.6).
+            form_element("text", "Text", "textarea", f"What happened: 1 to {LOGBOOK_TEXT_MAX} "
+                         "characters, several lines allowed.", value="", rows=5, isEscaping=False),
+            form_element("who", "Who", "string", f"Your name or initials, at most {LOGBOOK_WHO_MAX} "
+                         "characters; nothing checks it.", value=""),
+        ])
+
+
+def logbook_strike_form(title: str, *, w: int, description: str) -> dict:
+    """Cross out an entry that stands, after a dialog."""
+    return form(
+        title, w=w, description=description,
+        query=sql(f"""
+            SELECT id, '#' || id || ', ' || {local_time("t")} || ', ' || left(text, 60) AS label
+            FROM logbook
+            WHERE struck_at IS NULL
+            ORDER BY id DESC
+            LIMIT {LOGBOOK_CHOICES}
+        """),
+        initial={**form_request("SELECT id FROM logbook WHERE id IS NULL", "return {};", ""), "confirm": False},
+        update=form_request(LOGBOOK_STRIKE_SQL, LOGBOOK_STRIKE_PAYLOAD, after_save_code(
+            "Logbook", "Crossed out. The entry stays in the database.",
+            "Nothing crossed out: choose an entry that stands.")),
+        submit="Cross out",
+        modal={"title": "Cross out an entry",
+               "body": "The entry stays in the database, with the time it was crossed out, but "
+                       "leaves the plots and the logbook on dashboard Timeline."},
+        elements=[
+            form_element("entry", "Entry", "select", f"One of the newest {LOGBOOK_CHOICES} entries that "
+                         "are not crossed out: number, when, the start of the text. To find one, type "
+                         "# and its number and a comma, like #12,", value="",
+                         optionsSource="Query", options=[], allowCustomValue=False,
+                         queryOptions={"source": "A", "value": "id", "label": "label"}),
         ])
 
 
@@ -1144,6 +1475,25 @@ MODE_LINK = {
 }
 
 
+# Every point of every time series opens the form of the logbook with the
+# point's time, and some words about it: the title of the panel, the name of
+# the series and the value as the tooltip shows it (${__value.text}, with
+# its unit). Grafana puts each value into the address URI-encoded; the
+# title is encoded here. The page is in organisation Settings, so the link
+# loads it anew (interceptLinkClicks.ts of Grafana 13.3.2): for a visitor
+# who is not a member, Grafana's login page.
+LOGBOOK_LINK_TITLE = "Write in the logbook at this time"
+
+
+def logbook_link(title: str) -> dict:
+    return {
+        "title": LOGBOOK_LINK_TITLE,
+        "url": f"{LOGBOOK_URL}&var-at=${{__value.time}}&var-about={quote(title + ', ', safe='')}"
+               "${__field.displayName}%20%3D%20${__value.text}",
+        "targetBlank": False,
+    }
+
+
 def clicked_file(at: str) -> str:
     """SQL: the file of a point of a plot with one line per mode. `at` is SQL
     for a text that holds the time of the point, in milliseconds since 1970.
@@ -1241,19 +1591,23 @@ class Dashboard:
 
     def __init__(self, key: str, *, time_from: str, refresh: str, variables: list[dict]):
         self.key = key
-        self.uid, self.title = {**DASHBOARDS, **SETTINGS_PAGE}[key]
+        self.uid, self.title = {**DASHBOARDS, **SETTINGS_PAGES}[key]
         self.time_from = time_from
         self.refresh = refresh
         self.variables = variables
         self.panels: list[dict] = []
         self.annotations: list[dict] = []
+        self._marked: dict[str, tuple[str, ...]] = {}
         self._y = 0
 
-    def annotate(self, name: str, query: str, color: str) -> None:
-        """Marks on every time axis: rows (time, text), or (time, "timeEnd",
-        text) for a region from time to timeEnd."""
+    def annotate(self, name: str, query: str, color: str, panels: tuple[str, ...] = ()) -> None:
+        """Marks on every time axis, or only on the panels with the titles
+        `panels`: rows (time, text), or (time, "timeEnd", text) for a region
+        from time to timeEnd."""
         self.annotations.append({"name": name, "datasource": DATASOURCE, "enable": True, "hide": False,
                                  "iconColor": color, "target": target(query, "table")})
+        if panels:
+            self._marked[name] = panels
 
     def row(self, height: int, *panels: dict) -> None:
         total = sum(p["w"] for p in panels)
@@ -1271,10 +1625,22 @@ class Dashboard:
             x += w
         self._y += height
 
+    def _only_on_panels(self, mark: dict) -> dict:
+        """The marks `mark`, limited to the panels annotate() was given, by
+        their ids: filter of the dashboard schema (AnnotationPanelFilter in
+        packages/grafana-schema, 13.3.2). Grafana hands each panel its id
+        (createPanelDataProvider.ts) and draws there only the marks whose
+        filter names it (filterAnnotations of @grafana/scenes 9.1.1)."""
+        if mark["name"] not in self._marked:
+            return mark
+        ids = {p["title"]: p["id"] for p in self.panels}
+        return {**mark, "filter": {"exclude": False, "ids": [ids[title] for title in self._marked[mark["name"]]]}}
+
     def json(self) -> dict:
-        # From the page of the forms back into the main organisation, without
-        # its time range (the dashboards have their own) and variables (it has none).
-        back = self.key in SETTINGS_PAGE
+        # From a page of organisation Settings back into the main organisation,
+        # without its time range (the dashboards have their own) and variables
+        # (it has none).
+        back = self.key in SETTINGS_PAGES
         links = [
             {"type": "link", "title": title.split(" - ")[-1] + (" (wall)" if key in WALL_DISPLAYS else ""),
              "url": f"/d/{uid}" + (f"?orgId={MAIN_ORG_ID}" if back else ""),
@@ -1283,6 +1649,20 @@ class Dashboard:
             for key in [*WALL_DISPLAYS, *(key for key in DASHBOARDS if key not in WALL_DISPLAYS)]
             for uid, title in [DASHBOARDS[key]] if uid != self.uid
         ]
+        # Then the pages of organisation Settings: the logbook from every
+        # dashboard, and from either page the other.
+        links += [
+            {"type": "link", "title": title.split(" - ")[-1],
+             "url": f"/d/{uid}?orgId={SETTINGS_ORG_ID}",
+             "icon": "dashboard", "tooltip": title, "tags": [], "asDropdown": False,
+             "targetBlank": False, "includeVars": False, "keepTime": False}
+            for key, (uid, title) in SETTINGS_PAGES.items() if uid != self.uid and (back or key == "logbook")
+        ]
+        # The pages of organisation Settings show no time: no time picker
+        # (timepicker.hidden, hideTimeControls in transformSaveModelToScene.ts
+        # of Grafana 13.3.2).
+        timepicker = {"hidden": True} if back else {
+            "quick_ranges": [{"display": display, "from": start, "to": end} for display, start, end in QUICK_RANGES]}
         return {
             "uid": self.uid,
             "title": self.title,
@@ -1293,17 +1673,17 @@ class Dashboard:
             "timezone": DISPLAY_TIMEZONE,
             "graphTooltip": 1,  # shared crosshair
             "time": {"from": self.time_from, "to": "now"},
-            "timepicker": {"quick_ranges": [{"display": display, "from": start, "to": end}
-                                            for display, start, end in QUICK_RANGES]},
+            "timepicker": timepicker,
             "refresh": self.refresh,
             "links": links,
             "templating": {"list": self.variables},
-            "annotations": {"list": self.annotations},
+            "annotations": {"list": [self._only_on_panels(a) for a in self.annotations]},
             "panels": self.panels,
         }
 
 
-GAP_MARKS = 500
+# Most marks of one kind (gaps, kicks) a dashboard asks for: the newest.
+MARKS = 500
 
 
 def annotate_gaps(d: Dashboard) -> None:
@@ -1311,8 +1691,8 @@ def annotate_gaps(d: Dashboard) -> None:
     # end of one file to the start of the next of its run, when that is longer
     # than GAP_TOLERANCE_S (view file_timeline, where such a gap starts a new
     # segment). The plots have no points there; the region says why. At most
-    # GAP_MARKS, the newest: a long time range of short files with gaps
-    # between them would otherwise send thousands.
+    # MARKS, the newest: a long time range of short files with gaps between
+    # them would otherwise send thousands.
     d.annotate("Gaps", color=VERDICT_COLORS["unknown"], query=f"""
         SELECT
             t_start - gap_before_s * interval '1 second' AS "time",
@@ -1328,7 +1708,46 @@ def annotate_gaps(d: Dashboard) -> None:
           AND t_start >= $__timeFrom()::timestamptz
           AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz
         ORDER BY 1 DESC
-        LIMIT {GAP_MARKS}
+        LIMIT {MARKS}
+    """)
+
+
+# The marks of the logbook: a colour that no mode, band, verdict, gap or kick
+# has. Pink, the seventh of the cycle the modes take their hues from, is
+# near the bands' magenta, grey (the eighth) is the gaps', and olive (the
+# ninth) near the yellow of a warning: so the tenth, cyan.
+LOGBOOK_COLOR = "#17becf"
+# Most entries a dashboard asks for: those that end latest, so that a
+# period that runs over the whole time range is the last to be left out.
+LOGBOOK_MARKS = 200
+
+
+def html_text(column: str) -> str:
+    """SQL: a text column as HTML that shows it as typed: &, < and > as
+    entities, a line break as <br>."""
+    return (f"replace(replace(replace(replace({column}, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), "
+            "chr(10), '<br>')")
+
+
+def annotate_logbook(d: Dashboard) -> None:
+    # The entries of the logbook that stand and touch the time range: a line
+    # at a moment, a region over a period. Grafana shows the text of a mark
+    # as HTML, after removing what could run (AnnotationTooltipBody.tsx of
+    # Grafana 13.3.2), so the text is escaped and shows as typed. Through the
+    # read-only data source, like every mark.
+    d.annotate("Logbook", color=LOGBOOK_COLOR, query=f"""
+        SELECT
+            t AS "time",
+            t_end AS "timeEnd",
+            {html_text("text")}
+              || CASE WHEN who = '' THEN '' ELSE ' - ' || {html_text("who")} END
+              || ' (#' || id || ')' AS text
+        FROM logbook
+        WHERE struck_at IS NULL
+          AND t <= $__timeTo()::timestamptz
+          AND coalesce(t_end, t) >= $__timeFrom()::timestamptz
+        ORDER BY coalesce(t_end, t) DESC
+        LIMIT {LOGBOOK_MARKS}
     """)
 
 
@@ -1341,6 +1760,21 @@ def annotate_gaps(d: Dashboard) -> None:
 
 # A count of FLAC copies that went wrong.
 FAILED_COPIES = {"unit": "none", **from_one(VERDICT_COLORS["bad"])}
+# Sizes in px of the names and the values of the counts in the walls' strip,
+# a tile of two counts 3 units wide: about 105 px for each count, 94 px high.
+# Grafana sizes a name above its value to fit 15 % of the height and 0.7 of
+# the value (StackedWithNoChartLayout in BigValueLayout.tsx of grafana-ui,
+# 13.3.2): about 7 px in a strip 3 units high, too small to read across the
+# room. With text.titleSize the name has this size, but the value is then
+# sized as if the name took no room, and a count of one digit, sized by the
+# height, would be cut at the bottom; so text.valueSize fixes the value too,
+# to a size at which a count of five digits still fits the width. The
+# Worker's three values have about 85 px each: on the walls they have short
+# names, and the age whole minutes, so that '22 mins' and 'unknown' fit on
+# one line at the size of STRIP_WORKER ('22.0 mins' wrapped, 'unknown' was
+# cut at 22 px).
+STRIP_COUNTS = {"titleSize": 14, "valueSize": 32}
+STRIP_WORKER = {"titleSize": 14, "valueSize": 20}
 
 
 def worker_tile(*, w: int, wide_layout: bool = True) -> dict:
@@ -1362,6 +1796,7 @@ def worker_tile(*, w: int, wide_layout: bool = True) -> dict:
             "it (systemctl status poldq)."
         ),
         no_value="no heartbeat",
+        text=None if wide_layout else STRIP_WORKER,
         # Newest row wins if several workers ever wrote one. heartbeat.ok
         # becomes 1 or 0 because the tiles show numbers only; the mapping
         # below turns it back into a word.
@@ -1396,6 +1831,8 @@ def worker_tile(*, w: int, wide_layout: bool = True) -> dict:
                     "result": {"text": "unknown", "color": NEUTRAL, "index": 0},
                 }}],
             }),
+            *([] if wide_layout else [override("heartbeat age", {"displayName": "heartbeat", "decimals": 0}),
+                                      override("files pending", {"displayName": "pending"})]),
         ],
     )
 
@@ -1524,17 +1961,24 @@ def newest_data_tile(*, w: int, text_mode: str = "value_and_name",
     )
 
 
-def readout_timeline(*, w: int, legend: bool) -> dict:
+def readout_timeline(*, w: int, narrow: bool) -> dict:
     """The inferred state of the SQUID readout (view readout_state) over the
-    time range, as the worst state of each time bucket (READOUT_STATES)."""
+    time range, as the worst state of each time bucket (READOUT_STATES).
+    The bars carry no words, only colours: Grafana 13.3.2 cuts a word to the
+    width of its bar ('out o', 'out of l'; TimelineChart/timeline.ts), and
+    many bars are narrow. The legend names the colours, the tooltip the
+    state. Narrow (the strip of the walls): without a legend, which the
+    description replaces, and the tooltip names the state without
+    '(inferred)', which the title says."""
     numbers = "\n".join(f"                        WHEN '{state}' THEN {number}"
                         for number, (state, _text, _color) in enumerate(READOUT_STATES, 1))
     return state_timeline(
         "SQUID readout (inferred)",
         w=w,
-        legend=legend,
+        legend=not narrow,
+        show_value="never",
         buckets=READOUT_BUCKETS,
-        mappings=value_mappings({str(number): (text, color) for number, (_state, text, color)
+        mappings=value_mappings({str(number): (state if narrow else text, color) for number, (state, text, color)
                                  in enumerate(READOUT_STATES, 1)}),
         description=(
             "The state of the SQUID readout, INFERRED from the recorded signal: nothing "
@@ -1547,27 +1991,28 @@ def readout_timeline(*, w: int, legend: bool) -> dict:
             "cryostat's vibration; a readout that does not measure flux shows noise without "
             "it). Yellow, 'jump (inferred)': 1 to "
             f"{OUT_OF_LOCK_JUMPS - 1} jumps, each a flux jump or a reset of the flux-locked "
-            "loop; the step also makes the mode amplitudes of that chunk read high. Green, "
+            "loop; the step also makes the mode amplitudes of that chunk read high. "
+            f"{JUMP_BLIND} Green, "
             "'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the "
-            "chunk) or 'unknown' (processed before the readout was measured). The strip is "
+            "chunk, or a chunk in the zeros at the end of a file, if they last "
+            f"{OUT_OF_LOCK_FLAT_S:g} s or longer, an aborted acquisition) or 'unknown' "
+            "(processed before the readout was measured). The strip is "
             "cut into time buckets of about 1/300 of the time range, and each bucket shows "
             "the worst state of its chunks, so one bad chunk is never hidden; hover over a "
             "bar for its time. Where there is no bar, no chunk was stored (no file, or a "
-            "gap between files). A file that ends in zeros (an aborted acquisition) also "
-            "reads out of lock in its last chunk. When it is red: check "
+            "gap between files). When it is red: check "
             "the SQUID electronics and lock the SQUID again; the numbers behind the states "
             f"are in the 'Readout' panels of dashboard {DASHBOARDS['signal'][1]}. Out of "
             "lock in a file checked in the last "
-            f"{BAD_FILE_WINDOW_S // 3600} hours also fires the alert "
-            f"'{READOUT_ALERT_TITLE}'."
+            f"{BAD_FILE_WINDOW_S // 3600} hours, whose data ended in the last {in_words(NEW_DATA_S)}, "
+            f"also fires the alert '{READOUT_ALERT_TITLE}'."
         ),
         # The files are chosen first, by overlap with the time range and by
-        # run, and handed to the view as an array of paths. PostgreSQL pushes
-        # a condition on `path` into the view, because the view's window
-        # function is partitioned by path, but not one on t or run: the
-        # view would then read every chunk ever stored, and the band rows of
-        # each, on every refresh. Measured on PostgreSQL 17 with a year of
-        # chunks: 3.4 s with the filter on the view's output, 26 ms this way.
+        # run, and handed to the view as an array of paths, so that it reads
+        # only their chunks. When the view had a window function, a condition
+        # on t stayed outside it (3.4 s for a year of chunks, 26 ms this way);
+        # without it, on PostgreSQL 17 with a day among 120 days of chunks,
+        # both ways take about 22 ms, and the array stays as in the others.
         query=f"""
             SELECT
                 $__timeGroup(r.t, $__interval, NULL) AS "time",
@@ -1599,6 +2044,16 @@ def readout_timeline(*, w: int, legend: bool) -> dict:
 BAND_SERIES = ("lpad(to_char(b.f_lo, 'FM9990.00'), 7) || ' to '"
                " || to_char(b.f_hi, 'FM9990.00') || ' Hz'")
 PULSE_TUBE_SERIES = "pulse-tube lines"
+# The bands are one hue, magenta, from light to dark as their frequency
+# rises: an octave of the lower edge a shade, the integer part of the
+# lower edge as it begins the series name (0, 1, 2 or 3, 4 to 7, 8 and up;
+# the default edges give one band each). The bands are configurable, and
+# Grafana matches series by name only. Magenta is none of the modes' hues
+# nor a verdict's (in OKLab, each shade is 12 or more from all of them but
+# the palest, near the theme's text), and each stands out from a dark panel
+# by 3:1 or more. The pulse-tube lines are the text colour, dashed.
+BAND_SHADES = [("0", "#ffc3e4"), ("1", "#f4a4d1"), ("[23]", "#e779bb"), ("[4-7]", "#d153a2"),
+               (r"[89]|\d{2,}", "#b53989")]
 BAND_SQL = """
     SELECT
         $__timeGroup(x.t, $__interval, NULL) AS "time",
@@ -1628,6 +2083,13 @@ def band_sql(aggregate: str, name: str) -> str:
                            pulse_tube=PULSE_TUBE_SERIES)
 
 
+def band_colors() -> list[dict]:
+    """Overrides for a panel of band_sql(): BAND_SHADES and the pulse-tube lines."""
+    return [*({"matcher": {"id": "byRegexp", "options": rf"/^ *({edge})\.\d+ to /"},
+               "properties": [{"id": "color", "value": fixed(color)}]} for edge, color in BAND_SHADES),
+            override(PULSE_TUBE_SERIES, {"color": fixed(NEUTRAL), "custom.lineStyle": {"fill": "dash", "dash": [4, 4]}})]
+
+
 # =============================================================================
 # Dashboard 1: overview (the shifter page)
 # =============================================================================
@@ -1636,6 +2098,7 @@ def band_sql(aggregate: str, name: str) -> str:
 def overview() -> Dashboard:
     d = Dashboard("overview", time_from="now-24h", refresh="1m", variables=[var_run()])
     annotate_gaps(d)
+    annotate_logbook(d)
 
     d.row(
         4,
@@ -1850,7 +2313,7 @@ def overview() -> Dashboard:
     )
 
     # Under the file verdicts, on the same time axis.
-    d.row(4, readout_timeline(w=24, legend=True))
+    d.row(4, readout_timeline(w=24, narrow=False))
 
     d.row(
         10,
@@ -1926,15 +2389,21 @@ def overview() -> Dashboard:
                 ORDER BY f.t_start DESC, k.name
                 LIMIT 200
             """,
+            # A file's name whole in a panel of 14 units; the detail takes the rest.
             overrides=[
-                override("t_start", {"custom.width": 260}),
-                override("fs_hz", {"unit": "hertz"}),
-                override("quality", VERDICT_CELL),
+                override("t_start", {"custom.width": 215}),
+                override("name", {"custom.width": FILE_NAME_PX}),
+                override("fs_hz", {"unit": "hertz", "custom.width": 75}),
+                override("check_name", {"custom.width": 140}),
+                override("quality", {**VERDICT_CELL, "custom.width": 75}),
+                override("value", {"custom.width": 80}),
+                override("detail", {"custom.wrapText": True}),
             ],
         ),
         table(
             "Unreadable files",
             w=10,
+            no_value="none",
             description=(
                 "Files without a usable start time (view unreadable_files): the worker could "
                 "not read them, or their time base is unusable, for example because the DAQ "
@@ -2214,7 +2683,7 @@ def low_frequency_spectrum(*, w: int, file: FileChoice) -> dict:
         y_unit="sci",
         y_label="V/\u221aHz",
         log_x=False,
-        colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
+        colors={"this file": NEUTRAL, "run median": VERDICT_COLORS["unknown"]},
         description=(
             f"The low end of the spectrum of {file.words}{short}, at "
             "the resolution of one chunk (1/60 Hz by default): the springs of the "
@@ -2348,6 +2817,13 @@ def f0_markers_sql(file: FileChoice, line: str) -> str:
 """)
 
 
+# The stored Welch spectrum is a mean over log-spaced bands (metrics.reduce_spectrum).
+LINE_HEIGHT_WORDS = ("Each point is the mean of the Welch bins of its band (with the default settings a few "
+                     "near 50 Hz, tens near 1 kHz), so the height of a line in V/√Hz depends on the resolution "
+                     "and on that mean: it is neither the line's peak nor its amplitude. Read amplitudes on the "
+                     f"plots of the modes or on page {DASHBOARDS['mode'][1].split(' - ')[-1]}.")
+
+
 def linear_spectrum(file: FileChoice, line: str, *, w: int, colours_in: str, settings_in: str,
                     moves_in: str, use: str = "") -> dict:
     """The spectrum of `file`, with a line at the f0 of each mode. The words
@@ -2387,7 +2863,7 @@ def linear_spectrum(file: FileChoice, line: str, *, w: int, colours_in: str, set
             f"{settings_in}, or with a new levitation ('Begin a "
             "levitation' there). A smaller move, such as a mode leaving its search window, "
             f"shows in {moves_in}. A strong line without a marker is a mode that is not "
-            "tracked, or another line, such as one of a cooler. " + use + window_words()
+            f"tracked, or another line, such as one of a cooler. {LINE_HEIGHT_WORDS} " + use + window_words()
         ),
         query=linear_spectrum_sql(file, line) + "\n" + sql(f"""
             SELECT freq_hz, "median of the time range", "{line}"
@@ -2409,6 +2885,7 @@ def signal() -> Dashboard:
     d = Dashboard("signal", time_from="now-24h", refresh="5m",
                   variables=[var_run(), var_mode(), var_file(), var_clicked(), *var_window()])
     annotate_gaps(d)
+    annotate_logbook(d)
 
     d.row(
         7,
@@ -2465,8 +2942,11 @@ def signal() -> Dashboard:
             unit="volt",
             style="line",
             min_interval=MIN_BUCKET,
+            # The text colour, not a mode's, and min dashed, so that the two tell apart.
+            color=fixed(NEUTRAL),
+            overrides=[override("min", {"custom.lineStyle": DASHED})],
             description=(
-                "The lowest and the highest sample of each chunk; each point is the extreme "
+                "The lowest (dashed) and the highest sample of each chunk; each point is the extreme "
                 "of one time bucket. An output at the end of its range (railed) shows as min "
                 "or max standing at a fixed value. The line stops where a bucket has no data."
             ),
@@ -2547,9 +3027,9 @@ def signal() -> Dashboard:
             unit="sci",
             style="line",
             log_y=True,
-            color={"mode": "palette-classic"},
             axis_label="V^2",
             min_interval=MIN_BUCKET,
+            overrides=band_colors(),
             description=(
                 "The power of the signal in each low-frequency band (table band_power; the "
                 "bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where the springs "
@@ -2557,7 +3037,8 @@ def signal() -> Dashboard:
                 f"alone ('{PULSE_TUBE_SERIES}', chunks.pt_power_v2; only with "
                 "metrics.pulse_tube_hz), in V^2. Each point is the mean over one time bucket. "
                 "The pulse-tube lines and the tracked modes of the sample are left out of the "
-                "bands. With a working readout these bands and lines hold most of the "
+                "bands. A band's shade is the darker the higher its frequency; the pulse-tube "
+                "lines are dashed. With a working readout these bands and lines hold most of the "
                 "signal's variance; when they hold less than "
                 f"{100 * OUT_OF_LOCK_LF_SHARE:g} % of it, a chunk is {inferred}. Dashboard "
                 f"{DASHBOARDS['modes'][1]} shows the square root of the same numbers, in "
@@ -2610,13 +3091,17 @@ def signal() -> Dashboard:
                 ORDER BY r.t DESC
                 LIMIT 200
             """,
+            # A file's name and the state whole; run and reason share the rest,
+            # the reason on more lines where it needs them.
             overrides=[
-                override("t", {"custom.width": 260}),
-                override("state", colored_cell(value_mappings(
-                    {state: (text, color) for state, text, color in READOUT_STATES}))),
-                override("max_step_v", {"unit": "volt", "decimals": 3}),
-                override("flat_s", {"unit": "s", "decimals": 2}),
-                override("lf_share", {"unit": "percentunit", "decimals": 1}),
+                override("t", {"custom.width": 215}),
+                override("name", {"custom.width": FILE_NAME_PX}),
+                override("state", {**colored_cell(value_mappings(
+                    {state: (text, color) for state, text, color in READOUT_STATES})), "custom.width": 195}),
+                override("max_step_v", {**VOLTS, "custom.width": 110}),
+                override("flat_s", {"unit": "s", "custom.width": 90}),
+                override("lf_share", {"unit": "percentunit", "decimals": 1, "custom.width": 90}),
+                override("n_jumps", {"custom.width": 90}),
                 override("reason", {"custom.wrapText": True}),
             ],
         ),
@@ -2627,12 +3112,16 @@ def signal() -> Dashboard:
     # hertz apart and move by millihertz, so on a shared absolute axis each is a
     # flat line, and six repeated panels do not fit a screen. The median is
     # taken over the visible time range; the table on the right gives its
-    # value, so the absolute frequency is not lost.
+    # value, so the absolute frequency is not lost. The table is as wide as
+    # its four columns of at least 150 px each (COLUMN.DEFAULT_WIDTH of
+    # Grafana 13.3.2's TableNG) and as high as a header of 34 px and six
+    # rows of 36 px (TABLE.HEADER_HEIGHT, cellHeight "sm"), in a panel 50 px
+    # higher than its table (getContentStyle of PanelChrome.tsx).
     d.row(
-        7,
+        9,
         timeseries(
             "Mode frequency, deviation from median",
-            w=9,
+            w=7,
             unit="hertz",
             per_mode=True,
             style="line",
@@ -2673,7 +3162,7 @@ def signal() -> Dashboard:
         ),
         timeseries(
             "Mode SNR",
-            w=9,
+            w=7,
             unit="dB",
             per_mode=True,
             style="line",
@@ -2699,7 +3188,7 @@ def signal() -> Dashboard:
         ),
         table(
             "Mode summary",
-            w=6,
+            w=10,
             description=(
                 "Per tracked mode over the visible time range: median peak frequency (the zero "
                 "of the plot on the left), largest minus smallest peak frequency, and median SNR."
@@ -2707,9 +3196,9 @@ def signal() -> Dashboard:
             query="""
                 SELECT
                     m.mode,
-                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS median_hz,
-                    max(m.freq_hz) - min(m.freq_hz) AS spread_hz,
-                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS median_snr_db
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS "f median (Hz)",
+                    max(m.freq_hz) - min(m.freq_hz) AS "spread (Hz)",
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS "SNR median (dB)"
                 FROM modes m
                 JOIN files f USING (path)
                 WHERE $__timeFilter(m.t)
@@ -2719,10 +3208,11 @@ def signal() -> Dashboard:
                 ORDER BY m.mode
             """,
             overrides=[
-                # Fixed "Hz" with four decimals: the unit "hertz" would shorten 41.3125.
-                override("median_hz", {"unit": "suffix:Hz", "decimals": 4}),
-                override("spread_hz", {"unit": "hertz"}),
-                override("median_snr_db", {"unit": "dB", "decimals": 1}),
+                # The units are in the names; four decimals, as the unit
+                # "hertz" would shorten 41.3125 and write a spread in mHz.
+                override("f median (Hz)", {"unit": "none", "decimals": 4}),
+                override("spread (Hz)", {"unit": "none", "decimals": 4}),
+                override("SNR median (dB)", {"unit": "none", "decimals": 1}),
             ],
         ),
     )
@@ -2770,7 +3260,10 @@ def signal() -> Dashboard:
                 override("P median / mean", {"decimals": 2, "custom.width": 135}),
                 override("step isotropy", {"decimals": 2, "custom.width": 110}),
                 override("steps", {"custom.width": 60}),
+                # An empty cell is a dash; the words below are for an empty table.
+                {"matcher": {"id": "byType", "options": "number"}, "properties": [{"id": "noValue", "value": "-"}]},
             ],
+            no_value=f"No chosen mode has {Q_MIN_STEPS} steps in lock in the chunks counted (see the description)",
         ),
     )
 
@@ -2802,17 +3295,17 @@ def signal() -> Dashboard:
             x_label="frequency",
             y_unit="sci",
             y_label="V/\u221aHz",
-            colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
+            colors={"this file": NEUTRAL, "run median": VERDICT_COLORS["unknown"]},
             description=(
                 "The amplitude spectral density (the square root of the Welch PSD) of the file "
                 "chosen with the File variable, on log-log axes, from the lowest frequency stored to "
                 "the highest. Use it to see the whole spectrum at once: the noise floor, broad bumps, "
                 "and lines far below or above the modes. For the modes themselves use "
                 f"'Amplitude spectrum of {FILE_VARIABLE.name}' on the left: its frequency axis is "
-                "linear, and it marks the modes. 'run median' is the median, per frequency bin, over "
-                "the files of the same run and sample rate that start in the time range, and over the "
-                f"newest {MEDIAN_SPECTRUM_FILES} of them if there are more ('median of the time range' "
-                "on the left). " + window_words(log_x=True)
+                f"linear, and it marks the modes. {LINE_HEIGHT_WORDS} 'run median' is the median, per "
+                "frequency bin, over the files of the same run and sample rate that start in the time "
+                f"range, and over the newest {MEDIAN_SPECTRUM_FILES} of them if there are more ('median of "
+                "the time range' on the left). " + window_words(log_x=True)
             ),
             query=file_spectrum(FILE_VARIABLE) + ",\n" + frequency_window("sel", "freq_hz") + "\n" + sql(f"""
                 SELECT
@@ -2839,6 +3332,8 @@ def signal() -> Dashboard:
             log_y=True,
             per_mode=True,
             min_interval=MIN_BUCKET,
+            no_value=(f"No noise in the time range: no data, or no chosen mode has m/V (dashboard "
+                      f"{CALIBRATION_TITLE})"),
             description=(
                 "The detection noise near each mode, as a motion of the magnet (view "
                 "mode_temperature, noise_psd): how small a motion the readout can see. It is "
@@ -2858,6 +3353,7 @@ def signal() -> Dashboard:
                 WHERE $__timeFilter(m.t)
                   AND f.run IN (${run:sqlstring})
                   AND m.mode IN (${mode:sqlstring})
+                  AND m.noise_psd IS NOT NULL
                 GROUP BY 1, 2
                 ORDER BY 1, 2
             """,
@@ -2870,7 +3366,9 @@ def signal() -> Dashboard:
             w=24,
             unit="hertz",
             log_y=True,
-            color={"mode": "palette-classic"},
+            # Shades of the text colour, not the palette, whose hues are those
+            # of the modes: rank 1 in mode 1's blue would sit at mode 3's line.
+            color={"mode": "shades", "fixedColor": NEUTRAL},
             axis_label="frequency",
             description=(
                 "The strongest narrow lines the worker found in the mean spectrum of each "
@@ -2922,7 +3420,7 @@ def mode_settings_table(*, w: int, datasource: dict) -> dict:
         query=f"""
             SELECT
                 s.levitation,
-                {local_time("l.since")} AS since,
+                {levitation_since("l")} AS since,
                 s.name,
                 s.f0_hz,
                 s.half_width_hz,
@@ -2955,6 +3453,16 @@ def mode_settings_table(*, w: int, datasource: dict) -> dict:
             override("q", {"unit": "sci", "decimals": 2}),
         ],
     )
+    # Thirteen columns. Grafana gives each at least 150 px (computeColWidths
+    # in TableNG of 13.3.2), and a panel across the page at 1920 px is about
+    # 1500 px wide: so at least the width of the widest name, and a time
+    # wraps onto two lines instead of being cut. A narrower page scrolls.
+    panel["fieldConfig"]["defaults"]["custom"].update({"minWidth": 110, "wrapText": True})
+    return through(datasource, panel)
+
+
+def through(datasource: dict, panel: dict) -> dict:
+    """The panel, with its queries sent to `datasource`."""
     panel["datasource"] = datasource
     for query in panel["targets"]:
         query["datasource"] = datasource
@@ -3003,14 +3511,14 @@ def calibration_notes(*, w: int) -> dict:
 
 
 def settings() -> Dashboard:
-    """The page of the forms, in organisation Settings (see SETTINGS_ORG_ID)."""
+    """The page of the forms, in organisation Settings (see SETTINGS_ORG_ID).
+    The forms side by side, the table below, wide enough for all its columns."""
     d = Dashboard("settings", time_from="now-24h", refresh="", variables=[])
     d.row(
-        11,
-        mode_settings_table(w=12, datasource=SETTINGS_DATASOURCE),
+        10,
         mode_settings_form(
             "Edit mode settings",
-            w=7,
+            w=12,
             description=(
                 "Choose a mode, change its values and press Save. From then on the row is "
                 "yours: neither the worker nor its configuration changes it again. New files "
@@ -3024,7 +3532,7 @@ def settings() -> Dashboard:
         ),
         levitation_form(
             "Begin a levitation",
-            w=5,
+            w=12,
             description=(
                 "The frequencies of the modes change every time the magnet is cooled down. "
                 "Give the new levitation a name and the time it began; the worker then "
@@ -3038,6 +3546,102 @@ def settings() -> Dashboard:
             ),
         ),
     )
+    d.row(18, mode_settings_table(w=GRID_COLUMNS, datasource=SETTINGS_DATASOURCE))
+    return d
+
+
+# Who may write in the logbook and who reads it, for the descriptions.
+LOGBOOK_WHO_WRITES = (
+    f"Writing needs page {LOGBOOK_TITLE}, in Grafana's organisation {SETTINGS_ORG_NAME}: it opens "
+    "without a login from a network this machine trusts (a VPN, for example) and, if it trusts "
+    f"itself, from this machine, and after a login with an account that is a member of {SETTINGS_ORG_NAME}."
+)
+LOGBOOK_NOT_CHECKED = (
+    "'who' is what the writer typed, and 'entered as' the Grafana login the browser sent "
+    f"('{TRUSTED_LOGIN}' from a trusted network without a login); neither is checked. Nor is a "
+    "crossing out: whoever can write here can also, through Grafana's API, cross out any entry, "
+    "change when it was crossed out or undo that, and nothing records who did; the daily backup "
+    "of the database keeps the earlier state."
+)
+LOGBOOK_KEPT = (
+    "Entries are never deleted: one crossed out stays in the database, with the time it was "
+    "crossed out. Everyone who can open the dashboards reads them, as marks on the plots and on "
+    "dashboard Timeline."
+)
+
+
+def logbook() -> Dashboard:
+    """The page of the logbook, in organisation Settings: write an entry, cross
+    one out, all entries. The form reads what a link from a point gives
+    (logbook_link()) from the address, as data. No variable holds it: Grafana
+    keeps the variables of a page it has shown and writes them back into the
+    address when the page is opened again by a link without them (from its
+    list of dashboards, say), and the form would be filled from that old
+    point. Grafana leaves var-at and var-about in the address without them."""
+    d = Dashboard("logbook", time_from="now-24h", refresh="", variables=[])
+    d.row(
+        11,
+        logbook_write_form(
+            "Write in the logbook",
+            w=14,
+            description=(
+                "An entry: when it happened (empty: now), until when for a period, what happened, "
+                "and who you are. Save stores it at once; it then shows as a mark on every plot "
+                "of the dashboards, a line, or a band for a period (a plot marks at most "
+                f"{LOGBOOK_MARKS} entries, those of its time range that end latest). To write about "
+                f"a point of a plot, click the point and follow '{LOGBOOK_LINK_TITLE}': When and the start "
+                "of the text are filled in, and after Save the browser goes back to the plot. "
+                f"{LOGBOOK_WHO_WRITES} {LOGBOOK_NOT_CHECKED} {LOGBOOK_KEPT}"
+            ),
+        ),
+        logbook_strike_form(
+            "Cross out an entry",
+            w=10,
+            description=(
+                "An entry written by mistake is crossed out, not deleted: it stays in the "
+                "database and in the table below, with the time it was crossed out, and leaves "
+                "the plots and the logbook on dashboard Timeline. To correct one, cross it out "
+                f"and write it again. The list holds the newest {LOGBOOK_CHOICES} that stand; an "
+                f"older one can be crossed out only in the database. {LOGBOOK_WHO_WRITES} {LOGBOOK_NOT_CHECKED}"
+            ),
+        ),
+    )
+    # The table fills the rest of a page of 1200 px, and the text has the
+    # room the other columns leave, at least 400 px.
+    d.row(
+        17,
+        through(SETTINGS_DATASOURCE, table(
+            "Entries",
+            w=GRID_COLUMNS,
+            no_value="-",
+            wrap=True,
+            overrides=[override("number", {"custom.width": 80}),
+                       *(override(name, {"custom.width": 120}) for name in ("who", "entered as")),
+                       *(override(name, {"custom.width": 160})
+                         for name in ("when", "until", "written at", "crossed out at")),
+                       override("text", {"custom.minWidth": 400})],
+            description=(
+                f"Every entry of the logbook (table logbook), the newest {LOGBOOK_TABLE_ROWS}, the "
+                "latest 'when' first; crossed out ones too. Times in Central European time. "
+                "'written at': when it was saved. "
+                f"{LOGBOOK_NOT_CHECKED} {LOGBOOK_KEPT} Not affected by a time range."
+            ),
+            query=f"""
+                SELECT
+                    id AS number,
+                    {local_time("t")} AS "when",
+                    {local_time("t_end")} AS "until",
+                    text,
+                    who,
+                    entered_as AS "entered as",
+                    {local_time("created_at")} AS "written at",
+                    {local_time("struck_at")} AS "crossed out at"
+                FROM logbook
+                ORDER BY t DESC, id DESC
+                LIMIT {LOGBOOK_TABLE_ROWS}
+            """,
+        )),
+    )
     return d
 
 
@@ -3049,6 +3653,7 @@ def settings() -> Dashboard:
 def timeline() -> Dashboard:
     d = Dashboard("timeline", time_from="now-30d", refresh="5m", variables=[var_run()])
     annotate_gaps(d)
+    annotate_logbook(d)
 
     d.row(
         8,
@@ -3081,21 +3686,21 @@ def timeline() -> Dashboard:
             w=8,
             x="flag",
             description=(
-                "Number of files carrying each run-relative flag of view file_timeline. "
-                "DUR!= and FS!=: the length or the sample rate is not the most common one "
-                "among the files of the run. RMS_OUTLIER and ADC_STEP: the RMS or the ADC "
-                "step is far from the median of the run's files that are not bad. OVERLAP: "
-                f"the file starts more than {OVERLAP_TOLERANCE_S:g} s before the previous one "
-                "ended. 'No data' means no file in the time range is flagged."
+                "Number of files carrying each run-relative flag of view file_timeline, in plain "
+                "words with its code in brackets, as the other panels show it. DUR!= and FS!=: the "
+                "length or the sample rate is not the most common one among the files of the run. "
+                "RMS_OUTLIER and ADC_STEP: the RMS or the ADC step is far from the median of the run's "
+                f"files that are not bad. OVERLAP: the file starts more than {OVERLAP_TOLERANCE_S:g} s "
+                "before the previous one ended. 'No data' means no file in the time range is flagged."
             ),
-            query="""
+            query=f"""
                 SELECT
-                    u.flag,
+                    {FLAG_CASE} AS flag,
                     count(*) AS files
                 FROM file_timeline t
                 CROSS JOIN LATERAL unnest(t.flags) AS u (flag)
                 WHERE $__timeFilter(t.t_start)
-                  AND t.run IN (${run:sqlstring})
+                  AND t.run IN (${{run:sqlstring}})
                 GROUP BY u.flag
                 ORDER BY u.flag
             """,
@@ -3182,6 +3787,40 @@ def timeline() -> Dashboard:
             ],
         ),
     )
+
+    d.row(
+        8,
+        table(
+            "Logbook",
+            w=24,
+            no_value="-",
+            wrap=True,
+            description=(
+                "The entries of the logbook (table logbook) that touch the time range and are not "
+                f"crossed out, the latest 'when' first, at most {LOGBOOK_TIMELINE_ROWS}; times in "
+                "Central European time, 'until' for a period. They are the marks on the plots too "
+                f"(switch 'Logbook', at the top), at most {LOGBOOK_MARKS} on a plot, those that end "
+                "latest. To write one, click a point of a plot and follow "
+                f"'{LOGBOOK_LINK_TITLE}', or open page {LOGBOOK_TITLE} (link at the top). "
+                f"{LOGBOOK_WHO_WRITES} 'who' is what the writer typed; nothing checks it. "
+                "For all runs."
+            ),
+            query=f"""
+                SELECT
+                    {local_time("t")} AS "when",
+                    {local_time("t_end")} AS "until",
+                    text,
+                    who,
+                    id AS number
+                FROM logbook
+                WHERE struck_at IS NULL
+                  AND t <= $__timeTo()::timestamptz
+                  AND coalesce(t_end, t) >= $__timeFrom()::timestamptz
+                ORDER BY t DESC
+                LIMIT {LOGBOOK_TIMELINE_ROWS}
+            """,
+        ),
+    )
     return d
 
 
@@ -3207,6 +3846,7 @@ COMPRESSION_SQL = """
 def storage() -> Dashboard:
     d = Dashboard("storage", time_from="now-30d", refresh="5m", variables=[var_run()])
     annotate_gaps(d)
+    annotate_logbook(d)
 
     d.row(
         5,
@@ -3354,9 +3994,13 @@ def storage() -> Dashboard:
                 ORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC
                 LIMIT 200
             """,
+            # 'none' for an empty table; an empty cell keeps its dash.
+            no_value="none",
             overrides=[
                 override("t_start", {"custom.width": 260}),
-                override("fs_hz", {"unit": "hertz"}),
+                override("fs_hz", {"unit": "hertz", "noValue": "-"}),
+                override("verified", {"noValue": "-"}),
+                override("reason", {"noValue": "-"}),
                 override("size_bytes", {"unit": "decbytes"}),
             ],
         ),
@@ -3396,14 +4040,32 @@ MODE_WHERE = """
 # Below: what both wall displays show, dashboard modes and, for a run whose
 # calibration is not known yet, dashboard precalibration.
 
+# The plots on which a kick is read: they hold its energy.
+AMPLITUDE_TITLE = "Mode amplitude (rms of the line, volts)"
+TEMPERATURE_TITLE = "Mode temperature (equipartition, kelvin)"
+# The colour of a kick: a light mark on the dark panels that no mode has.
+# Grafana takes a name of its palette, "#rrggbb" or "rgb(a)(...)"
+# (getColorByName in createVisualizationColors.ts of grafana-data, 13.3.2).
+KICK_COLOR = "rgba(255, 255, 255, 0.6)"
+# What the plots with kicks say of them.
+KICK_WORDS = (
+    "White marks are kicks (switch 'Kicks', at the top; the newest "
+    f"{MARKS} in the time range, on the plots of the modes' amplitude and temperature): one minute in "
+    f"which the force on a mode did {KICK_RATIO} times its usual work (the median over the time range "
+    f"/ ln 2); the mark names every mode at {KICK_ALSO} times or more in that minute, with its factor. "
+    "Several modes at once mean a knock on the cryostat, one mode alone that something drove it; the "
+    "modes keep the energy for hours afterwards."
+)
 
-def annotate_kicks(d: Dashboard) -> None:
+
+def annotate_kicks(d: Dashboard, panels: tuple[str, ...]) -> None:
     # Kicks: minutes in which the force on a mode did KICK_RATIO times its
     # usual work, the median over the time range / ln 2 (the work of a random
     # force is spread like an exponential distribution). The mark names every
     # mode at KICK_ALSO times or more in that minute, with its factor. Several
-    # modes at once are a knock on the cryostat; one alone was driven.
-    d.annotate("Kicks", color="orange", query=f"""
+    # modes at once are a knock on the cryostat; one alone was driven. Only
+    # on `panels`: a busy day has hundreds, which would cover every plot.
+    d.annotate("Kicks", color=KICK_COLOR, panels=panels, query=f"""
         WITH x AS (
             SELECT m.t, {MODE_FREQUENCY} AS mode, m.drive_v2_per_s AS drive,
                    m.step_noise_v2_per_s AS noise, s.f0_hz, f.levitation, m.mode AS name
@@ -3432,7 +4094,7 @@ def annotate_kicks(d: Dashboard) -> None:
         GROUP BY t
         HAVING max(times) > {KICK_RATIO}
         ORDER BY t DESC
-        LIMIT 100
+        LIMIT {MARKS}
     """)
 
 
@@ -3471,6 +4133,7 @@ def calibration_tile(*, w: int) -> dict:
         "Calibration",
         w=w,
         wide_layout=False,
+        text=STRIP_COUNTS,
         no_value="no file in range",
         description=(
             "The modes of the levitation of the newest file that starts in the time "
@@ -3596,11 +4259,16 @@ def lines_tile(*, w: int) -> dict:
 # Grafana's own list of alert rules: it reads their states from Grafana, so it
 # has no query. Read in public/app/plugins/panel/alertlist of Grafana 13.3.2:
 # with nothing to list it says "No alerts matching filters". A rule takes about
-# 70 px (name, state and since when, number of instances) and a tile 3 units
-# high has 56 px (PanelChrome.tsx), so it shows the name and state of the first
-# rule. The list is fetched again whenever the time range is refreshed, every
-# minute here (DashboardModelCompatibilityWrapper.ts). Role Viewer, the role
-# of a viewer without login, may read it (alert.rules:read in roles.go of
+# 75 px: its name, its state and since when, and a line with the number of its
+# instances. No option leaves that line out: in group mode "default"
+# AlertInstances.tsx draws it whatever showInstances says (which only opens
+# the table of instances below it), and group mode "custom" leaves it out but
+# always opens that table. A tile 4 units high has about 94 px for the list
+# (3 units had 56 px; PanelChrome.tsx), so it shows the first rule and below
+# it the name of the second; the list scrolls. The list is fetched again
+# whenever the time range is refreshed, every minute here
+# (DashboardModelCompatibilityWrapper.ts). Role Viewer, the role of a viewer
+# without login, may read it (alert.rules:read in roles.go of
 # pkg/services/ngalert/accesscontrol).
 # Grafana lists a rule by the state of the rule, which an instance in state
 # Error or NoData leaves "inactive" (ComputeRuleState in api_prometheus.go);
@@ -3625,7 +4293,8 @@ def alerts_panel(*, w: int) -> dict:
             "has been in it. Where a contact point is set up, Grafana also sends their alert messages "
             "to it. 'No alerts matching "
             "filters' (Grafana's words) means that none of them fires or is pending. The tile "
-            "has room for one rule, the first by name: all of them, with their texts, are in "
+            "shows the first rule by name and below it the name of the second; turn the mouse "
+            "wheel over the tile for the others. All of them, with their texts, are in "
             "Grafana's menu under Alerting, Alert rules. A rule whose query fails is listed "
             "only if it fires: the rule on the worker fires then, the others keep their last "
             "state."
@@ -3650,7 +4319,7 @@ def alerts_panel(*, w: int) -> dict:
 
 def mode_amplitude(*, w: int) -> dict:
     return timeseries(
-        "Mode amplitude (rms of the line, volts)",
+        AMPLITUDE_TITLE,
         w=w,
         unit="volt",
         style="line",
@@ -3669,7 +4338,7 @@ def mode_amplitude(*, w: int) -> dict:
             "of its chunk read high. If one mode falls to the noise level, its line may "
             f"have left the search window: compare 'Detected lines' on dashboard {DASHBOARDS['signal'][1]} "
             f"with 'Mode settings' on dashboard {DASHBOARDS['calibration'][1]}. The tile 'Mode lines' "
-            "says when most lines have moved."
+            f"says when most lines have moved. {KICK_WORDS}"
         ),
         # The filter of MODE_WHERE, written out: this query stands further
         # left than those it is made for, and the generated JSON keeps its
@@ -3698,8 +4367,8 @@ def mass_spring_bands(*, w: int) -> dict:
         unit="volt",
         style="line",
         log_y=True,
-        color={"mode": "palette-classic"},
         min_interval=MIN_BUCKET,
+        overrides=band_colors(),
         description=(
             "How strongly the springs of the vibration isolation move, as the SQUID "
             "signal shows it: for each low-frequency band, the rms of the signal in that "
@@ -3709,7 +4378,8 @@ def mass_spring_bands(*, w: int) -> dict:
             "The lines of a pulse-tube cooler and the tracked modes of the sample are "
             f"left out of the bands; '{PULSE_TUBE_SERIES}' is the rms of the cooler's "
             "lines alone, shown only when the worker measures them "
-            "(metrics.pulse_tube_hz). Log scale: one decade is a factor 10 in "
+            "(metrics.pulse_tube_hz), dashed. A band's shade is the darker the higher its "
+            "frequency. Log scale: one decade is a factor 10 in "
             "amplitude. A band that rises means more shaking in its frequency range, "
             "for example from the cooler, pumps or other machines, or people nearby; "
             "compare with the mode amplitudes above. If every band drops far at once, the "
@@ -3721,16 +4391,19 @@ def mass_spring_bands(*, w: int) -> dict:
 
 def modes() -> Dashboard:
     d = Dashboard("modes", time_from="now-24h", refresh="1m", variables=[var_run(), var_mode()])
-    annotate_kicks(d)
+    annotate_kicks(d, (TEMPERATURE_TITLE, AMPLITUDE_TITLE))
     annotate_gaps(d)
+    annotate_logbook(d)
 
     # The wall display: a monitor of 1920 x 1200 shows this dashboard in
     # kiosk mode to people a few metres away, without scrolling. The rows
-    # add up to 29 grid units of 38 px (3 + 10 + 8 + 8): what the screen holds
+    # add up to 29 grid units of 38 px (4 + 9 + 8 + 8): what the screen holds
     # under Grafana's row of controls, of which the NixOS module's wall
     # display keeps the time picker and the variables, side by side (a 30th
-    # unit pushes the bottom out of view). The table at the bottom has room
-    # for a header and six modes (rows of 36 px).
+    # unit pushes the bottom out of view). The strip is 4 units high, so
+    # that its names can be read across the room and the list of alerts
+    # shows a second rule; the wide plot below it gives up the unit. The
+    # table at the bottom has room for a header and six modes (rows of 36 px).
     #
     # Temperature first: it is what the page is for.
 
@@ -3743,15 +4416,16 @@ def modes() -> Dashboard:
     # too narrow for Grafana's link text beside a rule's name (it hides it
     # below 320 px), which leaves the name the most room.
     d.row(
-        3,
+        4,
         runs_shown_tile(w=3),
-        readout_timeline(w=4, legend=False),
+        readout_timeline(w=4, narrow=True),
         newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=4, wide_layout=False),
         stat(
             "FLAC copies",
             w=3,
             wide_layout=False,
+            text=STRIP_COUNTS,
             description=(
                 "The FLAC copies of the files whose data starts in the time range. "
                 "'verified': files whose copy was read back from the disk and was equal to "
@@ -3787,15 +4461,17 @@ def modes() -> Dashboard:
         alerts_panel(w=4),
     )
     d.row(
-        10,
+        9,
         timeseries(
-            "Mode temperature (equipartition, kelvin)",
+            TEMPERATURE_TITLE,
             w=24,
             unit="kelvin",
             style="line",
             log_y=True,
             per_mode=True,
             min_interval=MIN_BUCKET,
+            no_value=(f"No temperature in the time range: no data, or no chosen mode has m/V and mass "
+                      f"(dashboard {CALIBRATION_TITLE})"),
             description=(
                 "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean "
                 "energy of the mode in units of k_B, from the line power P (V^2, as in the "
@@ -3807,11 +4483,7 @@ def modes() -> Dashboard:
                 "single point scatters by about 100 %; the level over many hours is the "
                 "temperature. A mode far hotter than its surroundings is driven by "
                 "something else, usually vibration: 'Force noise' shows how hard, within "
-                "minutes. Orange marks are kicks: one minute in which the force on a mode did "
-                f"{KICK_RATIO} times its usual work (the median over the time range / ln 2); the "
-                f"mark names every mode at {KICK_ALSO} times or more in that minute, with its "
-                "factor. Several modes at once mean a knock on the cryostat, one mode alone "
-                "that something drove it; the modes keep the energy for hours afterwards."
+                f"minutes. {KICK_WORDS}"
             ),
             query=f"""
                 SELECT
@@ -3821,6 +4493,7 @@ def modes() -> Dashboard:
                 FROM mode_temperature m
                 JOIN files f USING (path)
                 JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
+                  AND m.t_k IS NOT NULL
                 GROUP BY 1, 2
                 ORDER BY 1, 2
             """,
@@ -3837,6 +4510,8 @@ def modes() -> Dashboard:
             log_y=True,
             per_mode=True,
             min_interval=FORCE_BUCKET,
+            no_value=(f"No force noise in the time range: no data, no line {LINE_SNR_DB:g} dB above the noise, "
+                      f"or no chosen mode has m/V and mass (dashboard {CALIBRATION_TITLE})"),
             description=(
                 "The random force on each mode, from how far its motion (amplitude and phase) "
                 "moves from one minute to the next (view mode_temperature). Unlike the "
@@ -3865,6 +4540,7 @@ def modes() -> Dashboard:
                 FROM mode_temperature m
                 JOIN files f USING (path)
                 JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
+                  AND m.force_psd_step IS NOT NULL
                 GROUP BY 1, 2
                 ORDER BY 1, 2
             """,
@@ -3878,13 +4554,13 @@ def modes() -> Dashboard:
             w=16,
             description=(
                 "Per mode over the time range, in the order of the frequency settings; a mode "
-                "has one row per levitation. 'f': median measured frequency. 'rms (V)' and "
-                "'rms (pm)': the square root of the mean line power, and the motion it stands "
-                "for. 'T mean' and 'T median': the equipartition temperature over the chunks; "
+                "has one row per levitation, the newest levitation first. 'f': median measured "
+                "frequency. 'rms (V)' and 'rms (pm)': the square root of the mean line power, "
+                "and the motion it stands for. 'T mean' and 'T median': the equipartition temperature over the chunks; "
                 "the mean is the definition. For a mode at rest with a steady random force the "
                 "median is ln 2 = 0.69 of the mean; far below that, a few large excursions "
                 "make the mean (kicks). 'T force': the temperature that the force noise keeps "
-                "the mode at, S_F Q / (4 k_B M 2\u03c0f), empty without Q; for a mode that rings "
+                "the mode at, S_F Q / (4 k_B M 2\u03c0f), a dash without Q; for a mode that rings "
                 "down within some minutes it reads up to 10 % low. Near 'T mean', the mode is in "
                 "equilibrium with what drives it; 'T mean' far above it, the mode still holds "
                 "energy from a kick. 'Force': the force noise, as in 'Force noise on each "
@@ -3893,19 +4569,21 @@ def modes() -> Dashboard:
                 "readout can see. 'SNR': peak over the median PSD "
                 "of the search window; about 8 dB means no line. 'set by': 'auto' means that "
                 "the worker chose the strongest free line, which need not be a mode; drive it "
-                "to confirm, then save its frequency. Empty cells: no calibration. The "
+                "to confirm, then save its frequency. A dash: no calibration. The "
                 "frequencies and calibrations are in 'Mode settings' on dashboard "
                 f"{DASHBOARDS['calibration'][1]}."
             ),
             # The force noise is used twice: worked out once, in the subquery.
             query=f"""
-                SELECT mode, "f (Hz)", "rms (V)", "rms (pm)", "T mean (K)", "T median (K)",
+                SELECT mode, levitation, "f (Hz)", "rms (V)", "rms (pm)", "T mean (K)", "T median (K)",
                        force_psd * t_k_per_force_psd AS "T force (K)",
                        1e18 * sqrt(force_psd) AS "Force (aN/\u221aHz)",
                        "Detection (pm/\u221aHz)", "SNR (dB)", "set by"
                 FROM (
                     SELECT
                         {MODE_LABEL} AS mode,
+                        f.levitation,
+                        l.since,
                         m.mode AS name,
                         s.f0_hz,
                         percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS "f (Hz)",
@@ -3922,24 +4600,27 @@ def modes() -> Dashboard:
                         s.source AS "set by"
                     FROM mode_temperature m
                     JOIN files f USING (path)
+                    JOIN levitations l ON l.name = f.levitation
                     JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode{MODE_WHERE}
-                    GROUP BY f.levitation, m.mode, s.f0_hz, s.source
+                    GROUP BY f.levitation, l.since, m.mode, s.f0_hz, s.source
                 ) per_mode
-                ORDER BY f0_hz NULLS LAST, name
+                ORDER BY since DESC, f0_hz NULLS LAST, name
             """,
             # Widths that fit each column name on one line in the panel's
-            # 1240 px; the mode's name takes the rest.
+            # 1240 px, a few pixels to spare; the mode's name takes the rest.
             overrides=[
-                override("f (Hz)", {"decimals": 4, "custom.width": 95}),
-                override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 95}),
+                override("levitation", {"custom.width": 90}),
+                override("f (Hz)", {"decimals": 4, "custom.width": 80}),
+                override("rms (V)", {**VOLTS, "custom.width": 80}),
                 # Plain numbers: the unit "short" writes 3700 as "3.7 K", in a column of
                 # kelvin. Without "decimals" Grafana shows about three digits of any size.
-                *(override(name, {"unit": "none", "custom.width": width})
-                  for name, width in (("rms (pm)", 95), ("T mean (K)", 100), ("T median (K)", 115),
-                                      ("T force (K)", 105), ("Force (aN/\u221aHz)", 135),
-                                      ("Detection (pm/\u221aHz)", 165))),
-                override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
-                override("set by", {"custom.width": 75}),
+                # They need the calibration: a dash says that it is missing.
+                *(override(name, {"unit": "none", "noValue": "-", "custom.width": width})
+                  for name, width in (("rms (pm)", 80), ("T mean (K)", 92), ("T median (K)", 108),
+                                      ("T force (K)", 98), ("Force (aN/\u221aHz)", 125),
+                                      ("Detection (pm/\u221aHz)", 155))),
+                override("SNR (dB)", {"decimals": 1, "custom.width": 80}),
+                override("set by", {"custom.width": 70}),
             ],
         ),
     )
@@ -4137,19 +4818,20 @@ def precalibration() -> Dashboard:
     d = Dashboard("precalibration", time_from="now-24h", refresh="1m",
                   variables=[var_run(), var_mode(), *var_window()])
 
-    annotate_kicks(d)
+    annotate_kicks(d, (AMPLITUDE_TITLE,))
     annotate_gaps(d)
+    annotate_logbook(d)
 
     # The second wall display, for a run whose calibration is not known yet:
     # everything on it is in volts and hertz, from what the worker stores
     # anyway, so that no panel stands empty. The frame is that of modes():
-    # 3 + 10 + 8 + 8 = 29 grid units, the most the screen holds.
+    # 4 + 9 + 8 + 8 = 29 grid units, the most the screen holds.
 
     # The strip of modes(), with the calibration where the FLAC copies are.
     d.row(
-        3,
+        4,
         runs_shown_tile(w=3),
-        readout_timeline(w=4, legend=False),
+        readout_timeline(w=4, narrow=True),
         newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=4, wide_layout=False),
         calibration_tile(w=3),
@@ -4157,7 +4839,7 @@ def precalibration() -> Dashboard:
         alerts_panel(w=4),
     )
     d.row(
-        10,
+        9,
         mode_amplitude(w=12),
         linear_spectrum(
             NEWEST_FILE, "newest file",
@@ -4165,6 +4847,8 @@ def precalibration() -> Dashboard:
             colours_in="'Mode amplitude'",
             settings_in=FORMS_AT,
             moves_in="'Mode frequency, deviation from median' and in the table 'Modes in the newest hour'",
+            use=(f"For one mode at full resolution, click its line in 'Mode amplitude', then "
+                 f"'{MODE_LINK['title']}'. "),
         ),
     )
     d.row(
@@ -4185,7 +4869,10 @@ def precalibration() -> Dashboard:
                 "large step, which would flatten the plot. Only chunks in which the line "
                 f"stands {LINE_SNR_DB:g} dB or more above the median of its search window "
                 "count (its SNR), so a mode that is not there does not draw the noise of its "
-                "window. Each point is the mean over one time bucket; the line stops where a "
+                "window. Chunks whose readout is out of lock (inferred) or that hold no data (see "
+                "'SQUID readout (inferred)') are left out too: a readout out of lock can put a line "
+                "far from the mode for hours, which would set the axis and flatten every other line. "
+                "Each point is the mean over one time bucket; the line stops where a "
                 "bucket has no data. No legend: the colours are those of 'Mode amplitude', "
                 "and the tooltip names each line. A mode that drifts by a good part of its "
                 "half width (the search window is f0 +- the half width) is about to leave the "
@@ -4194,10 +4881,34 @@ def precalibration() -> Dashboard:
                 f"settings' {FORMS_AT}. "
                 "Filtered by the Mode variable."
             ),
+            no_value=(f"No chunk of the time range with the readout in lock (inferred) and a line "
+                      f"{LINE_SNR_DB:g} dB above its window: see 'SQUID readout (inferred)'"),
             # The series is named as on the amplitude panel (MODE_SERIES); it
             # holds the frequency setting, which belongs to one levitation.
+            # The chunks kept by their readout state: the files are handed to
+            # the view as an array, as in readout_timeline(), so that it reads
+            # only their chunks, and the states are taken once per chunk, not
+            # once per mode (on the lab's database, 7 days of six modes: 0.86 s
+            # joined to the modes, 0.28 s this way, 0.09 s without states).
+            # MATERIALIZED: the planner cannot know how many chunks are in
+            # lock, and without it took the medians anew for every row of sel
+            # (measured on PostgreSQL 17 with a day of six modes among 120
+            # days of chunks: 5 s, and 0.14 s with it).
             query=f"""
-                WITH sel AS (
+                WITH kept AS MATERIALIZED (
+                    SELECT r.path, r.t
+                    FROM readout_state r
+                    WHERE $__timeFilter(r.t)
+                      AND r.state NOT IN ('out of lock', 'no data')
+                      AND r.path = ANY (ARRAY(
+                          SELECT a.path
+                          FROM files a
+                          WHERE a.t_end >= $__timeFrom()::timestamptz
+                            AND a.t_start <= $__timeTo()::timestamptz
+                            AND a.run IN (${{run:sqlstring}})
+                      ))
+                ),
+                sel AS (
                     SELECT m.t, f.levitation, {MODE_SERIES} AS mode, m.freq_hz
                     FROM modes m
                     JOIN files f USING (path)
@@ -4206,8 +4917,9 @@ def precalibration() -> Dashboard:
                       AND f.run IN (${{run:sqlstring}})
                       AND m.mode IN (${{mode:sqlstring}})
                       AND m.snr_db >= {LINE_SNR_DB:g}
+                      AND (m.path, m.t) IN (SELECT path, t FROM kept)
                 ),
-                ref AS (
+                ref AS MATERIALIZED (
                     SELECT
                         levitation,
                         mode,
@@ -4300,7 +5012,7 @@ def precalibration() -> Dashboard:
             overrides=[
                 override("levitation", {"custom.width": 90}),
                 override("f (Hz)", {"decimals": 4, "custom.width": 85}),
-                override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 95}),
+                override("rms (V)", {**VOLTS, "custom.width": 95}),
                 override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
                 override("P / quiet", {"unit": "none", "decimals": 1, "noValue": "-", "custom.width": 85}),
             ],
@@ -4368,7 +5080,15 @@ def calibration() -> Dashboard:
     that is changed: the forms are on the page of organisation Settings."""
     d = Dashboard("calibration", time_from="now-24h", refresh="1m", variables=[var_run()])
     d.row(4, calibration_tile(w=6), lines_tile(w=18))
-    d.row(12, mode_settings_table(w=GRID_COLUMNS, datasource=DATASOURCE))
+    settings = mode_settings_table(w=GRID_COLUMNS, datasource=DATASOURCE)
+    # Across the page, each column as wide as its widest value, so that
+    # 'missing' and the times are whole; updated_at takes the rest.
+    settings["fieldConfig"]["overrides"] += [
+        override(name, {"custom.width": width}) for name, width in (
+            ("levitation", 100), ("since", 215), ("name", 80), ("f0_hz", 120), ("half_width_hz", 120),
+            ("check_snr", 95), ("conv_per_v", 100), ("modal_mass", 105), ("q", 80), ("missing", 360),
+            ("source", 80), ("updated_by", 110))]
+    d.row(12, settings)
     d.row(
         12,
         table(
@@ -4389,7 +5109,7 @@ def calibration() -> Dashboard:
             query=f"""
                 SELECT
                     l.name AS levitation,
-                    {local_time("l.since")} AS since,
+                    {levitation_since("l")} AS since,
                     coalesce(f.files, 0) AS files,
                     coalesce({local_time("f.newest")}, 'no file') AS "newest file",
                     coalesce(s.modes, 0) AS modes,
@@ -4430,11 +5150,15 @@ def calibration() -> Dashboard:
 # The spans the Span variable offers around the line: a share of its
 # frequency (the default), then fixed half widths.
 MODE_SPAN_SHARE = 0.1
-MODE_SPANS_HZ = (1.0, 0.1)
+MODE_SPANS_HZ = (1.0, 0.25, 0.1, 0.05)
 # The most files whose spectra the median and the mean of the time range
 # read, and the most rows of the table: each file holds 600 bins per hertz.
 MODE_FILES = 50
 MODE_TABLE_FILES = 200
+# The table's first row is the file the plots show, whatever its age (one
+# opened from a point on a wall is often far down the newest files); its
+# start cell says so.
+SHOWN_ABOVE = "shown above"
 # The most rows of the zoomed spectrogram; a wide span shows the largest bin
 # of each group of bins. Its columns are the newest SPECTROGRAM_BUCKETS
 # buckets of the time range.
@@ -4446,10 +5170,30 @@ MODE_SPECTROGRAM_ROWS = 300
 # stood in the newest earlier file of its levitation in which it did, at
 # most this many hours before; else at f0.
 LINE_CENTRE_HOURS = 24
-# The bins on each side of the strongest bin that the line's own shape fills
-# (through a Hann window 3 bins for a line on a bin, 4 to 8 between bins):
-# multiplied by offset^2 they show the line, not the force noise.
+# The bins next to the strongest bin that the line's own shape fills, which
+# N leaves out and the force noise greys: at least this many on each side
+# (through a Hann window 3 bins for a weak line on a bin, 4 to 8 between
+# bins), and more for a strong line, see clear_of_line().
 LINE_NEAR_BINS = 8
+# Through a Hann window a steady line puts into a bin v bins away from it
+# P |W(v)|^2, P the PSD of the same line centred on a bin and |W(v)|^2 =
+# sinc^2(v) / (1 - v^2)^2, at most 1 / (pi^2 v^2 (v^2 - 1)^2), about
+# 1 / (pi^2 v^6), which a line halfway between bins reaches. Its bins sum to
+# HANN_SPREAD times P wherever it lies (n sum w^2 / (sum w)^2 for a Hann
+# window), nearly all within its 5 bins. So P is taken as the PSD of its 5
+# bins over HANN_SPREAD: the strongest bin alone reads up to 28 % low
+# between bins, and lower in the mean of stretches in which the line moved
+# within its 5 bins.
+HANN_SPREAD = 1.5
+# A bin counts in N only where that bound on the line's share is below this
+# share of the floor. A share a of the floor lifts the chance that a bin of
+# one stretch passes WING_FLOOR_FACTOR floors from e^-5 by about 5a e^-5, and
+# the share falls as v^-6, so the bins beyond add little: for a line halfway
+# between bins with P 1e10 times the floor, which leaves out 49 bins on each
+# side, the chances of 7 more bins, 1.5 % of 'N by chance' in the default
+# window. Counted from the floor itself they would add 10 %, and from
+# WING_FLOOR_FACTOR floors 60 %, as the bins just beyond pass in half the files.
+LEAK_SHARE = 0.1
 # The floor of the fine spectrum: its bins from 2 to 6 half widths of the
 # mode's window away from the line, on both sides, as the worker measures
 # the detection noise (metrics.NOISE_RING); both sides together, since a
@@ -4463,6 +5207,11 @@ FLOOR_RING_MIN_BINS = 170
 # more often than a normal distribution goes this many standard deviations
 # up (0.135 % for 3).
 SIGNIFICANCE_MIN = 3
+# From this many standard deviations on the table shows the significance as
+# '> 30': the chance of noise alone is then below 1e-197, and more digits
+# say no more than that the line is there (a value mapping, so the column
+# still sorts by the number).
+SIGNIFICANCE_SHOWN = 30
 # The chances of noise alone sum over at most this many stretches (a file
 # of about 17 hours); a longer file is counted as this many, which
 # overstates the chance.
@@ -4619,8 +5368,10 @@ def line_share(df: str, q: str, f: str) -> str:
     """SQL: the share of a line's mean square in its 5 bins of width `df`:
     with a quality factor `q`, that of a Lorentzian of half width at half
     maximum f / 2Q (f the line's frequency) within 2.5 bins of its centre;
-    without one, 1, as for a line much narrower than a bin."""
-    return f"coalesce(2 / pi() * atan(5 * {q} * {df} / {f}), 1)"
+    without one, 1, as for a line much narrower than a bin; for a line at
+    0 Hz or below, where such a Lorentzian has no width, 1 too, the limit
+    as f goes to 0, not a division by zero."""
+    return f"coalesce(2 / pi() * atan(5 * {q} * {df} / CASE WHEN {f} > 0 THEN {f} END), 1)"
 
 
 def between_bins(top: str, below: str, above: str) -> str:
@@ -4629,6 +5380,25 @@ def between_bins(top: str, below: str, above: str) -> str:
     return (f"(SELECT least(0.5, greatest(0.0, (2 * q.r - 1) / (q.r + 1)))"
             f" * CASE WHEN {above} >= {below} OR {below} IS NULL THEN 1 ELSE -1 END"
             f" FROM (SELECT sqrt(greatest({below}, {above}) / {top}) AS r) AS q)")
+
+
+def clear_of_line(d: str, sum5: str, floor: str) -> str:
+    """SQL: whether a bin `d` bins from the strongest bin of a line lies
+    beyond its own shape: more than LINE_NEAR_BINS away, and where a steady
+    line of the PSD `sum5` in its 5 bins puts less than LEAK_SHARE of the
+    `floor` through the Hann window (see HANN_SPREAD), the line counted as
+    anywhere within its 5 bins (2.5 bins from the strongest)."""
+    v = f"({d} - {LINE_BINS / 2:g})"
+    return (f"({d} > {LINE_NEAR_BINS}"
+            f" AND pi() ^ 2 * {v} ^ 2 * ({v} ^ 2 - 1) ^ 2 * {LEAK_SHARE:g} * {HANN_SPREAD:g} * {floor} >= {sum5})")
+
+
+def row_of(hz: str) -> str:
+    """SQL: the row of spectra_fine (its column hz, an integer) that holds
+    frequency `hz`, so that the rows of a band are a range of the primary key
+    (path, hz); kept within the integers, one below the largest, so that a
+    frequency far out of range finds no row rather than an error."""
+    return f"least(greatest(floor({hz}), -1), {2 ** 31 - 2})::int"
 
 
 # CTEs `chosen`, the file of the File variable with the setting of the mode,
@@ -4650,18 +5420,21 @@ CHOSEN_SQL = f"""
         CROSS JOIN LATERAL (SELECT {half_span("chosen.f_hz")} AS hz) AS h
     )
 """
-# The bins of CTE `wanted` (path, lo, hi, fine) as rows of CTE `points`
+# The bins of a CTE `wanted` (path, lo, hi, fine) as rows of a CTE `name`
 # (path, freq_hz, psd): from lo to hi from the fine spectrum, or where
 # `fine` is false the points of the Welch spectrum that reach into lo to hi,
 # with the nearest point on each side. A fine bin's frequency is counted from
 # its number, so that equal bins of two files are equal numbers.
 FINE_BIN = "(round(r.f_hz / r.df_hz) + u.i - 1)"
 FINE_PSD = "10 ^ (u.db / 1000.0::float8)"
-POINTS_SQL = f"""
-    points AS (
+
+
+def points(name: str, wanted: str) -> str:
+    return f"""
+    {name} AS (
         SELECT w.path, {FINE_BIN} * r.df_hz AS freq_hz, {FINE_PSD} AS psd
-        FROM wanted w
-        JOIN spectra_fine r ON r.path = w.path AND r.hz BETWEEN floor(w.lo) AND floor(w.hi)
+        FROM {wanted} w
+        JOIN spectra_fine r ON r.path = w.path AND r.hz BETWEEN {row_of("w.lo")} AND {row_of("w.hi")}
         CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
         WHERE w.fine
           AND u.db IS NOT NULL
@@ -4672,7 +5445,7 @@ POINTS_SQL = f"""
             SELECT w.path, w.lo, w.hi, s.freq_hz, s.psd,
                    lag(s.freq_hz) OVER (PARTITION BY w.path ORDER BY s.freq_hz) AS below,
                    lead(s.freq_hz) OVER (PARTITION BY w.path ORDER BY s.freq_hz) AS above
-            FROM wanted w
+            FROM {wanted} w
             JOIN spectra_long s ON s.path = w.path
             WHERE NOT w.fine
               AND s.psd > 0
@@ -4700,7 +5473,7 @@ def fine_floor(path: str, centre: str, hw: str, df: str) -> str:
     return (f"(SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY {FINE_PSD}) / {gamma_median('min(r.stretches)')}"
             f" FROM spectra_fine r CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)"
             f" WHERE r.path = {path} AND r.stretches > 0"
-            f" AND r.hz BETWEEN floor({centre} - {far}) AND floor({centre} + {far})"
+            f" AND r.hz BETWEEN {row_of(f'{centre} - {far}')} AND {row_of(f'{centre} + {far}')}"
             f" AND u.db IS NOT NULL AND abs({FINE_BIN} * r.df_hz - {centre}) BETWEEN {near} AND {far})")
 
 
@@ -4723,6 +5496,10 @@ FLOOR_WORDS = ("the detection noise near the mode: in the fine spectrum the medi
                "alone (ln 2 for one stretch), so that noise alone gives its mean; for a file without a whole "
                "stretch of the fine spectrum, the mean over its chunks (modes.noise_v2_hz, the same ring around "
                "f0, the quieter side, which reads 8 % low with the default window and up to 17 % with a narrow one)")
+LINE_SHAPE_WORDS = (f"at least {LINE_NEAR_BINS} on each side of the strongest bin, and more for a strong line: "
+                    f"every bin into which a steady line of the power of its 5 bins could put {LEAK_SHARE:g} times "
+                    "the floor through the Hann window, whose response falls off as 1/(π^2 offset^6) beside the "
+                    "line (about 50 bins on each side for a line 1e10 times the floor)")
 SPAN_WORDS = (f"The span is set by the variable 'Span' (±{100 * MODE_SPAN_SHARE:g} % of the frequency, "
               + ", ".join(f"±{hz:g} Hz" for hz in MODE_SPANS_HZ) + ") around the line: the median "
               f"frequency of the file's chunks in which the line stands {LINE_SNR_DB:g} dB above the median of "
@@ -4736,6 +5513,16 @@ FINE_WORDS = ("The fine spectrum of a file (table spectra_fine) is the mean PSD 
 # The bins of the floor on the spectrum around the mode: a wide grey band.
 FLOOR_RING_WORDS = "ring of the floor"
 RING_COLOR = "rgba(128, 128, 128, 0.35)"
+# The legend of an XY chart shows a series by its colour alone, at full
+# opacity (XYChartPanel.tsx of Grafana 13.3.2 gives a legend item no line
+# style), so a series that shares its colour with another names its look.
+FLOOR_SERIES = "floor (dashed)"
+WINGS_SERIES = f"{WING_FLOOR_FACTOR} x floor (dotted)"
+RING_SERIES = f"{FLOOR_RING_WORDS} (band)"
+RING_ABOVE_SERIES = f"{FLOOR_RING_WORDS} above (band)"
+NEAR_SERIES = "next to the line (points)"
+FLOOR_OFFSET_SERIES = "floor x offset^2 (dashed)"
+DASHED = {"fill": "dash", "dash": [4, 4]}
 # What a plot of the page shows without rows.
 NO_MODE_IN_FILE = "No file chosen, or the levitation of the chosen file has no such mode"
 
@@ -4757,15 +5544,11 @@ def mode_spectrum(*, w: int) -> dict:
         wanted AS (
             SELECT path, lo, hi, df IS NOT NULL AS fine
             FROM span
-            UNION
-            SELECT path, lo, hi, fine
-            FROM newest
         ),
-    """) + "\n" + sql(POINTS_SQL) + ",\n" + sql(f"""
+    """) + "\n" + sql(points("points", "wanted")) + ",\n" + sql(points("others", "newest")) + ",\n" + sql(f"""
         med AS (
             SELECT p.freq_hz, percentile_cont(0.5) WITHIN GROUP (ORDER BY p.psd) AS psd
-            FROM newest
-            JOIN points p USING (path)
+            FROM others p
             GROUP BY p.freq_hz
         ),
     """) + "\n" + sql(NOISE_SQL) + "\n" + sql(f"""
@@ -4773,12 +5556,12 @@ def mode_spectrum(*, w: int) -> dict:
             p.freq_hz,
             sqrt(med.psd) AS "median of the time range",
             sqrt(p.psd) AS "this file",
-            sqrt(noise.v2) AS "floor",
-            sqrt({WING_FLOOR_FACTOR} * noise.v2) AS "{WING_FLOOR_FACTOR} x floor",
+            sqrt(noise.v2) AS "{FLOOR_SERIES}",
+            sqrt({WING_FLOOR_FACTOR} * noise.v2) AS "{WINGS_SERIES}",
             CASE WHEN noise.fine AND span.f_hz - p.freq_hz BETWEEN {near} AND {far}
-                 THEN sqrt(noise.v2) END AS "{FLOOR_RING_WORDS}",
+                 THEN sqrt(noise.v2) END AS "{RING_SERIES}",
             CASE WHEN noise.fine AND p.freq_hz - span.f_hz BETWEEN {near} AND {far}
-                 THEN sqrt(noise.v2) END AS "{FLOOR_RING_WORDS} above"
+                 THEN sqrt(noise.v2) END AS "{RING_ABOVE_SERIES}"
         FROM span
         JOIN points p USING (path)
         LEFT JOIN med USING (freq_hz)
@@ -4790,7 +5573,7 @@ def mode_spectrum(*, w: int) -> dict:
             SELECT path, lo, hi, df IS NOT NULL AS fine
             FROM span
         ),
-    """) + "\n" + sql(POINTS_SQL) + ",\n" + sql(f"""
+    """) + "\n" + sql(points("points", "wanted")) + ",\n" + sql(f"""
         ends AS (
             SELECT sqrt(min(psd)) AS y
             FROM points
@@ -4813,7 +5596,6 @@ def mode_spectrum(*, w: int) -> dict:
         CROSS JOIN ends e
         ORDER BY m.n, m.f0_hz, e.y
     """)
-    floor_ = {"color": fixed(NEUTRAL), "custom.lineStyle": {"fill": "dash", "dash": [4, 4]}}
     ring = {"color": fixed(RING_COLOR), "custom.lineWidth": 8}
     panel = xychart(
         "Spectrum around the mode in this file",
@@ -4824,17 +5606,18 @@ def mode_spectrum(*, w: int) -> dict:
         y_unit="sci",
         y_label="V/√Hz",
         log_x=False,
-        colors={"median of the time range": VERDICT_COLORS["unknown"], "this file": SERIES_COLOR},
+        colors={"median of the time range": VERDICT_COLORS["unknown"], "this file": NEUTRAL},
         description=(
             "The amplitude spectral density (the square root of the PSD) of the file chosen with the "
-            "variable 'File', around the line of the mode chosen with 'Mode', one point per bin. "
+            "variable 'File', around the line of the mode chosen with 'Mode', one point per bin ('this "
+            "file', in the colour of the text, as the newest file on the walls). "
             + SPAN_WORDS + " " + FINE_WORDS + " 'median of the time range' (grey, behind) is the median, "
             "per bin, over the files of the same run and sample rate that start in the time range, the "
             f"newest {MODE_FILES} of them at most, of the same kind as the chosen file (a fine spectrum of "
             "whole stretches, or a Welch spectrum). "
-            f"'floor' (dashed) is {FLOOR_WORDS}; "
-            f"'{WING_FLOOR_FACTOR} x floor' is {WING_FLOOR_FACTOR} times that in power; '{FLOOR_RING_WORDS}' "
-            "(wide, grey) marks the bins the floor is taken from, where they lie in the span. Each dashed "
+            f"'{FLOOR_SERIES}' is {FLOOR_WORDS}; "
+            f"'{WINGS_SERIES}' is {WING_FLOOR_FACTOR} times that in power; '{RING_SERIES}' (wide, pale grey) "
+            "marks the bins the floor is taken from, where they lie in the span. Each dashed "
             "vertical line in a colour stands at the f0 of a numbered mode of the file's levitation, in "
             "the colour of the mode on the other plots. In volts: the calibration to metres waits for "
             "the lab's choice of units. Lines of a cooler or of the mains are not marked."
@@ -4844,9 +5627,11 @@ def mode_spectrum(*, w: int) -> dict:
     panel["targets"].append(target(markers, "table", "B"))
     panel["fieldConfig"]["defaults"]["noValue"] = NO_MODE_IN_FILE
     panel["fieldConfig"]["overrides"] += [
-        override("floor", floor_), override(f"{WING_FLOOR_FACTOR} x floor", floor_),
-        override(FLOOR_RING_WORDS, ring),
-        override(f"{FLOOR_RING_WORDS} above", {**ring, "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}}),
+        override(FLOOR_SERIES, {"color": fixed(NEUTRAL), "custom.lineStyle": DASHED}),
+        override(WINGS_SERIES, {"color": fixed(NEUTRAL), "custom.lineWidth": 2,
+                                "custom.lineStyle": {"fill": "dot", "dash": [0, 5]}}),
+        override(RING_SERIES, ring),
+        override(RING_ABOVE_SERIES, {**ring, "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}}),
         *(override(name, {"color": fixed(color), "custom.lineStyle": {"fill": "dash", "dash": [10, 10]},
                           "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}})
           for name, color in zip(F0_MARKERS, MODE_COLORS))]
@@ -4854,11 +5639,86 @@ def mode_spectrum(*, w: int) -> dict:
 
 
 def force_noise(*, w: int) -> dict:
-    # CTE `shifted`: the bins of the span of the chosen file (own) and of the
-    # newest files with a whole stretch (in_mean), each with its offset from
-    # its own line, where between its bins the strongest of its window lies.
-    shifted = "WITH " + sql(CHOSEN_SQL) + ",\n" + sql(f"""
-        newest AS (
+    # CTE `shifted`: the bins of the span of the files of CTE `wanted` (the
+    # chosen file, or the newest files with a whole stretch), each with its
+    # offset from its own line, where between its bins the strongest of its
+    # window lies; that line from the rows of the window alone.
+    def shifted(wanted: str) -> str:
+        return "WITH " + sql(CHOSEN_SQL) + ",\n" + sql(wanted) + ",\n" + sql(f"""
+        centres AS (
+            SELECT w.path, {line_centre("f", "s.name", "s.f0_hz")} AS f_hz, s.half_width_hz AS hw, span.df,
+                   span.hi - span.f_hz AS half, greatest(span.hi - span.f_hz, s.half_width_hz) + 1 AS reach
+            FROM wanted w
+            JOIN files f USING (path)
+            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = {FOCUS}
+            CROSS JOIN span
+        ),
+        near AS (
+            SELECT c.path, c.f_hz, c.hw, c.df, {FINE_BIN} AS k, {FINE_PSD} AS psd
+            FROM centres c
+            JOIN spectra_fine r ON r.path = c.path
+                AND r.hz BETWEEN {row_of("c.f_hz - c.hw")} - 1 AND {row_of("c.f_hz + c.hw")} + 1
+            CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+            WHERE u.db IS NOT NULL
+              AND abs({FINE_BIN} * c.df - c.f_hz) <= c.hw + 2 * c.df
+        ),
+        lines AS MATERIALIZED (
+            SELECT n.path, n.k, n.k + {between_bins("n.top", "n.below", "n.above")} AS line
+            FROM (
+                SELECT DISTINCT ON (b.path) b.path, b.k, b.psd AS top,
+                       CASE WHEN b.k_below = b.k - 1 THEN b.below END AS below,
+                       CASE WHEN b.k_above = b.k + 1 THEN b.above END AS above
+                FROM (
+                    SELECT b.*, lag(b.k) OVER w AS k_below, lag(b.psd) OVER w AS below,
+                           lead(b.k) OVER w AS k_above, lead(b.psd) OVER w AS above
+                    FROM near b
+                    WINDOW w AS (PARTITION BY b.path ORDER BY b.k)
+                ) AS b
+                WHERE abs(b.k * b.df - b.f_hz) <= b.hw
+                ORDER BY b.path, b.psd DESC, b.k
+            ) AS n
+        ),
+        shifted AS (
+            SELECT b.k - l.k AS j, (b.k - l.line) * c.df AS offset_hz, b.psd
+            FROM centres c
+            JOIN lines l USING (path)
+            CROSS JOIN LATERAL (
+                SELECT {FINE_BIN} AS k, {FINE_PSD} AS psd
+                FROM spectra_fine r
+                CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+                WHERE r.path = c.path
+                  AND r.hz BETWEEN {row_of("c.f_hz - c.reach")} AND {row_of("c.f_hz + c.reach")}
+                  AND u.db IS NOT NULL
+            ) AS b
+            WHERE abs(b.k - l.k) * c.df <= c.half
+              AND b.k <> l.k
+        )""")
+    own = """
+        wanted AS (
+            SELECT path
+            FROM span
+            WHERE df IS NOT NULL
+        )
+    """
+    # 'next to the line': the bins that N of the table leaves out. A file
+    # shorter than a stretch is padded with zeros (metrics.fine_spectrum):
+    # its window spans the share `m` of the stretch, and its line is wider by
+    # 1/m, so a bin d bins out lies where a whole stretch's d m would.
+    query = shifted(own) + ",\n" + sql(NOISE_SQL) + "\n" + sql(f"""
+        SELECT
+            x.offset_hz,
+            x.psd * x.offset_hz ^ 2 AS "this file",
+            CASE WHEN {clear_of_line("abs(x.j) * short.m", "five.psd", "noise.v2")} THEN NULL
+                 ELSE x.psd * x.offset_hz ^ 2 END AS "{NEAR_SERIES}",
+            noise.v2 * x.offset_hz ^ 2 AS "{FLOOR_OFFSET_SERIES}"
+        FROM shifted x
+        CROSS JOIN noise
+        CROSS JOIN (SELECT sum(n.psd) AS psd FROM near n JOIN lines l USING (path) WHERE abs(n.k - l.k) <= 2) AS five
+        CROSS JOIN (SELECT least(1, f.n_samples * span.df / f.fs_hz) AS m FROM span JOIN files f USING (path)) AS short
+        ORDER BY x.offset_hz
+    """)
+    newest = f"""
+        wanted AS (
             SELECT f.path
             FROM span
             JOIN files f ON f.run = span.run AND round(f.fs_hz) = span.fs
@@ -4866,79 +5726,11 @@ def force_noise(*, w: int) -> dict:
               AND EXISTS (SELECT 1 FROM spectra_fine x WHERE x.path = f.path AND x.df_hz = span.df AND x.stretches > 0)
             ORDER BY f.t_start DESC
             LIMIT {MODE_FILES}
-        ),
-        wanted AS (
-            SELECT u.path, bool_or(u.own) AS own, bool_or(NOT u.own) AS in_mean
-            FROM (
-                SELECT path, true AS own
-                FROM span
-                WHERE df IS NOT NULL
-                UNION ALL
-                SELECT path, false
-                FROM newest
-            ) AS u
-            GROUP BY u.path
-        ),
-        centres AS (
-            SELECT w.path, w.own, w.in_mean, {line_centre("f", "s.name", "s.f0_hz")} AS f_hz, s.half_width_hz AS hw
-            FROM wanted w
-            JOIN files f USING (path)
-            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = {FOCUS}
-        ),
-        bins AS (
-            SELECT c.path, {FINE_BIN} AS k, {FINE_PSD} AS psd
-            FROM centres c
-            CROSS JOIN span
-            CROSS JOIN LATERAL (SELECT greatest(span.hi - span.f_hz, c.hw) + 1 AS hz) AS reach
-            JOIN spectra_fine r ON r.path = c.path
-                AND r.hz BETWEEN floor(c.f_hz - reach.hz) AND floor(c.f_hz + reach.hz)
-            CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
-            WHERE u.db IS NOT NULL
-        ),
-        peaks AS (
-            SELECT DISTINCT ON (b.path) b.path, b.k
-            FROM bins b
-            JOIN centres c USING (path)
-            CROSS JOIN span
-            WHERE abs(b.k * span.df - c.f_hz) <= c.hw
-            ORDER BY b.path, b.psd DESC
-        ),
-        lines AS (
-            SELECT n.path, n.k, n.k + {between_bins("n.top", "n.below", "n.above")} AS line
-            FROM (
-                SELECT p.path, p.k,
-                       max(b.psd) FILTER (WHERE b.k = p.k) AS top,
-                       max(b.psd) FILTER (WHERE b.k = p.k - 1) AS below,
-                       max(b.psd) FILTER (WHERE b.k = p.k + 1) AS above
-                FROM peaks p
-                JOIN bins b ON b.path = p.path AND abs(b.k - p.k) <= 1
-                GROUP BY p.path, p.k
-            ) AS n
-        ),
-        shifted AS (
-            SELECT c.own, c.in_mean, b.k - l.k AS j, (b.k - l.line) * span.df AS offset_hz, b.psd
-            FROM bins b
-            JOIN lines l USING (path)
-            JOIN centres c USING (path)
-            CROSS JOIN span
-            WHERE abs(b.k - l.k) * span.df <= span.hi - span.f_hz
-              AND b.k <> l.k
-        )""")
-    query = shifted + ",\n" + sql(NOISE_SQL) + "\n" + sql(f"""
-        SELECT
-            x.offset_hz,
-            x.psd * x.offset_hz ^ 2 AS "this file",
-            CASE WHEN abs(x.j) <= {LINE_NEAR_BINS} THEN x.psd * x.offset_hz ^ 2 END AS "next to the line",
-            noise.v2 * x.offset_hz ^ 2 AS "floor x offset^2"
-        FROM shifted x
-        CROSS JOIN noise
-        WHERE x.own
-        ORDER BY x.offset_hz
-    """)
-    mean = shifted + "\n" + sql("""
+        )
+    """
+    mean = shifted(newest) + "\n" + sql("""
         SELECT avg(x.offset_hz) AS offset_hz, avg(x.psd * x.offset_hz ^ 2) AS "mean of the time range"
         FROM shifted x
-        WHERE x.in_mean
         GROUP BY x.j
         ORDER BY 1
     """)
@@ -4951,39 +5743,46 @@ def force_noise(*, w: int) -> dict:
         y_unit="sci",
         y_label="V^2 Hz",
         log_x=False,
-        colors={"mean of the time range": VERDICT_COLORS["unknown"], "this file": SERIES_COLOR,
-                "next to the line": VERDICT_COLORS["unknown"]},
+        colors={"mean of the time range": VERDICT_COLORS["unknown"], "this file": NEUTRAL},
         description=(
             "The PSD of the fine spectrum around the line times the square of the offset from the line, "
-            "over the span of 'Spectrum around the mode in this file'. The line is the strongest bin of "
+            "over the span of 'Spectrum around the mode in this file' ('this file', in the colour of the "
+            "text). The line is the strongest bin of "
             "the mode's window, as in the table below, placed between the bins as there. A mode driven "
             "by a white force has a Lorentzian line, which falls off as 1/offset^2 beside it: where the "
             "force noise dominates this is flat, at a level proportional to the force noise (times "
             "(8π^2 M f m/V)^2 it is the force noise PSD in N^2/Hz); where the detection noise dominates "
-            "it rises as 'floor x offset^2' (dashed), and the two meet where the detection noise takes "
-            f"over. 'next to the line' (grey): the {LINE_NEAR_BINS} bins on each side of the strongest, "
-            "which the line's own shape fills through the Hann window, more when the line moved during "
-            "the file: read nothing there. 'mean of the time range' (grey, behind): the mean over the "
-            "files of the same run and bin width with at least one whole stretch that start in the time "
-            f"range, the newest {MODE_FILES} at most, each at its offset from its own line. Only from the "
-            "fine spectrum: a file processed before it existed shows nothing here until it is processed "
-            "again. A readout jump or a kick in a file spreads over its whole spectrum and lifts the wings."
+            f"it rises as '{FLOOR_OFFSET_SERIES}', and the two meet where the detection noise takes "
+            f"over. '{NEAR_SERIES}', grey points on 'this file': the bins that the line's own shape fills, "
+            f"which 'N' of the table leaves out, {LINE_SHAPE_WORDS}; twice as wide for a file of half a "
+            "stretch, which is padded with zeros; more when the line moved during the "
+            "file: read nothing there. 'mean of the time range' (grey, behind): the mean over the files "
+            "of the same run and bin width with at least one whole stretch that start in the time range, the newest "
+            f"{MODE_FILES} at most, each at its offset from its own line. Only from the fine spectrum: a "
+            "file processed before it existed shows nothing here until it is processed again. A readout "
+            "jump or a kick in a file spreads over its whole spectrum and lifts the wings."
         ),
         query=query,
     )
     panel["targets"].append(target(mean, "table", "B"))
-    panel["fieldConfig"]["overrides"].append(
-        override("floor x offset^2", {"color": fixed(NEUTRAL), "custom.lineStyle": {"fill": "dash", "dash": [4, 4]}}))
+    panel["fieldConfig"]["overrides"] += [
+        override(FLOOR_OFFSET_SERIES, {"color": fixed(NEUTRAL), "custom.lineStyle": DASHED}),
+        override(NEAR_SERIES, {"color": fixed(VERDICT_COLORS["unknown"]), "custom.show": "points",
+                               "custom.pointSize": {"fixed": 4}})]
     panel["fieldConfig"]["defaults"]["noValue"] = (
         "No fine spectrum of the chosen file: a file processed before it existed gets one when processed again")
     return panel
 
 
 def mode_spectrogram(*, w: int) -> dict:
+    # Each row is named by its lower edge with as many decimals as its
+    # height needs (10^-decimals <= dh), so that no two rows read the same
+    # at any span; the panel shows these names as they are (heatmap()).
     rows = MODE_SPECTROGRAM_ROWS
     query = "WITH " + sql(CHOSEN_SQL) + ",\n" + sql(f"""
         grid AS (
-            SELECT span.lo, g.dh, ceil((span.hi - span.lo) / g.dh)::int AS n
+            SELECT span.lo, g.dh, ceil((span.hi - span.lo) / g.dh)::int AS n,
+                   greatest(0, ceil(-log10(nullif(g.dh, 0))))::int AS decimals
             FROM span
             CROSS JOIN LATERAL (
                 SELECT CASE WHEN span.df IS NULL THEN (span.hi - span.lo) / {rows}
@@ -5019,15 +5818,20 @@ def mode_spectrogram(*, w: int) -> dict:
             FROM cols c
             WHERE c.path IS NOT NULL
         ),
-        cells AS (
-            SELECT r.path, floor(({FINE_BIN} * r.df_hz - grid.lo) / grid.dh) AS g, max(u.db) / 100.0 AS db
+        cells AS MATERIALIZED (
+            SELECT s.path, x.g, x.db
             FROM shown s
             CROSS JOIN grid
-            JOIN spectra_fine r ON r.path = s.path AND r.hz BETWEEN floor(grid.lo) AND floor(grid.lo + grid.n * grid.dh)
-            CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
-            WHERE {FINE_BIN} * r.df_hz >= grid.lo
-              AND {FINE_BIN} * r.df_hz < grid.lo + grid.n * grid.dh
-            GROUP BY 1, 2
+            CROSS JOIN LATERAL (
+                SELECT floor(({FINE_BIN} * r.df_hz - grid.lo) / grid.dh)::int AS g, max(u.db) / 100.0 AS db
+                FROM spectra_fine r
+                CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+                WHERE r.path = s.path
+                  AND r.hz BETWEEN {row_of("grid.lo")} AND {row_of("grid.lo + grid.n * grid.dh")}
+                  AND {FINE_BIN} * r.df_hz >= grid.lo
+                  AND {FINE_BIN} * r.df_hz < grid.lo + grid.n * grid.dh
+                GROUP BY 1
+            ) AS x
             UNION ALL
             SELECT p.path, e.g, 10 * log10(p.psd)
             FROM (
@@ -5043,7 +5847,7 @@ def mode_spectrogram(*, w: int) -> dict:
         )
         SELECT
             c.t1 AS "time",
-            round((grid.lo + rg.g * grid.dh)::numeric, 4)::text AS metric,
+            round((grid.lo + rg.g * grid.dh)::numeric, grid.decimals)::text AS metric,
             x.db AS psd_db
         FROM cols c
         CROSS JOIN grid
@@ -5054,7 +5858,8 @@ def mode_spectrogram(*, w: int) -> dict:
     panel = heatmap(
         "Spectrogram around the mode",
         w=w,
-        y_unit="hertz",
+        y_unit="",
+        y_label="frequency (Hz)",
         cell_unit="dB",
         value_name="PSD",
         description=(
@@ -5063,7 +5868,8 @@ def mode_spectrogram(*, w: int) -> dict:
             "(10 log10 V^2/Hz). Each column is one time bucket and shows the newest file of the chosen "
             "runs that has data in it, so a file longer than a bucket fills several columns and a long "
             f"time range skips files. At most {rows} rows: a wide span shows the strongest bin of each "
-            f"group of bins; each label is the lower edge of its row. At most {SPECTROGRAM_BUCKETS} "
+            f"group of bins; each label is the lower edge of its row in hertz, with the decimals that tell "
+            f"neighbouring rows apart. At most {SPECTROGRAM_BUCKETS} "
             "columns, the newest: a longer range shows its newest part. A file without a fine spectrum "
             "shows its Welch spectrum, each point up to the next. Empty columns are times without a file. "
             + FINE_WORDS.split(". ", 1)[0] + "."
@@ -5081,11 +5887,19 @@ def sci_text(number: str, digits: int = 3) -> str:
 
 
 def mode_files(*, w: int) -> dict:
-    # CTE `power`: the line's power (V^2) where a line is, and from the fine
-    # spectrum its standard deviation and the upper limit; e: the line's part
-    # of its 5 bins, in floors.
+    # CTE `f`: the file of the plots (`chosen`; false, not NULL, for the
+    # others, which "IN" makes NULL when no point was clicked), then the
+    # newest of the time range. CTE `bins`: the bins of each file's window
+    # and three beyond each end: the 5 bins of a line reach two beyond, and
+    # one more is kept for the rounding of the frequencies. CTE `peak`: the strongest bin of the
+    # window and the PSD of its 5 bins. CTE `power`: the line's power (V^2)
+    # where a line is, and from the fine spectrum its standard deviation and
+    # the upper limit; e: the line's part of its 5 bins, in floors. `wing`:
+    # a bin of the window beyond the line's own shape, which N and 'N by
+    # chance' both count.
     stretches = f"least(p.stretches, {STRETCHES_COUNTED})"
     counted = f"p.z >= {SIGNIFICANCE_MIN}"
+    wing = f"{clear_of_line('abs(b.k - p.k)', 'p.sum5', 'c.floor_v2_hz')} AND abs(b.k * b.df_hz - c.f_hz) <= c.hw"
     def kelvin(v2: str, f: str = "p.f_line", digits: int = 3) -> str:
         return sci_text(f"p.modal_mass * (2 * pi() * {f}) ^ 2 * p.conv_per_v ^ 2 * {v2} / {BOLTZMANN}", digits)
 
@@ -5093,74 +5907,86 @@ def mode_files(*, w: int) -> dict:
     query = sql(f"""
         WITH f AS (
             SELECT f.path, f.run, f.t_start, f.levitation, s.name AS mode, s.f0_hz, s.half_width_hz AS hw,
-                   s.conv_per_v, s.modal_mass, s.q
-            FROM files f
+                   s.conv_per_v, s.modal_mass, s.q, f.chosen
+            FROM (
+                SELECT f.*, coalesce(f.path IN ({FILE_VARIABLE.paths}), false) AS chosen
+                FROM files f
+            ) AS f
             JOIN mode_settings s ON s.levitation = f.levitation AND s.name = {FOCUS}
-            WHERE f.t_end >= $__timeFrom()::timestamptz
-              AND f.t_start <= $__timeTo()::timestamptz
-              AND f.run IN (${{run:sqlstring}})
-            ORDER BY f.t_start DESC
+            WHERE f.chosen
+               OR (f.t_end >= $__timeFrom()::timestamptz
+                   AND f.t_start <= $__timeTo()::timestamptz
+                   AND f.run IN (${{run:sqlstring}}))
+            ORDER BY f.chosen DESC, f.t_start DESC
             LIMIT {MODE_TABLE_FILES}
         ),
         chunk AS (
-            SELECT f.path,
-                   percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) FILTER (WHERE m.snr_db >= {LINE_SNR_DB:g})
-                       AS f_hz,
-                   avg(m.line_power_v2) AS power_v2,
-                   avg(m.noise_v2_hz) AS floor_v2_hz,
-                   count(m.line_power_v2) AS chunks
+            SELECT f.path, m.*
             FROM f
-            JOIN modes m ON m.path = f.path AND m.mode = f.mode
-            GROUP BY f.path
+            CROSS JOIN LATERAL (
+                SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) FILTER (WHERE m.snr_db >= {LINE_SNR_DB:g})
+                           AS f_hz,
+                       avg(m.line_power_v2) AS power_v2,
+                       avg(m.noise_v2_hz) AS floor_v2_hz,
+                       count(m.line_power_v2) AS chunks
+                FROM modes m
+                WHERE m.path = f.path AND m.mode = f.mode
+                HAVING count(*) > 0
+            ) AS m
+        ),
+        centres AS MATERIALIZED (
+            SELECT f.path, {line_centre("f", "f.mode", "f.f0_hz")} AS f_hz, f.hw,
+                   (SELECT x.df_hz FROM spectra_fine x WHERE x.path = f.path LIMIT 1) AS df
+            FROM f
         ),
         centre AS (
             SELECT c.path, c.f_hz, c.hw,
                    coalesce({fine_floor("c.path", "c.f_hz", "c.hw", "c.df")}, ch.floor_v2_hz) AS floor_v2_hz
-            FROM (
-                SELECT f.path, {line_centre("f", "f.mode", "f.f0_hz")} AS f_hz, f.hw,
-                       (SELECT x.df_hz FROM spectra_fine x WHERE x.path = f.path LIMIT 1) AS df
-                FROM f
-            ) AS c
+            FROM centres c
             LEFT JOIN chunk ch USING (path)
         ),
         bins AS (
             SELECT c.path, {FINE_BIN} AS k, r.df_hz, r.stretches, {FINE_PSD} AS psd
             FROM centre c
             JOIN spectra_fine r ON r.path = c.path AND r.stretches > 0
-                AND r.hz BETWEEN floor(c.f_hz - c.hw) - 1 AND floor(c.f_hz + c.hw) + 1
+                AND r.hz BETWEEN {row_of("c.f_hz - c.hw")} - 1 AND {row_of("c.f_hz + c.hw")} + 1
             CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
             WHERE u.db IS NOT NULL
+              AND abs({FINE_BIN} * r.df_hz - c.f_hz) <= c.hw + 3 * r.df_hz
         ),
         peak AS (
-            SELECT DISTINCT ON (b.path) b.path, b.k
-            FROM bins b
-            JOIN centre c USING (path)
-            WHERE abs(b.k * b.df_hz - c.f_hz) <= c.hw
-            ORDER BY b.path, b.psd DESC
+            SELECT p.path, p.k, sum(b.psd) AS sum5
+            FROM (
+                SELECT DISTINCT ON (b.path) b.path, b.k
+                FROM bins b
+                JOIN centre c USING (path)
+                WHERE abs(b.k * b.df_hz - c.f_hz) <= c.hw
+                ORDER BY b.path, b.psd DESC, b.k
+            ) AS p
+            JOIN bins b ON b.path = p.path AND abs(b.k - p.k) <= 2
+            GROUP BY p.path, p.k
         ),
         line AS (
             SELECT
                 p.path,
                 p.k,
+                p.sum5,
                 min(b.df_hz) AS df_hz,
                 min(b.stretches) AS stretches,
-                sum(b.psd) FILTER (WHERE abs(b.k - p.k) <= 2) AS sum5,
                 max(b.psd) FILTER (WHERE b.k = p.k) AS top,
                 max(b.psd) FILTER (WHERE b.k = p.k - 1) AS below,
                 max(b.psd) FILTER (WHERE b.k = p.k + 1) AS above,
                 count(*) FILTER (WHERE abs(b.k * b.df_hz - c.f_hz) <= c.hw) AS searched,
-                count(*) FILTER (WHERE abs(b.k - p.k) > {LINE_NEAR_BINS} AND abs(b.k * b.df_hz - c.f_hz) <= c.hw)
-                    AS wing_bins,
-                count(*) FILTER (WHERE abs(b.k - p.k) > {LINE_NEAR_BINS} AND abs(b.k * b.df_hz - c.f_hz) <= c.hw
-                                 AND b.psd > {WING_FLOOR_FACTOR} * c.floor_v2_hz) AS wings
+                count(*) FILTER (WHERE {wing}) AS wing_bins,
+                count(*) FILTER (WHERE {wing} AND b.psd > {WING_FLOOR_FACTOR} * c.floor_v2_hz) AS wings
             FROM peak p
             JOIN bins b USING (path)
             JOIN centre c USING (path)
-            GROUP BY p.path, p.k
+            GROUP BY p.path, p.k, p.sum5
         ),
         measured AS (
             SELECT
-                f.path, f.t_start, f.levitation, f.conv_per_v, f.modal_mass, f.q,
+                f.path, f.t_start, f.chosen, f.levitation, f.conv_per_v, f.modal_mass, f.q,
                 ce.floor_v2_hz AS floor, ce.f_hz AS f_centre, c.chunks, l.stretches, l.wings, l.wing_bins,
                 coalesce(l.df_hz, low.df_hz) AS df_hz,
                 coalesce((l.k + {between_bins("l.top", "l.below", "l.above")}) * l.df_hz, c.f_hz) AS f_line,
@@ -5184,7 +6010,7 @@ def mode_files(*, w: int) -> dict:
             CROSS JOIN LATERAL (SELECT {line_share("m.df_hz", "m.q", "m.f_line")} AS share) AS s
         )
         SELECT
-            {local_time("p.t_start")} AS "start",
+            {local_time("p.t_start")} || CASE WHEN p.chosen THEN ', {SHOWN_ABOVE}' ELSE '' END AS "start",
             p.path AS file,
             p.levitation,
             CASE
@@ -5193,10 +6019,10 @@ def mode_files(*, w: int) -> dict:
                 WHEN p.chunks > 0 THEN p.chunks || ' chunks of ' || round(1 / p.df_hz) || ' s'
             END AS spectrum,
             CASE WHEN p.z < {SIGNIFICANCE_MIN} THEN NULL ELSE p.f_line END AS "f (Hz)",
-            CASE WHEN p.z < {SIGNIFICANCE_MIN} THEN NULL ELSE sqrt(p.v2) END AS "rms (V)",
-            CASE WHEN {counted} THEN p.v2_error / nullif(2 * sqrt(p.v2), 0) END AS "± (V)",
-            sqrt(p.v2_limit) AS "{UPPER_LIMIT} (V)",
-            sqrt(p.floor) AS "floor (V/√Hz)",
+            CASE WHEN p.z < {SIGNIFICANCE_MIN} THEN NULL ELSE sqrt(p.v2) END AS rms,
+            CASE WHEN {counted} THEN p.v2_error / nullif(2 * sqrt(p.v2), 0) END AS "±",
+            sqrt(p.v2_limit) AS "{UPPER_LIMIT}",
+            sqrt(p.floor) AS floor,
             p.z AS significance,
             p.wings AS "N",
             round(({by_chance})::numeric, 1) || ' ± ' || round(({N_SPREAD} * sqrt({by_chance}))::numeric, 1)
@@ -5208,7 +6034,7 @@ def mode_files(*, w: int) -> dict:
                      ELSE {kelvin("p.v2")} END,
                 CASE WHEN p.conv_per_v IS NULL OR p.modal_mass IS NULL THEN '{NEEDS_CALIBRATION}' END) AS "T (K)"
         FROM power p
-        ORDER BY p.t_start DESC
+        ORDER BY p.chosen DESC, p.t_start DESC
     """)
     link = (f"/d/{DASHBOARDS['mode'][0]}?${{__url_time_range}}&${{run:queryparam}}&${{focus:queryparam}}"
             "&${line:queryparam}&${span:queryparam}&var-clicked=&var-file=${__value.raw}")
@@ -5219,45 +6045,58 @@ def mode_files(*, w: int) -> dict:
         w=w,
         no_value="-",
         description=(
-            "Per file of the chosen runs with data in the time range, newest first, at most "
-            f"{MODE_TABLE_FILES}: the line of the chosen mode in the file's fine spectrum. Click a file to "
-            "show it in the panels above; the rows next to it are the files before and after. "
+            "Per file, the line of the chosen mode in the file's fine spectrum: first the file shown in the "
+            f"panels above (variable 'File'), marked '{SHOWN_ABOVE}' after its start, also when it "
+            "is older than the others or outside the time range; then the files of the chosen runs with data "
+            f"in the time range, newest first; at most {MODE_TABLE_FILES} rows. Click a file to show it in the "
+            "panels above. "
             "'spectrum': what the numbers come from: the whole stretches of the fine spectrum, or the chunks "
             "(table modes) for a file processed before the fine spectrum existed, until it is processed "
             "again, and for a file shorter than one stretch. "
             "'f (Hz)': the strongest bin of the mode's window (its half width around where the chunks put "
             "the line, as for the span of the plots above), and where between the bins the line lies (from "
             "the bin's neighbours, as for the Hann window); from chunks, the median of those in which the "
-            "line stands out. 'rms (V)': the root of the line's mean square P: the PSD of its 5 bins times "
-            "the bin width, with the floor's part of those bins taken off, over the share of the line in "
-            f"them. That share is that of a Lorentzian of the mode's Q (column q, dashboard {calibration}); "
-            "without a Q the 5 bins are taken to hold the whole line, which is right for a line much "
+            "line stands out. 'rms' (in V to 3 significant digits, as '±' and the limit): the root of the "
+            "line's mean square P: the PSD of its 5 bins times the bin width, with the floor's part of "
+            "those bins taken off, over the share of the line in them. That share is that of a Lorentzian "
+            f"of the mode's Q (column q, dashboard {calibration}); without a Q the 5 bins are taken to hold "
+            "the whole line, which is right for a line much "
             "narrower than a bin: a ring-down of the amplitude longer than a stretch (96 % for one as long, "
-            "84 % for a quarter). '± (V)': its standard deviation from the detection noise in the 5 bins, "
-            f"with which a steady line beats. '{UPPER_LIMIT} (V)', for every file: the rms of a line that "
-            "would read more than this file's 5 bins in 95 % of the files. "
-            f"'floor (V/√Hz)': {FLOOR_WORDS}. 'significance': how unlikely noise alone is to put the strongest "
+            "84 % for a quarter). Each stretch goes through one Hann window, which weights the power of its "
+            "middle: in a stretch of 600 s the first and the last minute count half a per cent of an average "
+            "minute, the second and the ninth 13 %; and a line that wanders by more than about 2 bins within "
+            "a stretch spreads beyond its 5 bins and reads low. The rms on the walls is the root of the mean "
+            "of the line powers of the minutes (60 s chunks, each through its own window, in 5 bins ten "
+            "times as wide, with the noise of those bins left in). So the two agree for a steady line well "
+            "above the floor; for a weak line the walls read higher, and for a mode that changes or moves "
+            "within the file the two can differ by much more. '±': its standard deviation from the "
+            f"detection noise in the 5 bins, with which a steady line beats. '{UPPER_LIMIT}', for every "
+            "file: the rms of a line that would read more than this file's 5 bins in 95 % of the files. "
+            f"'floor': {FLOOR_WORDS}. 'significance': how unlikely noise alone is to put the strongest "
             "bin of the window so far above the floor, as the standard deviations a normal distribution "
             "goes up with the same chance (a bin of noise alone is the mean of as many exponential draws as "
             "there are stretches). Every bin of the window is a chance, counted as independent: in the "
             "default window, ±0.5 Hz in bins of 1/600 Hz, a line must stand about 2 dB higher than in one "
-            f"of 5 bins. Noise alone reaches {SIGNIFICANCE_MIN} in {NOISE_PASSES}. Below "
+            f"of 5 bins. Noise alone reaches {SIGNIFICANCE_MIN} in {NOISE_PASSES}. From {SIGNIFICANCE_SHOWN} on "
+            f"it reads '> {SIGNIFICANCE_SHOWN}': noise alone does that less than once in 1e197 files, and more "
+            "digits say no more than that the line is there; its size is 'rms'. Below "
             f"{SIGNIFICANCE_MIN} (grey) no line stands out: 'f', 'rms' and '±' are '-', and 'T' is its "
             f"{UPPER_LIMIT} ('<'). From chunks there is no significance, error or limit, and '-' where the "
-            f"chunks see no line. 'N': the bins of the window, more than {LINE_NEAR_BINS} bins from the line, "
-            f"that stand {WING_FLOOR_FACTOR} times above the floor (the wings of a mode driven by force "
-            "noise); 'N by chance': how many of them noise alone gives on average, ± how much that scatters "
-            f"(about {N_SPREAD:g} times its root: neighbouring bins share their fluctuations; "
-            f"{N_BY_CHANCE_WORDS}). 'jumps': the jumps of the readout in the file (chunks.n_jumps; orange "
-            "from one): a jump spreads over the whole spectrum of the file and lifts its floor and wings. "
-            "'T (K)': the energy in the line as a temperature, M (2πf)^2 (m/V)^2 P / k_B, with its error "
-            f"as for 'rms'; it needs m/V and the mass (dashboard {calibration}). The energy of a mode "
-            "changes over its ring-down time, so beyond that error one file scatters by about 100 % for a "
-            "ring-down longer than the file. The force-noise temperature from the wings, and the errors "
-            "that go with it, wait for a trial on real files. Times in Central European time."
+            f"chunks see no line. 'N': the bins of the window that stand {WING_FLOOR_FACTOR} times above the "
+            "floor (the wings of a mode driven by force noise), without those that the line's own shape "
+            f"fills, {LINE_SHAPE_WORDS}; 'N by chance': how many of the bins counted noise alone gives on "
+            f"average, ± how much that scatters (about {N_SPREAD:g} times its root: neighbouring bins share "
+            f"their fluctuations; {N_BY_CHANCE_WORDS}). 'jumps': the jumps of the readout in the file "
+            "(chunks.n_jumps; orange from one): a jump spreads over the whole spectrum of the file and lifts "
+            "its floor and wings. 'T (K)': the energy in the line as a temperature, M (2πf)^2 (m/V)^2 P / "
+            f"k_B, with its error as for 'rms'; it needs m/V and the mass (dashboard {calibration}). The "
+            "energy of a mode changes over its ring-down time, so beyond that error one file scatters by "
+            "about 100 % for a ring-down longer than the file. The force-noise temperature from the wings, "
+            "and the errors that go with it, wait for a trial on real files. Times in Central European time."
         ),
         overrides=[
-            override("start", {"custom.width": 250}),
+            # Room for 'CEST, shown above' after the time, which marks the file of the plots.
+            override("start", {"custom.width": 310}),
             override("file", {
                 "mappings": [{"type": "regex", "options": {
                     "pattern": r"/^.*\/([^/]*)$/", "result": {"text": "$1", "index": 0}}}],
@@ -5265,12 +6104,17 @@ def mode_files(*, w: int) -> dict:
             override("levitation", {"custom.width": 100}),
             override("spectrum", {"custom.width": 150}),
             override("f (Hz)", {"decimals": 5, "custom.width": 100}),
-            override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 100}),
-            override("± (V)", {"unit": "sci", "decimals": 1, "custom.width": 80}),
-            override(f"{UPPER_LIMIT} (V)", {"unit": "sci", "decimals": 2, "custom.width": 160}),
-            override("floor (V/√Hz)", {"unit": "sci", "decimals": 2, "custom.width": 100}),
+            # Numbers, so that a click on the header sorts them by size; without
+            # decimals Grafana 13.3.2 gives each value 3 significant digits after
+            # its SI prefix (getDecimalsForValue in baseFormatters.ts), '45.6 nV'.
+            *(override(name, {**VOLTS, "custom.width": width})
+              for name, width in (("rms", 100), ("±", 90), (UPPER_LIMIT, 130))),
+            override("floor", {"unit": "si:V/√Hz", "custom.width": 110}),
             override("significance", {
                 "decimals": 1, "custom.width": 105, "color": {"mode": "thresholds"},
+                "mappings": [{"type": "range", "options": {
+                    "from": SIGNIFICANCE_SHOWN, "to": None,
+                    "result": {"text": f"> {SIGNIFICANCE_SHOWN}", "index": 0}}}],
                 "thresholds": thresholds((VERDICT_COLORS["unknown"], None), (NEUTRAL, SIGNIFICANCE_MIN)),
                 "custom.cellOptions": {"type": "color-text"}}),
             override("N", {"decimals": 0, "custom.width": 60}),
@@ -5285,10 +6129,14 @@ def mode_files(*, w: int) -> dict:
 
 
 def mode() -> Dashboard:
-    # Refreshed as the walls are, whose points lead here.
-    d = Dashboard("mode", time_from="now-24h", refresh="1m",
+    # A refresh reads the fine spectra of up to 300 files: for a mode near
+    # 100 Hz and 24 hours, 2.7 s of the database (measured on PostgreSQL 17
+    # with 2200 files of 600 s; 4.4 s near 200 Hz). So every 5 minutes, as
+    # Signal, half the length of a file; the walls refresh every minute.
+    d = Dashboard("mode", time_from="now-24h", refresh="5m",
                   variables=[var_run(), var_focus(), var_span(), var_file(), var_clicked(), var_line()])
     annotate_gaps(d)
+    annotate_logbook(d)
     d.row(11, mode_spectrum(w=15), force_noise(w=9))
     d.row(10, mode_spectrogram(w=GRID_COLUMNS))
     d.row(10, mode_files(w=GRID_COLUMNS))
@@ -5376,6 +6224,7 @@ def alert_rules() -> dict:
     # The thresholds and the window, as the texts give them.
     heartbeat_age = f"{HEARTBEAT_MAX_AGE_S // 60} minutes"
     bad_file_window = f"{BAD_FILE_WINDOW_S // 3600} hours"
+    new_data, new_unreadable = in_words(NEW_DATA_S), in_words(NEW_UNREADABLE_S)
     rules = [
         # The number is the age of the newest heartbeat row, the same row the
         # "Worker" tiles show. Two cases are turned into a huge age, so that
@@ -5424,24 +6273,29 @@ def alert_rules() -> dict:
         # a 5 kHz file is 100 minutes long and is normally processed about
         # 20 minutes after it ends, and after an outage the worker stores
         # files whose data is many hours old.
-        # Re-processing (`poldq once --all`, a new worker version) gives
-        # every file a new processed_at. So that this does not page for the
-        # bad files of an old run, only data of the last 7 days counts;
-        # unreadable files have no t_end, so their modification time is used.
+        # But processing data again (`poldq once --all`, a new worker
+        # version) gives every file a new processed_at, and would page for
+        # the bad files of the days before. So a bad file counts only while
+        # its data ended NEW_DATA_S ago or less. The price: a bad file whose
+        # data ended longer ago than that when it was checked is never
+        # reported here, also when the worker catches up on the files of an
+        # outage, newest first; their verdicts are on dashboard Overview.
+        # And processing the newest files again reports their bad ones again.
         # Table files is read directly: verdict 'bad' in view file_timeline
         # is exactly quality 'bad', and the view would sort all files of all
         # runs on every evaluation, once a minute.
+        # A file the worker could not read has no t_end. It is tried again
+        # every hour (RETRY_FAILED_AFTER in src/poldq/worker.py) and gets a
+        # new processed_at each time, so it never leaves the window: it
+        # counts only while it was modified NEW_UNREADABLE_S ago or less, and
+        # the rule fires until the file can be read, or for that long.
         # A file whose FLAC copy failed counts as well, whatever its quality.
         # When the output disk is full or cannot be written to, every copy
         # fails while the files are good and the worker's passes succeed, so
         # no other rule sees it. One count over files and their compression
         # row, so that a bad file whose copy failed is one file, not two.
-        # How long it fires: a file that is bad for a reason inside it is
-        # checked once, so the rule ends by itself when the window has
-        # passed. A file the worker could not read is tried again every hour
-        # (RETRY_FAILED_AFTER in src/poldq/worker.py) and gets a new
-        # processed_at each time. The window is two hours, so the rule keeps
-        # firing until the file can be read, or is 7 days old.
+        # A file that is bad for a reason inside it is checked once, so the
+        # rule ends by itself when the window has passed.
         # A failed copy counts for as long as it is failed, without the
         # window. The worker does not read a file again only to copy it
         # while the output disk is below compression.min_free_bytes
@@ -5465,13 +6319,19 @@ def alert_rules() -> dict:
                      "or a FLAC copy failed."),
             description=(
                 f"The worker checked a file in the last {bad_file_window} and found it bad or could not "
-                "read it, or the FLAC copy of a file could not be written. Only files with "
-                "data of the last 7 days count (for a file that could not be read: modified "
-                "in the last 7 days). The worker tries a file it could not read again every "
-                "hour, so this alert keeps firing until the file can be read, or is 7 days "
-                "old. A failed copy counts until the copy is made, or the data are 7 days "
-                "old. For a file that is bad for a reason inside it, or of a kind the reader "
-                f"does not take, the alert ends by itself after {bad_file_window}. If many copies fail "
+                "read it, or the FLAC copy of a file could not be written. A bad file counts "
+                f"only if its data ended in the last {new_data}: it stops counting {bad_file_window} "
+                f"after it was checked, or {new_data} after its data ended if that comes first. "
+                f"A bad file whose data ended more than {new_data} before it was checked never counts, "
+                "also when the files of an outage are checked late: their verdicts are on dashboard "
+                f"{overview_title}. Checking the files of the last {new_data} again (a new version "
+                "of the worker) counts their bad ones again; older files checked again do not count. "
+                "A file that could not be read counts only if it was modified in "
+                f"the last {new_unreadable}. The worker tries it again every hour, so this alert keeps "
+                f"firing until the file can be read, or for {new_unreadable}. A failed copy counts "
+                "until the copy is made, or the data are 7 days "
+                "old. A file of a kind the reader does not take is checked once and counts for "
+                f"{bad_file_window} after that. If many copies fail "
                 "at once, the output disk is probably full, nearly full or cannot be written "
                 "to; while it is nearly full the worker makes no copies, and 'Worker status' "
                 "says 'copies paused' at every scan and while the worker is idle. See the "
@@ -5480,7 +6340,7 @@ def alert_rules() -> dict:
                 f"compressions' on dashboard {DASHBOARDS['storage'][1]}; set the time range "
                 "to 7 days if the file is not listed."
             ),
-            query="""
+            query=f"""
                 SELECT
                     now() AS "time",
                     (
@@ -5488,12 +6348,13 @@ def alert_rules() -> dict:
                            FROM files f
                            LEFT JOIN compression c USING (path)
                           WHERE f.t_start IS NOT NULL
-                            AND f.t_end > now() - interval '7 days'
-                            AND (c.status = 'failed'
-                                 OR (f.quality = 'bad' AND $__timeFilter(f.processed_at))))
+                            AND ((c.status = 'failed' AND f.t_end > now() - interval '7 days')
+                                 OR (f.quality = 'bad'
+                                     AND f.t_end > now() - interval '{new_data}'
+                                     AND $__timeFilter(f.processed_at))))
                         + (SELECT count(*) FROM unreadable_files
                             WHERE $__timeFilter(processed_at)
-                              AND mtime > now() - interval '7 days')
+                              AND mtime > now() - interval '{new_unreadable}')
                     )::float8 AS n_files
             """,
         ),
@@ -5549,10 +6410,10 @@ def alert_rules() -> dict:
         ),
         # The readout out of lock, as view readout_state infers it from the
         # signal (nothing records the lock), in a file the worker checked in
-        # the window: the window and the 7 days of the bad-file rule, for the
-        # same reasons. A file is checked once, so the rule ends by itself
-        # when the window has passed; processing old data again does not
-        # fire it. The number is the count of such files.
+        # the window whose data ended NEW_DATA_S ago or less: as the bad-file
+        # rule, for the same reasons, and with the same prices. A file is
+        # checked once, so the rule ends by itself when the window has
+        # passed. The number is the count of such files.
         # The files are chosen first and handed to the view as an array of
         # paths, which PostgreSQL pushes into the view (see
         # readout_timeline()); a filter on the view's output would read every
@@ -5575,17 +6436,21 @@ def alert_rules() -> dict:
                 f"when the output stood still for {OUT_OF_LOCK_FLAT_S:g} s or longer, when it "
                 f"holds {OUT_OF_LOCK_JUMPS} or more jumps, or when the low-frequency bands and "
                 f"the pulse-tube lines hold less than {100 * OUT_OF_LOCK_LF_SHARE:g} % of its "
-                "variance. This rule counts the files checked in the last "
-                f"{bad_file_window} with at least one such chunk. Only files with data of the "
-                "last 7 days count, so processing old data again does not fire it; it ends by "
-                f"itself {bad_file_window} after the last such file was checked. A file that "
-                "ends in zeros (an aborted acquisition) also reads out of lock in its last "
-                "chunk. See 'SQUID readout (inferred)' on dashboards "
+                f"variance. {JUMP_BLIND} This rule counts the files checked in the last "
+                f"{bad_file_window} with at least one such chunk, if their data ended in the last "
+                f"{new_data}. A file stops counting {bad_file_window} after it was checked, or "
+                f"{new_data} after its data ended if that comes first; the alert ends when no file "
+                f"counts. A file whose data ended more than {new_data} before it was checked never "
+                "counts, also when the files of an outage are checked late. Checking the files of "
+                f"the last {new_data} again (a new version of the worker) counts them again; older "
+                "files checked again do not count. A chunk in the zeros at the end of a file, if they last "
+                f"{OUT_OF_LOCK_FLAT_S:g} s or longer (an aborted acquisition), reads 'no data', "
+                "not out of lock. See 'SQUID readout (inferred)' on dashboards "
                 f"{DASHBOARDS['modes'][1]} and {overview_title}, and the 'Readout' panels on "
                 f"dashboard {DASHBOARDS['signal'][1]}. If the readout did lose lock, check the "
                 "SQUID electronics and lock it again."
             ),
-            query="""
+            query=f"""
                 SELECT
                     now() AS "time",
                     count(DISTINCT r.path)::float8 AS n_files
@@ -5595,7 +6460,7 @@ def alert_rules() -> dict:
                       SELECT f.path
                       FROM files f
                       WHERE $__timeFilter(f.processed_at)
-                        AND f.t_end > now() - interval '7 days'
+                        AND f.t_end > now() - interval '{new_data}'
                   ))
             """,
         ),
@@ -5623,7 +6488,7 @@ def outputs() -> dict[Path, bytes]:
                  for d in (overview(), signal(), mode(), timeline(), storage(), modes(), precalibration(),
                            calibration())}
     documents[ALERTING_DIR / "rules.json"] = alert_rules()
-    documents[SETTINGS_DIR / "settings.json"] = settings().json()
+    documents.update({SETTINGS_DIR / f"{d.key}.json": d.json() for d in (settings(), logbook())})
     # ASCII only and a fixed layout, so the output is the same on every machine.
     return {path: (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("ascii")
             for path, doc in documents.items()}

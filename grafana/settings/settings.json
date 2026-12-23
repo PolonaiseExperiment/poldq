@@ -13,158 +13,7 @@
     "to": "now"
   },
   "timepicker": {
-    "quick_ranges": [
-      {
-        "display": "Last 5 minutes",
-        "from": "now-5m",
-        "to": "now"
-      },
-      {
-        "display": "Last 15 minutes",
-        "from": "now-15m",
-        "to": "now"
-      },
-      {
-        "display": "Last 30 minutes",
-        "from": "now-30m",
-        "to": "now"
-      },
-      {
-        "display": "Last 1 hour",
-        "from": "now-1h",
-        "to": "now"
-      },
-      {
-        "display": "Last 3 hours",
-        "from": "now-3h",
-        "to": "now"
-      },
-      {
-        "display": "Last 6 hours",
-        "from": "now-6h",
-        "to": "now"
-      },
-      {
-        "display": "Last 12 hours",
-        "from": "now-12h",
-        "to": "now"
-      },
-      {
-        "display": "Last 24 hours",
-        "from": "now-24h",
-        "to": "now"
-      },
-      {
-        "display": "Last 2 days",
-        "from": "now-2d",
-        "to": "now"
-      },
-      {
-        "display": "Last 7 days",
-        "from": "now-7d",
-        "to": "now"
-      },
-      {
-        "display": "Last 30 days",
-        "from": "now-30d",
-        "to": "now"
-      },
-      {
-        "display": "Last 90 days",
-        "from": "now-90d",
-        "to": "now"
-      },
-      {
-        "display": "Last 6 months",
-        "from": "now-6M",
-        "to": "now"
-      },
-      {
-        "display": "Last 1 year",
-        "from": "now-1y",
-        "to": "now"
-      },
-      {
-        "display": "Last 2 years",
-        "from": "now-2y",
-        "to": "now"
-      },
-      {
-        "display": "Last 5 years",
-        "from": "now-5y",
-        "to": "now"
-      },
-      {
-        "display": "Yesterday",
-        "from": "now-1d/d",
-        "to": "now-1d/d"
-      },
-      {
-        "display": "Day before yesterday",
-        "from": "now-2d/d",
-        "to": "now-2d/d"
-      },
-      {
-        "display": "This day last week",
-        "from": "now-7d/d",
-        "to": "now-7d/d"
-      },
-      {
-        "display": "Previous week",
-        "from": "now-1w/w",
-        "to": "now-1w/w"
-      },
-      {
-        "display": "Previous month",
-        "from": "now-1M/M",
-        "to": "now-1M/M"
-      },
-      {
-        "display": "Previous year",
-        "from": "now-1y/y",
-        "to": "now-1y/y"
-      },
-      {
-        "display": "Today",
-        "from": "now/d",
-        "to": "now/d"
-      },
-      {
-        "display": "Today so far",
-        "from": "now/d",
-        "to": "now"
-      },
-      {
-        "display": "This week",
-        "from": "now/w",
-        "to": "now/w"
-      },
-      {
-        "display": "This week so far",
-        "from": "now/w",
-        "to": "now"
-      },
-      {
-        "display": "This month",
-        "from": "now/M",
-        "to": "now/M"
-      },
-      {
-        "display": "This month so far",
-        "from": "now/M",
-        "to": "now"
-      },
-      {
-        "display": "This year",
-        "from": "now/y",
-        "to": "now/y"
-      },
-      {
-        "display": "This year so far",
-        "from": "now/y",
-        "to": "now"
-      }
-    ]
+    "hidden": true
   },
   "refresh": "",
   "links": [
@@ -263,6 +112,18 @@
       "targetBlank": false,
       "includeVars": false,
       "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Logbook",
+      "url": "/d/poldq-logbook?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Logbook",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
     }
   ],
   "templating": {
@@ -275,146 +136,9 @@
     {
       "id": 1,
       "gridPos": {
-        "h": 11,
+        "h": 10,
         "w": 12,
         "x": 0,
-        "y": 0
-      },
-      "type": "table",
-      "title": "Mode settings",
-      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the quality factor q are the calibration. 'missing': what the mode still lacks for its temperature (f0, conv_per_v, modal_mass) and for the temperature its force noise stands for (q as well). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. updated_at: when the row last changed. Current state: not affected by the time range or the run.",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "poldq-settings"
-      },
-      "pluginVersion": "13.3.1",
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "grafana-postgresql-datasource",
-            "uid": "poldq-settings"
-          },
-          "editorMode": "code",
-          "rawQuery": true,
-          "format": "table",
-          "rawSql": "SELECT\n    s.levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "custom": {
-            "align": "auto",
-            "cellOptions": {
-              "type": "auto"
-            }
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "f0_hz"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "suffix:Hz"
-              },
-              {
-                "id": "decimals",
-                "value": 4
-              },
-              {
-                "id": "mappings",
-                "value": [
-                  {
-                    "type": "special",
-                    "options": {
-                      "match": "null",
-                      "result": {
-                        "text": "not known yet",
-                        "index": 0
-                      }
-                    }
-                  }
-                ]
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "half_width_hz"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "suffix:Hz"
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "conv_per_v"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "sci"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "modal_mass"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "sci"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "q"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "sci"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 2,
-      "gridPos": {
-        "h": 11,
-        "w": 7,
-        "x": 12,
         "y": 0
       },
       "type": "volkovlabs-form-panel",
@@ -472,7 +196,7 @@
           "header": [],
           "contentType": "application/json",
           "payloadMode": "custom",
-          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst key = /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));\nconst levitation = key ? \"'\" + key[1] + \"'\" : 'NULL';\nconst name = key ? \"'\" + key[2] + \"'\" : 'NULL';\nconst optional = (raw, what) => {\n  const text = String(raw ?? '').trim();\n  const number = Number(text);\n  return text === '' ? 'NULL'\n    : (Number.isFinite(number) && number > 0 ? String(number) : \"'\" + what + \" must be empty or a positive number'\");\n};\nconst halfWidth = Number(value.half_width_hz);\nreturn {\n  levitation,\n  name,\n  f0_hz: optional(value.f0_hz, 'f0'),\n  half_width_hz: Number.isFinite(halfWidth) && halfWidth > 0 ? String(halfWidth)\n    : \"'half width must be a positive number of Hz'\",\n  check_snr: value.check_snr === true ? 'true' : 'false',\n  conv_per_v: optional(value.conv_per_v, 'calibration'),\n  modal_mass: optional(value.modal_mass, 'mass'),\n  q: optional(value.q, 'Q'),\n};",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst key = /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));\nconst levitation = key ? \"'\" + key[1] + \"'\" : 'NULL';\nconst name = key ? \"'\" + key[2] + \"'\" : 'NULL';\nconst decimal = (text) => /^[+]?(\\d+\\.?\\d*|\\.\\d+)(e[-+]?\\d+)?$/i.test(text) ? Number(text) : NaN;\nconst optional = (raw, what) => {\n  const text = String(raw ?? '').trim();\n  const number = decimal(text);\n  return text === '' ? 'NULL'\n    : (Number.isFinite(number) && number > 0 ? String(number) : \"'\" + what + \" must be empty or a positive number'\");\n};\nconst halfWidth = decimal(String(value.half_width_hz ?? '').trim());\nreturn {\n  levitation,\n  name,\n  f0_hz: optional(value.f0_hz, 'f0'),\n  half_width_hz: Number.isFinite(halfWidth) && halfWidth > 0 ? String(halfWidth)\n    : \"'half width must be a positive number of Hz'\",\n  check_snr: value.check_snr === true ? 'true' : 'false',\n  conv_per_v: optional(value.conv_per_v, 'calibration'),\n  modal_mass: optional(value.modal_mass, 'mass'),\n  q: optional(value.q, 'Q'),\n};",
           "payload": {
             "refId": "A",
             "datasource": {
@@ -526,7 +250,7 @@
             "id": "key",
             "title": "Levitation/mode",
             "type": "select",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "The mode to change.",
             "section": "",
@@ -547,7 +271,7 @@
             "id": "f0_hz",
             "title": "f0 (Hz)",
             "type": "string",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "Centre frequency. Empty: not known, the worker detects it.",
             "section": "",
@@ -560,15 +284,14 @@
             "uid": "mode-settings-half_width_hz",
             "id": "half_width_hz",
             "title": "Half width (Hz)",
-            "type": "number",
-            "labelWidth": 14,
+            "type": "string",
+            "labelWidth": 20,
             "width": null,
-            "tooltip": "The peak is searched within f0 +- this.",
+            "tooltip": "The peak is searched within f0 +- this, a positive number.",
             "section": "",
             "unit": "",
             "hidden": false,
-            "value": 0.5,
-            "min": 0.001,
+            "value": "",
             "fieldName": "half_width_hz"
           },
           {
@@ -576,7 +299,7 @@
             "id": "check_snr",
             "title": "Check SNR",
             "type": "boolean",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "Whether a weak line makes a file warn.",
             "section": "",
@@ -590,7 +313,7 @@
             "id": "conv_per_v",
             "title": "Calibration (m/V)",
             "type": "string",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "Motion per volt, e.g. 2e-7 (rad/V with a moment of inertia as mass). Empty: not known, no temperature.",
             "section": "",
@@ -604,7 +327,7 @@
             "id": "modal_mass",
             "title": "Mass (kg)",
             "type": "string",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "Modal mass, e.g. 1e-6. Empty: not known, no temperature.",
             "section": "",
@@ -618,7 +341,7 @@
             "id": "q",
             "title": "Quality factor Q",
             "type": "string",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "Frequency over the width of the resonance, e.g. 1e6; empty: not known, no temperature from the force noise.",
             "section": "",
@@ -656,11 +379,11 @@
       }
     },
     {
-      "id": 3,
+      "id": 2,
       "gridPos": {
-        "h": 11,
-        "w": 5,
-        "x": 19,
+        "h": 10,
+        "w": 12,
+        "x": 12,
         "y": 0
       },
       "type": "volkovlabs-form-panel",
@@ -772,7 +495,7 @@
             "id": "name",
             "title": "Name",
             "type": "string",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "Letters, digits, '_', '.' and '-'. A name that exists moves the start of that levitation; 'default' cannot move.",
             "section": "",
@@ -785,7 +508,7 @@
             "id": "since",
             "title": "Since",
             "type": "string",
-            "labelWidth": 14,
+            "labelWidth": 20,
             "width": null,
             "tooltip": "When it began, Central European time, like 2030-03-10 14:00.",
             "section": "",
@@ -819,6 +542,145 @@
           "elementDisplayMode": "all"
         },
         "elementValueChanged": ""
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 18,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "type": "table",
+      "title": "Mode settings",
+      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the quality factor q are the calibration. 'missing': what the mode still lacks for its temperature (f0, conv_per_v, modal_mass) and for the temperature its force noise stands for (q as well). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. updated_at: when the row last changed. Current state: not affected by the time range or the run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    s.levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "minWidth": 110,
+            "wrapText": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null",
+                      "result": {
+                        "text": "not known yet",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "half_width_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "conv_per_v"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "modal_mass"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "q"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
       }
     }
   ]

@@ -16,19 +16,30 @@ Steps 1-3 need no database. Step 4 is what the NixOS VM test runs.
 
 One exception to "only SELECT": the update request of a Business Forms panel
 (``options.update.payload.rawSql`` of a panel of type ``volkovlabs-form-panel``)
-must be one of two statements, and reads no other relation: an UPDATE of table
-``mode_settings`` that sets only the columns in ``FORM_UPDATE_COLUMNS`` of one
-row, ``WHERE levitation = ${payload.levitation} AND name = ${payload.name}``, to
-values made of constants alone (_written); or an INSERT of one row of
-constants into table ``levitations``, which on a conflict on the name sets only
-``FORM_INSERT_SET`` to the values given. RETURNING may name columns. The
-requests of such a panel may use ``${payload.<id>}`` (the values the form
-sends); the update may also use ``${__user.login:sqlstring}``. With ``--dsn``
-the update is only EXPLAINed, and only if the connected role may write to the
-table. This guards against mistakes in our own dashboards, not against an
-attacker: role poldq_settings is what limits the form.
+must be one of four statements, and reads no other relation:
 
-    poldq check-sql grafana/dashboards grafana/alerting
+- an UPDATE of table ``mode_settings`` that sets only the columns in
+  ``FORM_UPDATE_COLUMNS`` of one row, ``WHERE levitation =
+  ${payload.levitation} AND name = ${payload.name}``, to values made of
+  constants alone (_written);
+- an INSERT of one row of constants into table ``levitations``, which on a
+  conflict on the name sets only ``FORM_INSERT_SET`` to the values given;
+- an INSERT of one row into table ``logbook``, of exactly the columns
+  ``LOGBOOK_COLUMNS``, each a constant, now(), or free text as
+  ``convert_from(decode(<NULL or a quoted string of hex digits>, 'hex'), 'UTF8')``,
+  and in the panel each written as ``LOGBOOK_WRITTEN`` says;
+- an UPDATE of table ``logbook`` that only crosses out one entry: ``SET
+  struck_at = now() WHERE id = ${payload.id} AND struck_at IS NULL``.
+
+RETURNING may name columns. The requests of such a panel may use
+``${payload.<id>}`` (the values the form sends); the update may also use
+``${__user.login:sqlstring}``. They name no dashboard variable: an address
+sets those. With ``--dsn`` the update is only EXPLAINed,
+and only if the connected role may write to the table. This guards against
+mistakes in our own dashboards, not against an attacker: role poldq_settings
+is what limits the form.
+
+    poldq check-sql grafana/dashboards grafana/alerting grafana/settings
     poldq check-sql --dsn postgresql:///poldq --var run=Run01 grafana/
 """
 
@@ -98,8 +109,27 @@ FORM_UPDATE_COLUMNS = frozenset(
 FORM_INSERT_TABLE = "levitations"
 FORM_INSERT_COLUMNS = frozenset({"name", "since", "updated_by"})
 FORM_INSERT_SET = frozenset({"since", "updated_by"})
+LOGBOOK = "logbook"
+LOGBOOK_COLUMNS = frozenset({"t", "t_end", "text", "who", "entered_as"})
+# What a form may write into a column of the logbook. Free text travels as
+# the hex of its UTF-8 bytes: Business Forms pastes the payload into the
+# JSON text of the request, and the data source expands $__ macros even
+# inside a string. Matched against the value as pglast writes it out again,
+# so nothing else can hide in it; the payload is NULL when this is checked.
+_LOGBOOK_VALUE = re.compile(r"now\(\)|convert_from\(decode\((NULL|'[0-9A-Fa-f]*'), 'hex'\), 'UTF8'\)")
 _PAYLOAD = re.compile(r"\$\{payload\.[A-Za-z_][A-Za-z0-9_]*\}")
 USER_LOGIN = "${__user.login:sqlstring}"
+# What check_query puts in place of the login in the update of a form panel.
+CHECKED_LOGIN = "'grafana-user'"
+# Each column of an entry as the logbook's form panel writes it, once
+# check_query has put NULL in place of every ${payload.<id>} and
+# CHECKED_LOGIN in place of the login: t the payload or now(), t_end the
+# payload, text and who the payload's hex, entered_as the login. No fixed
+# value, macro, or payload that skips the hex. _LOGBOOK_VALUE is the looser
+# rule that the request as sent, with the payload's literals, must keep.
+_FROM_HEX = "convert_from(decode(NULL, 'hex'), 'UTF8')"
+LOGBOOK_WRITTEN = {"t": {"NULL", "now()"}, "t_end": {"NULL"}, "text": {_FROM_HEX}, "who": {_FROM_HEX},
+                   "entered_as": {CHECKED_LOGIN}}
 
 # Query.kind: an ordinary query; a request of a form panel that reads; the
 # update request of a form panel.
@@ -306,19 +336,26 @@ def _check_returning(stmt) -> None:
         raise SqlCheckError("RETURNING of a form panel may only name columns")
 
 
+def _one_row(stmt) -> tuple:
+    """The one row of VALUES of an INSERT, which must come alone: a WITH,
+    ORDER BY or LIMIT next to it could read a relation, and check_query
+    looks at no relation of a form's request but the table it writes to."""
+    select = stmt.selectStmt
+    rows = getattr(select, "valuesLists", None) or ()
+    if len(rows) != 1 or any(getattr(select, slot) for slot in select.__slots__ if slot != "valuesLists"):
+        raise SqlCheckError("the insert request of a form panel must be one row of VALUES and nothing else")
+    return rows[0]
+
+
 def _check_form_insert(stmt) -> None:
     """One row of constants into FORM_INSERT_TABLE; on a conflict on the
     name, that row gets the new values of FORM_INSERT_SET."""
     from pglast import ast
 
-    if stmt.relation.relname != FORM_INSERT_TABLE or stmt.relation.schemaname:
-        raise SqlCheckError(f"a form panel may only insert into {FORM_INSERT_TABLE}, "
-                            f"not {stmt.relation.relname}")
     columns = {target.name for target in stmt.cols or ()}
     if not columns or not columns <= FORM_INSERT_COLUMNS:
         raise SqlCheckError(f"a form panel may insert only {sorted(FORM_INSERT_COLUMNS)}")
-    rows = getattr(stmt.selectStmt, "valuesLists", None) or ()
-    if len(rows) != 1 or not all(isinstance(value, ast.A_Const) for value in rows[0]):
+    if not all(isinstance(value, ast.A_Const) for value in _one_row(stmt)):
         raise SqlCheckError("the insert request of a form panel must be one row of constants")
     if stmt.withClause is not None:
         raise SqlCheckError("the insert request of a form panel may not have WITH")
@@ -336,25 +373,13 @@ def _check_form_insert(stmt) -> None:
     _check_returning(stmt)
 
 
-def check_form_update(sql: str) -> str:
-    """The one statement that may write: a row for FORM_INSERT_TABLE
-    (_check_form_insert), or an UPDATE of FORM_UPDATE_TABLE that sets
-    FORM_UPDATE_COLUMNS only, to values a form may write (_written), of the
-    one row WHERE levitation = <a constant> AND name = <a constant>
-    (${payload.name} becomes one). Returns the table it writes to."""
-    from pglast import ast, parse_sql
+def _check_mode_update(stmt) -> None:
+    """An UPDATE of FORM_UPDATE_TABLE that sets FORM_UPDATE_COLUMNS only, to
+    values a form may write (_written), of the one row WHERE levitation = <a
+    constant> AND name = <a constant> (${payload.name} becomes one)."""
+    from pglast import ast
     from pglast.enums import A_Expr_Kind, BoolExprType
 
-    statements = parse_sql(sql)
-    if len(statements) == 1 and isinstance(statements[0].stmt, ast.InsertStmt):
-        _check_form_insert(statements[0].stmt)
-        return FORM_INSERT_TABLE
-    if len(statements) != 1 or not isinstance(statements[0].stmt, ast.UpdateStmt):
-        raise SqlCheckError("the update request of a form panel must be one UPDATE")
-    stmt = statements[0].stmt
-    if stmt.relation.relname != FORM_UPDATE_TABLE or stmt.relation.schemaname:
-        raise SqlCheckError(f"a form panel may only update {FORM_UPDATE_TABLE}, "
-                            f"not {stmt.relation.relname}")
     columns = {target.name for target in stmt.targetList}
     if not columns <= FORM_UPDATE_COLUMNS:
         raise SqlCheckError(f"a form panel may not set {sorted(columns - FORM_UPDATE_COLUMNS)}")
@@ -375,7 +400,81 @@ def check_form_update(sql: str) -> str:
     if stmt.withClause is not None or stmt.fromClause:
         raise SqlCheckError("the update request of a form panel may not have WITH or FROM")
     _check_returning(stmt)
-    return FORM_UPDATE_TABLE
+
+
+def _check_logbook_insert(stmt) -> None:
+    """One entry: a row of LOGBOOK_COLUMNS, each a value _LOGBOOK_VALUE
+    allows or a constant."""
+    from pglast import ast
+    from pglast.stream import RawStream
+
+    if sorted(target.name for target in stmt.cols or ()) != sorted(LOGBOOK_COLUMNS):
+        raise SqlCheckError(f"a form panel must insert into {LOGBOOK} exactly {sorted(LOGBOOK_COLUMNS)}")
+    if not all(isinstance(value, ast.A_Const) or _LOGBOOK_VALUE.fullmatch(RawStream()(value))
+               for value in _one_row(stmt)):
+        raise SqlCheckError(f"a form panel may write into {LOGBOOK} only a constant, now(), or "
+                            "convert_from(decode(<NULL or a quoted string of hex digits>, 'hex'), 'UTF8')")
+    if stmt.withClause is not None or stmt.onConflictClause is not None:
+        raise SqlCheckError("the insert request of a form panel may not have WITH or ON CONFLICT")
+    _check_returning(stmt)
+
+
+def _check_logbook_written(sql: str) -> None:
+    """The logbook's entry as the form panel writes it (LOGBOOK_WRITTEN)."""
+    from pglast import parse_sql
+    from pglast.stream import RawStream
+
+    stmt = parse_sql(sql)[0].stmt
+    wrong = sorted(target.name for target, value in zip(stmt.cols, _one_row(stmt))
+                   if RawStream()(value) not in LOGBOOK_WRITTEN[target.name])
+    if wrong:
+        raise SqlCheckError(
+            f"a form panel writes into {LOGBOOK} t as ${{payload.<id>}} or now(), t_end as ${{payload.<id>}} or "
+            "NULL, text and who as convert_from(decode(${payload.<id>}, 'hex'), 'UTF8'), entered_as as "
+            f"{USER_LOGIN}; not so: {wrong}")
+
+
+def _check_logbook_strike(stmt) -> None:
+    """One entry that stands is crossed out, and nothing else changes."""
+    from pglast.stream import RawStream
+
+    if [(target.name, RawStream()(target.val)) for target in stmt.targetList] != [("struck_at", "now()")]:
+        raise SqlCheckError(f"a form panel may only set struck_at = now() in {LOGBOOK}")
+    where = RawStream()(stmt.whereClause) if stmt.whereClause is not None else ""
+    if not re.fullmatch(r"id = (NULL|\d+) AND struck_at IS NULL", where):
+        raise SqlCheckError("the update request of a form panel needs a WHERE clause id = ${payload.id} "
+                            "AND struck_at IS NULL, so that it crosses out one entry that stands")
+    if stmt.withClause is not None or stmt.fromClause:
+        raise SqlCheckError("the update request of a form panel may not have WITH or FROM")
+    _check_returning(stmt)
+
+
+# The tables a form panel may write to, and the rules of each, by statement.
+FORM_INSERTS = {FORM_INSERT_TABLE: _check_form_insert, LOGBOOK: _check_logbook_insert}
+FORM_UPDATES = {FORM_UPDATE_TABLE: _check_mode_update, LOGBOOK: _check_logbook_strike}
+
+
+def check_form_update(sql: str) -> tuple[str, str]:
+    """The one statement that may write: an INSERT or UPDATE of a table of
+    FORM_INSERTS or FORM_UPDATES that keeps to the rules of that table.
+    Returns the table it writes to and the privilege it needs there,
+    'INSERT' or 'UPDATE'."""
+    from pglast import ast, parse_sql
+
+    statements = parse_sql(sql)
+    stmt = statements[0].stmt if len(statements) == 1 else None
+    if isinstance(stmt, ast.InsertStmt):
+        privilege, verb, rules = "INSERT", "insert into", FORM_INSERTS
+    elif isinstance(stmt, ast.UpdateStmt):
+        privilege, verb, rules = "UPDATE", "update", FORM_UPDATES
+    else:
+        raise SqlCheckError("the update request of a form panel must be one UPDATE or INSERT")
+    table = stmt.relation.relname
+    if table not in rules or stmt.relation.schemaname:
+        written = ".".join(filter(None, (stmt.relation.schemaname, table)))
+        raise SqlCheckError(f"a form panel may only {verb} {' or '.join(rules)}, not {written}")
+    rules[table](stmt)
+    return table, privilege
 
 
 def check_query(query: Query, known: set[str], variables: dict[str, str] | None = None) -> str:
@@ -385,12 +484,22 @@ def check_query(query: Query, known: set[str], variables: dict[str, str] | None 
     raw = query.raw
     if query.kind in (FORM_READ, FORM_UPDATE):
         raw = _PAYLOAD.sub("NULL", raw)
+        # Business Forms pastes a variable into the JSON text of the request,
+        # and an address sets it: what a link of anyone's says would reach
+        # the data source's macros.
+        named = _VAR.search(raw)
+        if named:
+            raise SqlCheckError(f"a request of a form panel names dashboard variable {named.group(0)}; "
+                                "it may use only ${payload.<id>} and, to write, " + USER_LOGIN)
     if query.kind == FORM_UPDATE:
-        raw = raw.replace(USER_LOGIN, "'grafana-user'")
+        raw = raw.replace(USER_LOGIN, CHECKED_LOGIN)
     sql = substitute(raw, variables)
     try:
         if query.kind == FORM_UPDATE:
-            relations, ctes = {check_form_update(sql)}, set()
+            table, privilege = check_form_update(sql)
+            if (table, privilege) == (LOGBOOK, "INSERT"):
+                _check_logbook_written(sql)
+            relations, ctes = {table}, set()
         else:
             relations, ctes = relations_read(sql)
     except ParseError as exc:
@@ -437,8 +546,7 @@ def main(argv: list[str] | None = None) -> int:
                             # the form writes as role poldq_settings: a read-only
                             # role (grafana, in the VM test) cannot plan the
                             # update, so it is only parsed there.
-                            cur.execute("SELECT has_any_column_privilege(%s, 'UPDATE')",
-                                        (check_form_update(sql),))
+                            cur.execute("SELECT has_any_column_privilege(%s, %s)", check_form_update(sql))
                             if cur.fetchone()[0]:
                                 cur.execute("EXPLAIN " + sql)  # plans it, changes nothing
                             else:

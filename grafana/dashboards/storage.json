@@ -251,6 +251,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Logbook",
+      "url": "/d/poldq-logbook?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Logbook",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
     }
   ],
   "templating": {
@@ -311,6 +323,27 @@
           "rawQuery": true,
           "format": "table",
           "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1 DESC\nLIMIT 500"
+        }
+      },
+      {
+        "name": "Logbook",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "#17becf",
+        "target": {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t AS \"time\",\n    t_end AS \"timeEnd\",\n    replace(replace(replace(replace(text, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>')\n      || CASE WHEN who = '' THEN '' ELSE ' - ' || replace(replace(replace(replace(who, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>') END\n      || ' (#' || id || ')' AS text\nFROM logbook\nWHERE struck_at IS NULL\n  AND t <= $__timeTo()::timestamptz\n  AND coalesce(t_end, t) >= $__timeFrom()::timestamptz\nORDER BY coalesce(t_end, t) DESC\nLIMIT 200"
         }
       }
     ]
@@ -641,7 +674,14 @@
           "color": {
             "mode": "fixed",
             "fixedColor": "blue"
-          }
+          },
+          "links": [
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Compression%20ratio%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": []
       },
@@ -699,7 +739,14 @@
           "color": {
             "mode": "fixed",
             "fixedColor": "blue"
-          }
+          },
+          "links": [
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Bits%20on%20disk%20per%20sample%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
+            }
+          ]
         },
         "overrides": []
       },
@@ -742,7 +789,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t_start,\n    f.name,\n    f.fs_hz,\n    c.status,\n    c.verified,\n    c.reason,\n    f.size_bytes\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status IN ('skipped', 'failed')\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC\nLIMIT 200"
+          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t_start,\n    f.name,\n    f.fs_hz,\n    c.status,\n    c.verified,\n    c.reason,\n    f.size_bytes\nFROM compression c\nJOIN files f USING (path)\nWHERE c.status IN ('skipped', 'failed')\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY (c.status = 'failed' OR c.verified IS FALSE) DESC, f.t_start DESC\nLIMIT 200"
         }
       ],
       "fieldConfig": {
@@ -752,7 +799,8 @@
             "cellOptions": {
               "type": "auto"
             }
-          }
+          },
+          "noValue": "none"
         },
         "overrides": [
           {
@@ -776,6 +824,34 @@
               {
                 "id": "unit",
                 "value": "hertz"
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "verified"
+            },
+            "properties": [
+              {
+                "id": "noValue",
+                "value": "-"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reason"
+            },
+            "properties": [
+              {
+                "id": "noValue",
+                "value": "-"
               }
             ]
           },

@@ -1,0 +1,636 @@
+{
+  "uid": "poldq-logbook",
+  "title": "POLONAISE DQ - Logbook",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timepicker": {
+    "hidden": true
+  },
+  "refresh": "",
+  "links": [
+    {
+      "type": "link",
+      "title": "Pre-calibration (wall)",
+      "url": "/d/poldq-precalibration?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Modes (wall)",
+      "url": "/d/poldq-modes?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/poldq-overview?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Overview",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Signal",
+      "url": "/d/poldq-signal?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Signal",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Mode",
+      "url": "/d/poldq-mode?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Mode",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Timeline",
+      "url": "/d/poldq-timeline?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Timeline",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Storage",
+      "url": "/d/poldq-storage?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Storage",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Calibration",
+      "url": "/d/poldq-calibration?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Settings",
+      "url": "/d/poldq-settings?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Settings",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 11,
+        "w": 14,
+        "x": 0,
+        "y": 0
+      },
+      "type": "volkovlabs-form-panel",
+      "title": "Write in the logbook",
+      "description": "An entry: when it happened (empty: now), until when for a period, what happened, and who you are. Save stores it at once; it then shows as a mark on every plot of the dashboards, a line, or a band for a period (a plot marks at most 200 entries, those of its time range that end latest). To write about a point of a plot, click the point and follow 'Write in the logbook at this time': When and the start of the text are filled in, and after Save the browser goes back to the plot. Writing needs page Logbook, in Grafana's organisation Settings: it opens without a login from a network this machine trusts (a VPN, for example) and, if it trusts itself, from this machine, and after a login with an account that is a member of Settings. 'who' is what the writer typed, and 'entered as' the Grafana login the browser sent ('trusted-network' from a trusted network without a login); neither is checked. Nor is a crossing out: whoever can write here can also, through Grafana's API, cross out any entry, change when it was crossed out or undo that, and nothing records who did; the daily backup of the database keeps the earlier state. Entries are never deleted: one crossed out stays in the database, with the time it was crossed out. Everyone who can open the dashboards reads them, as marks on the plots and on dashboard Timeline.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "6.3.6",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT id FROM logbook WHERE id IS NULL"
+        }
+      ],
+      "options": {
+        "sync": false,
+        "initial": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "return {};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "SELECT id FROM logbook WHERE id IS NULL"
+          },
+          "code": "const berlin = (ms) => {\n  const part = {};\n  new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Berlin', hourCycle: 'h23', year: 'numeric', month: '2-digit',\n    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })\n    .formatToParts(new Date(ms)).forEach((p) => { part[p.type] = p.value; });\n  return part.year + '-' + part.month + '-' + part.day + ' ' + part.hour + ':' + part.minute + ':' + part.second;\n};\nconst typedTime = (typed) => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2}) (\\d{2}):(\\d{2})(?::(\\d{2}))?$/.exec(typed);\n  if (!m) {\n    return null;\n  }\n  const [y, mo, d, h, mi, s] = m.slice(1).map((n) => Number(n || 0));\n  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);\n  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];\n  return y >= 1 && days && d >= 1 && d <= days && h < 24 && mi < 60 && s < 60\n    ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + (m[6] || '00') : null;\n};\nconst logbookEntry = (value) => {\n  const when = String(value.when ?? '').trim();\n  const until = String(value.until ?? '').trim();\n  const text = String(value.text ?? '').trim();\n  const who = String(value.who ?? '').trim();\n  const t = when === '' ? null : typedTime(when);\n  const tEnd = until === '' ? null : typedTime(until);\n  const length = Array.from(text).length;\n  const problem = when !== '' && !t\n    ? 'When is not a time. Write it like 2030-03-10 14:00, or leave it empty for now.'\n    : until !== '' && !tEnd ? 'Until is not a time. Write it like 2030-03-10 16:30, or leave it empty.'\n    : tEnd && tEnd <= (t || berlin(Date.now())) ? 'Until must be later than When.'\n    : length === 0 ? 'Nothing to save yet: write a text.'\n    : length > 500 ? 'The text has ' + length + ' characters. At most 500 fit.'\n    : Array.from(who).length > 40 ? 'Who has more than 40 characters.'\n    : (text + who).includes('\\u0000') ? 'The text or Who holds a character that cannot be stored (NUL).'\n    : '';\n  return { problem, t, tEnd, text, who };\n};\nconst search = context.grafana.locationService.getSearchObject();\nconst at = String(search['var-at'] ?? '');\nconst fromPoint = /^\\d{1,15}$/.test(at);\nif (fromPoint) {\n  const about = Array.from(String(search['var-about'] ?? '').replace(/\\s+/g, ' ').trim())\n    .slice(0, 200).join('');\n  const filled = { when: berlin(Number(at)), text: about === '' ? '' : about + ': ' };\n  context.panel.patchFormValue(filled);\n  const problem = logbookEntry(filled).problem;\n  if (about !== '' && !problem) {\n    context.panel.enableSubmit();\n  } else if (about !== '') {\n    context.grafana.notifyError(['Logbook', problem]);\n  }\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "updateEnabled": "manual",
+        "update": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst berlin = (ms) => {\n  const part = {};\n  new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Berlin', hourCycle: 'h23', year: 'numeric', month: '2-digit',\n    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })\n    .formatToParts(new Date(ms)).forEach((p) => { part[p.type] = p.value; });\n  return part.year + '-' + part.month + '-' + part.day + ' ' + part.hour + ':' + part.minute + ':' + part.second;\n};\nconst typedTime = (typed) => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2}) (\\d{2}):(\\d{2})(?::(\\d{2}))?$/.exec(typed);\n  if (!m) {\n    return null;\n  }\n  const [y, mo, d, h, mi, s] = m.slice(1).map((n) => Number(n || 0));\n  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);\n  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];\n  return y >= 1 && days && d >= 1 && d <= days && h < 24 && mi < 60 && s < 60\n    ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + (m[6] || '00') : null;\n};\nconst logbookEntry = (value) => {\n  const when = String(value.when ?? '').trim();\n  const until = String(value.until ?? '').trim();\n  const text = String(value.text ?? '').trim();\n  const who = String(value.who ?? '').trim();\n  const t = when === '' ? null : typedTime(when);\n  const tEnd = until === '' ? null : typedTime(until);\n  const length = Array.from(text).length;\n  const problem = when !== '' && !t\n    ? 'When is not a time. Write it like 2030-03-10 14:00, or leave it empty for now.'\n    : until !== '' && !tEnd ? 'Until is not a time. Write it like 2030-03-10 16:30, or leave it empty.'\n    : tEnd && tEnd <= (t || berlin(Date.now())) ? 'Until must be later than When.'\n    : length === 0 ? 'Nothing to save yet: write a text.'\n    : length > 500 ? 'The text has ' + length + ' characters. At most 500 fit.'\n    : Array.from(who).length > 40 ? 'Who has more than 40 characters.'\n    : (text + who).includes('\\u0000') ? 'The text or Who holds a character that cannot be stored (NUL).'\n    : '';\n  return { problem, t, tEnd, text, who };\n};\nconst hex = (text) => \"'\" + Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, '0'))\n  .join('') + \"'\";\nconst entry = logbookEntry(value);\nreturn {\n  t: entry.problem ? \"'\" + entry.problem + \"'\" : entry.t ? \"'\" + entry.t + \" Europe/Berlin'\" : 'now()',\n  t_end: entry.tEnd ? \"'\" + entry.tEnd + \" Europe/Berlin'\" : 'NULL',\n  text: hex(entry.text),\n  who: hex(entry.who),\n};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "INSERT INTO logbook (t, t_end, text, who, entered_as)\nVALUES (${payload.t}, ${payload.t_end},\n        convert_from(decode(${payload.text}, 'hex'), 'UTF8'),\n        convert_from(decode(${payload.who}, 'hex'), 'UTF8'),\n        ${__user.login:sqlstring})\nRETURNING id"
+          },
+          "code": "const search = context.grafana.locationService.getSearchObject();\nconst at = String(search['var-at'] ?? '');\nconst fromPoint = /^\\d{1,15}$/.test(at);\nconst frames = (context.panel.response && context.panel.response.data) || [];\nif (!context.panel.response) {\n  return;\n}\nif (frames.some((frame) => frame.length > 0)) {\n  context.grafana.notifySuccess(['Logbook', 'Saved.']);\n  context.panel.patchFormValue({ text: '' });\n  context.panel.disableSubmit();\n  const before = document.referrer ? new URL(document.referrer) : null;\n  const back = () => {\n    if (before && before.origin === window.location.origin && before.pathname.startsWith('/d/')) {\n      window.location.replace(before.pathname + before.search.replace(/([?&]kiosk)=(?=&|$)/, (all, key) => key));\n    } else {\n      context.grafana.locationService.getHistory().goBack();\n    }\n  };\n  if (fromPoint) {\n    setTimeout(back, 1000);\n  } else {\n    context.grafana.refresh();\n  }\n} else {\n  context.grafana.notifyError(['Logbook', 'Nothing saved.']);\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "resetAction": {
+          "mode": "initial",
+          "code": "",
+          "datasource": "",
+          "getPayload": "",
+          "payload": {},
+          "confirm": false
+        },
+        "buttonGroup": {
+          "orientation": "left",
+          "size": "md"
+        },
+        "submit": {
+          "variant": "primary",
+          "text": "Save",
+          "icon": "save",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "reset": {
+          "variant": "hidden",
+          "text": "Reset",
+          "icon": "process",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "saveDefault": {
+          "variant": "hidden",
+          "text": "Save Default",
+          "icon": "save"
+        },
+        "elements": [
+          {
+            "uid": "mode-settings-when",
+            "id": "when",
+            "title": "When",
+            "type": "string",
+            "labelWidth": 20,
+            "width": null,
+            "tooltip": "Like 2030-03-10 14:00, Central European time; seconds allowed. Empty: now.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          },
+          {
+            "uid": "mode-settings-until",
+            "id": "until",
+            "title": "Until",
+            "type": "string",
+            "labelWidth": 20,
+            "width": null,
+            "tooltip": "Optional: the end, for a period. Like 2030-03-10 16:30, Central European time.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          },
+          {
+            "uid": "mode-settings-text",
+            "id": "text",
+            "title": "Text",
+            "type": "textarea",
+            "labelWidth": 20,
+            "width": null,
+            "tooltip": "What happened: 1 to 500 characters, several lines allowed.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "rows": 5,
+            "isEscaping": false
+          },
+          {
+            "uid": "mode-settings-who",
+            "id": "who",
+            "title": "Who",
+            "type": "string",
+            "labelWidth": 20,
+            "width": null,
+            "tooltip": "Your name or initials, at most 40 characters; nothing checks it.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          }
+        ],
+        "layout": {
+          "variant": "single",
+          "sections": [],
+          "padding": 10,
+          "orientation": "horizontal",
+          "sectionVariant": "default"
+        },
+        "confirmModal": {
+          "title": "",
+          "body": "",
+          "columns": {
+            "include": [
+              "name",
+              "oldValue",
+              "newValue"
+            ],
+            "name": "Field",
+            "oldValue": "Old value",
+            "newValue": "New value"
+          },
+          "confirm": "Save",
+          "cancel": "Cancel",
+          "elementDisplayMode": "all"
+        },
+        "elementValueChanged": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst berlin = (ms) => {\n  const part = {};\n  new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Berlin', hourCycle: 'h23', year: 'numeric', month: '2-digit',\n    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })\n    .formatToParts(new Date(ms)).forEach((p) => { part[p.type] = p.value; });\n  return part.year + '-' + part.month + '-' + part.day + ' ' + part.hour + ':' + part.minute + ':' + part.second;\n};\nconst typedTime = (typed) => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2}) (\\d{2}):(\\d{2})(?::(\\d{2}))?$/.exec(typed);\n  if (!m) {\n    return null;\n  }\n  const [y, mo, d, h, mi, s] = m.slice(1).map((n) => Number(n || 0));\n  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);\n  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];\n  return y >= 1 && days && d >= 1 && d <= days && h < 24 && mi < 60 && s < 60\n    ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + (m[6] || '00') : null;\n};\nconst logbookEntry = (value) => {\n  const when = String(value.when ?? '').trim();\n  const until = String(value.until ?? '').trim();\n  const text = String(value.text ?? '').trim();\n  const who = String(value.who ?? '').trim();\n  const t = when === '' ? null : typedTime(when);\n  const tEnd = until === '' ? null : typedTime(until);\n  const length = Array.from(text).length;\n  const problem = when !== '' && !t\n    ? 'When is not a time. Write it like 2030-03-10 14:00, or leave it empty for now.'\n    : until !== '' && !tEnd ? 'Until is not a time. Write it like 2030-03-10 16:30, or leave it empty.'\n    : tEnd && tEnd <= (t || berlin(Date.now())) ? 'Until must be later than When.'\n    : length === 0 ? 'Nothing to save yet: write a text.'\n    : length > 500 ? 'The text has ' + length + ' characters. At most 500 fit.'\n    : Array.from(who).length > 40 ? 'Who has more than 40 characters.'\n    : (text + who).includes('\\u0000') ? 'The text or Who holds a character that cannot be stored (NUL).'\n    : '';\n  return { problem, t, tEnd, text, who };\n};\nconst problem = logbookEntry(value).problem;\ncontext.panel.setError(problem);\nif (problem) {\n  context.panel.disableSubmit();\n} else {\n  context.panel.enableSubmit();\n}"
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 11,
+        "w": 10,
+        "x": 14,
+        "y": 0
+      },
+      "type": "volkovlabs-form-panel",
+      "title": "Cross out an entry",
+      "description": "An entry written by mistake is crossed out, not deleted: it stays in the database and in the table below, with the time it was crossed out, and leaves the plots and the logbook on dashboard Timeline. To correct one, cross it out and write it again. The list holds the newest 500 that stand; an older one can be crossed out only in the database. Writing needs page Logbook, in Grafana's organisation Settings: it opens without a login from a network this machine trusts (a VPN, for example) and, if it trusts itself, from this machine, and after a login with an account that is a member of Settings. 'who' is what the writer typed, and 'entered as' the Grafana login the browser sent ('trusted-network' from a trusted network without a login); neither is checked. Nor is a crossing out: whoever can write here can also, through Grafana's API, cross out any entry, change when it was crossed out or undo that, and nothing records who did; the daily backup of the database keeps the earlier state.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "6.3.6",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT id, '#' || id || ', ' || to_char(t AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t AT TIME ZONE 'Europe/Berlin' - (t AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END || ', ' || left(text, 60) AS label\nFROM logbook\nWHERE struck_at IS NULL\nORDER BY id DESC\nLIMIT 500"
+        }
+      ],
+      "options": {
+        "sync": false,
+        "initial": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "return {};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "SELECT id FROM logbook WHERE id IS NULL"
+          },
+          "code": "",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "updateEnabled": "auto",
+        "update": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst id = String(value.entry ?? '');\nreturn { id: /^\\d{1,18}$/.test(id) ? id : 'NULL' };",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "UPDATE logbook SET struck_at = now() WHERE id = ${payload.id} AND struck_at IS NULL RETURNING id"
+          },
+          "code": "const frames = (context.panel.response && context.panel.response.data) || [];\nif (!context.panel.response) {\n  return;\n}\nif (frames.some((frame) => frame.length > 0)) {\n  context.grafana.notifySuccess(['Logbook', 'Crossed out. The entry stays in the database.']);\n  context.grafana.refresh();\n} else {\n  context.grafana.notifyError(['Logbook', 'Nothing crossed out: choose an entry that stands.']);\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": true
+        },
+        "resetAction": {
+          "mode": "initial",
+          "code": "",
+          "datasource": "",
+          "getPayload": "",
+          "payload": {},
+          "confirm": false
+        },
+        "buttonGroup": {
+          "orientation": "left",
+          "size": "md"
+        },
+        "submit": {
+          "variant": "primary",
+          "text": "Cross out",
+          "icon": "save",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "reset": {
+          "variant": "hidden",
+          "text": "Reset",
+          "icon": "process",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "saveDefault": {
+          "variant": "hidden",
+          "text": "Save Default",
+          "icon": "save"
+        },
+        "elements": [
+          {
+            "uid": "mode-settings-entry",
+            "id": "entry",
+            "title": "Entry",
+            "type": "select",
+            "labelWidth": 20,
+            "width": null,
+            "tooltip": "One of the newest 500 entries that are not crossed out: number, when, the start of the text. To find one, type # and its number and a comma, like #12,",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "optionsSource": "Query",
+            "options": [],
+            "allowCustomValue": false,
+            "queryOptions": {
+              "source": "A",
+              "value": "id",
+              "label": "label"
+            }
+          }
+        ],
+        "layout": {
+          "variant": "single",
+          "sections": [],
+          "padding": 10,
+          "orientation": "horizontal",
+          "sectionVariant": "default"
+        },
+        "confirmModal": {
+          "title": "Cross out an entry",
+          "body": "The entry stays in the database, with the time it was crossed out, but leaves the plots and the logbook on dashboard Timeline.",
+          "columns": {
+            "include": [
+              "name",
+              "oldValue",
+              "newValue"
+            ],
+            "name": "Field",
+            "oldValue": "Old value",
+            "newValue": "New value"
+          },
+          "confirm": "Cross out",
+          "cancel": "Cancel",
+          "elementDisplayMode": "all"
+        },
+        "elementValueChanged": ""
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 17,
+        "w": 24,
+        "x": 0,
+        "y": 11
+      },
+      "type": "table",
+      "title": "Entries",
+      "description": "Every entry of the logbook (table logbook), the newest 500, the latest 'when' first; crossed out ones too. Times in Central European time. 'written at': when it was saved. 'who' is what the writer typed, and 'entered as' the Grafana login the browser sent ('trusted-network' from a trusted network without a login); neither is checked. Nor is a crossing out: whoever can write here can also, through Grafana's API, cross out any entry, change when it was crossed out or undo that, and nothing records who did; the daily backup of the database keeps the earlier state. Entries are never deleted: one crossed out stays in the database, with the time it was crossed out. Everyone who can open the dashboards reads them, as marks on the plots and on dashboard Timeline. Not affected by a time range.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    id AS number,\n    to_char(t AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t AT TIME ZONE 'Europe/Berlin' - (t AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"when\",\n    to_char(t_end AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t_end AT TIME ZONE 'Europe/Berlin' - (t_end AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"until\",\n    text,\n    who,\n    entered_as AS \"entered as\",\n    to_char(created_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN created_at AT TIME ZONE 'Europe/Berlin' - (created_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"written at\",\n    to_char(struck_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN struck_at AT TIME ZONE 'Europe/Berlin' - (struck_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS \"crossed out at\"\nFROM logbook\nORDER BY t DESC, id DESC\nLIMIT 500"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "wrapText": true
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "number"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "who"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "entered as"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "when"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "until"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "written at"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "crossed out at"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 160
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "text"
+            },
+            "properties": [
+              {
+                "id": "custom.minWidth",
+                "value": 400
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    }
+  ]
+}

@@ -119,6 +119,9 @@ python3Packages.buildPythonApplication {
   postgresqlTestSetupPost = ''
     export POLDQ_TEST_DSN="host=$PGHOST dbname=$PGDATABASE user=$PGUSER"
   '';
+  # The hook's user owns that server, as the tests expect: the test of the
+  # forms' rights makes a role of its own and takes it.
+  postgresqlTestUserOptions = "LOGIN SUPERUSER";
 
   pythonImportsCheck = [ "poldq" ];
 

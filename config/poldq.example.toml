@@ -88,9 +88,8 @@ jump_min_v = 0.1
 # 1 / fine_stretch_s apart; from 0 Hz to fine_top_hz. Keep fine_top_hz above
 # the highest mode. It costs about 2 bytes per bin and file in the database
 # (300 kB a file with these values), and worker memory for a few arrays of
-# twice as many samples as bins when the samples in a stretch are a round
-# number (but some 20 copies of the stretch when that number is prime). A
-# change applies to files processed afterwards.
+# two to four times as many samples as bins, whatever the number of samples
+# in a stretch. A change applies to files processed afterwards.
 fine_top_hz = 250.0
 fine_stretch_s = 600.0
 

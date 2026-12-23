@@ -19,6 +19,7 @@ read, and two readable ones whose clock was wrong (never set; a day ahead).
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import subprocess
@@ -32,7 +33,8 @@ import numpy as np
 import pytest
 from pglast import parse_sql
 
-from conftest import SYNTH_MODES_JSON, assert_columns_exist
+from conftest import (LOGBOOK_STRIKE, LOGBOOK_WRITE, PROJECT, SYNTH_MODES_JSON, as_sent, assert_columns_exist,
+                      hex_literal)
 from poldq import __version__, sqlcheck, synth
 
 DSN = os.environ.get("POLDQ_TEST_DSN")
@@ -962,3 +964,119 @@ def test_a_mode_that_swings_high_is_not_a_lost_lock(empty_schema):
     assert state() == ("in lock", 1.0)
     conn.execute("DELETE FROM band_power")
     assert state() == ("in lock", None)                                      # not measured is not 100 %
+
+
+# -- the logbook ---------------------------------------------------------------------
+
+def logbook_grant() -> str:
+    """The statement of nix/module.nix that gives role poldq_settings its
+    rights on the logbook."""
+    module = PROJECT / "nix" / "module.nix"
+    if not module.exists():
+        pytest.skip("the package is built without the folder nix")
+    (grant,) = [line.strip() for line in module.read_text().splitlines()
+                if line.strip().startswith("GRANT") and " ON logbook TO poldq_settings;" in line]
+    return grant
+
+
+@pytest.fixture
+def forms_role(empty_schema):
+    """A connection as a role of this test with the module's rights of role
+    poldq_settings on the logbook (roles belong to the whole server)."""
+    import psycopg
+
+    conn, pg = empty_schema
+    pg.init_schema()
+    schema = conn.execute("SELECT current_schema()").fetchone()[0]
+    role = f"{schema}_settings"
+    conn.execute(f"CREATE ROLE {role} NOLOGIN")
+    try:
+        conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+        conn.execute(logbook_grant().replace("poldq_settings", role))
+        dsn = psycopg.conninfo.make_conninfo(DSN, options=f"-c search_path={schema} -c role={role}")
+        with psycopg.connect(dsn, autocommit=True) as form:
+            yield conn, form, dsn
+    finally:
+        conn.execute(f"DROP OWNED BY {role}")
+        conn.execute(f"DROP ROLE {role}")
+
+
+@needs_db
+def test_the_logbook_takes_only_entries_that_make_sense(empty_schema):
+    import psycopg
+
+    conn, pg = empty_schema
+    pg.init_schema()
+    entry = "INSERT INTO logbook (t, t_end, text, who, entered_as) VALUES (%s, %s, %s, %s, %s) RETURNING id"
+    t = datetime(2026, 3, 1, 9, tzinfo=timezone.utc)
+    conn.execute(entry, (t, t + timedelta(hours=1), "a" * 500, "x" * 40, "x" * 200))
+    conn.execute(entry, (t, None, " a moment\n", "", ""))
+    for t_entry, t_end, text, who in (
+            (t, None, "", ""), (t, None, " \t\r\n ", ""), (t, None, "a" * 501, ""),   # empty, too long
+            (t, None, "a" * 500 + " ", ""), (t, None, "a" * 500 + " " * 100000, ""),  # too long with blanks
+            (t, None, "x", "x" * 41),
+            (t, t, "x", ""), (t, t - timedelta(seconds=1), "x", ""),                  # a period that ends before it begins
+            ("infinity", None, "x", ""), ("-infinity", None, "x", ""), (t, "infinity", "x", "")):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(entry, (t_entry, t_end, text, who, ""))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(entry, (t, None, "x", "", "x" * 201))
+    for t_entry, text in ((None, "x"), (t, None)):
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            conn.execute(entry, (t_entry, None, text, "", ""))
+    assert conn.execute("SELECT count(*), min(who), max(created_at) <= now() FROM logbook WHERE struck_at IS NULL"
+                        ).fetchone() == (2, "", True)
+
+
+@needs_db
+def test_the_forms_role_writes_an_entry_and_crosses_it_out_and_nothing_else(forms_role, tmp_path, capsys):
+    import psycopg
+
+    conn, form, dsn = forms_role
+    text = "it's a \\ test\nof $__timeFilter(t) and ${payload.text}: 5 µK"
+    write = as_sent(LOGBOOK_WRITE, "someone", t="'2026-03-01T10:00:00+01:00'", t_end="NULL",
+                    text=hex_literal(text), who=hex_literal("AB"))
+    (entry,), = form.execute(write).fetchall()
+    assert form.execute("SELECT t, t_end, text, who, entered_as, struck_at FROM logbook WHERE id = %s",
+                        (entry,)).fetchone() == (
+        datetime(2026, 3, 1, 9, tzinfo=timezone.utc), None, text, "AB", "someone", None)
+    strike = as_sent(LOGBOOK_STRIKE, id=str(entry))
+    assert form.execute(strike).fetchall() == [(entry,)]
+    assert form.execute(strike).fetchall() == []                     # once
+    for statement in (f"DELETE FROM logbook WHERE id = {entry}",
+                      f"UPDATE logbook SET text = 'changed' WHERE id = {entry}",
+                      f"UPDATE logbook SET t = now() WHERE id = {entry}",
+                      "INSERT INTO logbook (id, t, text, entered_as) OVERRIDING SYSTEM VALUE VALUES (99, now(), 'x', '')",
+                      "INSERT INTO logbook (t, text, entered_as, created_at) VALUES (now(), 'x', '', now())",
+                      "INSERT INTO logbook (t, text, entered_as, struck_at) VALUES (now(), 'x', '', now())",
+                      "SELECT count(*) FROM files"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            form.execute(statement)
+    assert conn.execute("SELECT count(*), min(text) FROM logbook").fetchone() == (1, text)
+    # poldq check-sql plans both requests as this role: it may write them.
+    path = tmp_path / "logbook.json"
+    path.write_text(json.dumps({"panels": [
+        {"type": sqlcheck.FORM_PANEL, "title": title, "options": {"update": {"payload": {"rawSql": sql}}}}
+        for title, sql in (("Write", LOGBOOK_WRITE), ("Cross out", LOGBOOK_STRIKE))]}))
+    assert sqlcheck.main(["--dsn", dsn, str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "2 queries parsed and executed OK, 0 failed" in out and "only parsed" not in out
+
+
+@needs_db
+def test_init_db_keeps_the_logbook_and_brings_it_to_a_database_without_it(empty_schema):
+    conn, pg = empty_schema
+    pg.init_schema()
+    entry = "INSERT INTO logbook (t, text, entered_as) VALUES (now(), 'x', '') RETURNING id"
+    (first,), = conn.execute(entry).fetchall()
+    conn.execute("UPDATE logbook SET struck_at = now()")
+    before = conn.execute("SELECT * FROM logbook").fetchall()
+    pg.init_schema()
+    assert conn.execute("SELECT * FROM logbook").fetchall() == before
+    assert conn.execute(entry).fetchone() == (first + 1,)
+    # A database of an older version, without the table.
+    conn.execute("DROP TABLE logbook")
+    pg.init_schema()
+    assert conn.execute(entry).fetchone() == (1,)
+    assert conn.execute("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'logbook_t'"
+                        ).fetchone()[0].endswith("USING btree (t)")

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from typing import NamedTuple
 
 import numpy as np
+import scipy.fft
 from scipy.ndimage import median_filter
 from scipy.signal import get_window
 
@@ -719,23 +720,42 @@ _INT16_MAX = 32767
 # The Hann window is applied this many samples at a time: a window of the
 # whole stretch would cost as much memory as the samples.
 _WINDOW_BLOCK = 1 << 20
+# The transforms of _fine_parts() are at most this many times as long as
+# the bins wanted (2 for the stretches of 3 or 30 million samples of
+# ordinary sample rates): an n that needs longer ones splits badly.
+_FINE_PART_BINS = 4
 
 
 def _fine_psd(segment: np.ndarray, fs: float, n: int, bins: int) -> np.ndarray:
     """The one-sided PSD (V^2/Hz) of one stretch through a Hann window, as
     periodogram() gives it, zero-padded to n samples: bins 0 .. bins - 1 of
-    the n-point transform.
-
-    Only these first bins are wanted, so one step of Cooley-Tukey takes the
-    transform in parts: with n = parts x size, bin k < size / 2 + 1 is the
-    sum over p < parts of exp(-2 pi i k p / n) times bin k of the size-point
-    transform of samples p, p + parts, p + 2 parts, ... parts is the largest
-    divisor of n that keeps bins within size / 2 + 1 and is no larger than
-    size (a short loop). Memory: a few arrays of size samples, so of the
-    stretch when parts is 1; up to five times more when size has a large
-    prime factor (numpy then pads its transform)."""
-    m = segment.size
+    the n-point transform, from _fine_parts(), or from _fine_blocks() where
+    n splits badly: where the transform of a part would exceed
+    _FINE_PART_BINS x bins samples (n prime, or with a large prime factor,
+    as an odd sample rate gives). So memory is bounded by the number of
+    bins, whatever the sample rate."""
     parts = max(d for d in range(1, math.isqrt(n) + 1) if n % d == 0 and n // d >= 2 * (bins - 1))
+    if n // parts > _FINE_PART_BINS * bins:
+        spectrum, sum_w2 = _fine_blocks(segment, n, bins)
+    else:
+        spectrum, sum_w2 = _fine_parts(segment, n, bins, parts)
+    psd = (spectrum.real ** 2 + spectrum.imag ** 2) / (fs * sum_w2)
+    # One-sided, as in _periodogram(): DC and the Nyquist bin of an even n have no partner.
+    psd[1:min(bins, (n + 1) // 2)] *= 2.0
+    return psd
+
+
+def _fine_parts(segment: np.ndarray, n: int, bins: int, parts: int) -> tuple[np.ndarray, float]:
+    """The complex spectrum of _fine_psd() and the sum of the squares of the
+    window. Only the first bins are wanted, so one step of Cooley-Tukey takes
+    the transform in parts: with n = parts x size, bin k < size / 2 + 1 is
+    the sum over p < parts of exp(-2 pi i k p / n) times bin k of the
+    size-point transform of samples p, p + parts, p + 2 parts, ... parts is
+    the largest divisor of n that keeps bins within size / 2 + 1 and is no
+    larger than size (a short loop). Memory: a few arrays of size samples,
+    up to five times more when size has a large prime factor (numpy then
+    pads its transform)."""
+    m = segment.size
     size = n // parts
     mean = segment.mean()
     spectrum = 0.0
@@ -751,10 +771,42 @@ def _fine_psd(segment: np.ndarray, fs: float, n: int, bins: int) -> np.ndarray:
         if p:
             part *= np.exp(-2j * np.pi * p / n * np.arange(bins))
         spectrum = spectrum + part
-    psd = (spectrum.real ** 2 + spectrum.imag ** 2) / (fs * sum_w2)
-    # One-sided, as in _periodogram(): DC and the Nyquist bin of an even n have no partner.
-    psd[1:min(bins, (n + 1) // 2)] *= 2.0
-    return psd
+    return spectrum, sum_w2
+
+
+def _fine_blocks(segment: np.ndarray, n: int, bins: int) -> tuple[np.ndarray, float]:
+    """What _fine_parts() gives, for any n: by the chirp z-transform
+    (Bluestein), one block of L = 2 x bins samples at a time. Bin k of the
+    n-point transform of samples x_t, t < L, is c_k sum_t x_t c_t conj(c_(k-t)),
+    c_j = exp(-i pi j^2 / n), a convolution taken by transforms of
+    next_fast_len(L + bins - 1) points; a block that starts at sample s is
+    multiplied by exp(-2 pi i k s / n). The phases are reduced in integers
+    first, so that they stay exact for large j. Memory: a few arrays of
+    3 x bins complex numbers."""
+    m = segment.size
+    block = min(m, 2 * bins)
+    size = scipy.fft.next_fast_len(block + bins - 1)
+
+    def chirp(j: np.ndarray) -> np.ndarray:
+        return np.exp(-1j * np.pi * (j * j % (2 * n)) / n)
+
+    k = np.arange(bins)
+    kernel = np.zeros(size, dtype=complex)
+    kernel[:bins] = np.conj(chirp(k))
+    kernel[size - block + 1:] = np.conj(chirp(np.arange(block - 1, 0, -1)))
+    kernel = scipy.fft.fft(kernel)
+    c_t, c_k = chirp(np.arange(block)), chirp(k)
+    mean = segment.mean()
+    spectrum = np.zeros(bins, dtype=complex)
+    sum_w2 = 0.0
+    for start in range(0, m, block):
+        x = segment[start:start + block] - mean
+        w = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(start, start + x.size) / m)
+        x *= w
+        sum_w2 += float(np.dot(w, w))
+        y = scipy.fft.ifft(scipy.fft.fft(x * c_t[:x.size], size) * kernel)[:bins]
+        spectrum += y * c_k * np.exp(-2j * np.pi * (k * start % n) / n)
+    return spectrum, sum_w2
 
 
 def fine_spectrum(samples: np.ndarray, fs: float, cfg: Metrics) -> list[dict]:

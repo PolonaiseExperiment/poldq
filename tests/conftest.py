@@ -115,6 +115,33 @@ def snapshot(root: Path) -> dict:
     return out
 
 
+# -- the logbook's two requests -------------------------------------------------------
+
+# What the logbook's forms send as their update requests: an entry, and the
+# crossing out of one. The form's script gives every ${payload.<id>} as a
+# ready SQL literal, free text as the hex of its UTF-8 bytes.
+LOGBOOK_WRITE = """INSERT INTO logbook (t, t_end, text, who, entered_as)
+VALUES (${payload.t}, ${payload.t_end},
+        convert_from(decode(${payload.text}, 'hex'), 'UTF8'),
+        convert_from(decode(${payload.who}, 'hex'), 'UTF8'),
+        ${__user.login:sqlstring})
+RETURNING id"""
+LOGBOOK_STRIKE = "UPDATE logbook SET struck_at = now() WHERE id = ${payload.id} AND struck_at IS NULL RETURNING id"
+
+
+def hex_literal(text: str) -> str:
+    """Free text as the form's script sends it."""
+    return "'" + text.encode().hex() + "'"
+
+
+def as_sent(sql: str, login: str = "", **payload: str) -> str:
+    """A request of a form as it reaches the database: the payload's SQL
+    literals and Grafana's login in place."""
+    for name, literal in payload.items():
+        sql = sql.replace("${payload.%s}" % name, literal)
+    return sql.replace("${__user.login:sqlstring}", "'" + login.replace("'", "''") + "'")
+
+
 # -- schema.sql as data --------------------------------------------------------------
 
 @dataclass(frozen=True)

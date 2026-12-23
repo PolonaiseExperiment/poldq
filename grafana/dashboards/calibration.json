@@ -251,6 +251,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Logbook",
+      "url": "/d/poldq-logbook?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Logbook",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
     }
   ],
   "templating": {
@@ -371,7 +383,11 @@
         "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
-        "wideLayout": false
+        "wideLayout": false,
+        "text": {
+          "titleSize": 14,
+          "valueSize": 32
+        }
       }
     },
     {
@@ -479,7 +495,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    s.levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+          "rawSql": "SELECT\n    s.levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
         }
       ],
       "fieldConfig": {
@@ -488,7 +504,9 @@
             "align": "auto",
             "cellOptions": {
               "type": "auto"
-            }
+            },
+            "minWidth": 110,
+            "wrapText": true
           }
         },
         "overrides": [
@@ -582,6 +600,150 @@
                 "value": 2
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "levitation"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "since"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 215
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0_hz"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "half_width_hz"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "check_snr"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "conv_per_v"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "modal_mass"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 105
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "q"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "missing"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 360
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "source"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "updated_by"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
           }
         ]
       },
@@ -616,7 +778,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    l.name AS levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    coalesce(f.files, 0) AS files,\n    coalesce(to_char(f.newest AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.newest AT TIME ZONE 'Europe/Berlin' - (f.newest AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END, 'no file') AS \"newest file\",\n    coalesce(s.modes, 0) AS modes,\n    coalesce(s.calibrated, 0) AS calibrated,\n    l.updated_by,\n    l.note\nFROM levitations l\nLEFT JOIN (\n    SELECT levitation, count(*) AS files, max(t_start) AS newest\n    FROM files\n    GROUP BY levitation\n) AS f ON f.levitation = l.name\nLEFT JOIN (\n    SELECT\n        levitation,\n        count(*) AS modes,\n        count(*) FILTER (WHERE conv_per_v IS NOT NULL AND modal_mass IS NOT NULL) AS calibrated\n    FROM mode_settings\n    GROUP BY levitation\n) AS s ON s.levitation = l.name\nORDER BY l.since DESC"
+          "rawSql": "SELECT\n    l.name AS levitation,\n    CASE WHEN l.name = 'default' THEN 'from the start' ELSE to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END END AS since,\n    coalesce(f.files, 0) AS files,\n    coalesce(to_char(f.newest AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.newest AT TIME ZONE 'Europe/Berlin' - (f.newest AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END, 'no file') AS \"newest file\",\n    coalesce(s.modes, 0) AS modes,\n    coalesce(s.calibrated, 0) AS calibrated,\n    l.updated_by,\n    l.note\nFROM levitations l\nLEFT JOIN (\n    SELECT levitation, count(*) AS files, max(t_start) AS newest\n    FROM files\n    GROUP BY levitation\n) AS f ON f.levitation = l.name\nLEFT JOIN (\n    SELECT\n        levitation,\n        count(*) AS modes,\n        count(*) FILTER (WHERE conv_per_v IS NOT NULL AND modal_mass IS NOT NULL) AS calibrated\n    FROM mode_settings\n    GROUP BY levitation\n) AS s ON s.levitation = l.name\nORDER BY l.since DESC"
         }
       ],
       "fieldConfig": {

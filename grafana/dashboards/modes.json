@@ -251,6 +251,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Logbook",
+      "url": "/d/poldq-logbook?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Logbook",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
     }
   ],
   "templating": {
@@ -333,7 +345,7 @@
         },
         "enable": true,
         "hide": false,
-        "iconColor": "orange",
+        "iconColor": "rgba(255, 255, 255, 0.6)",
         "target": {
           "refId": "A",
           "datasource": {
@@ -343,7 +355,14 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "WITH x AS (\n    SELECT m.t, coalesce(to_char(s.f0_hz, 'FM9990.0') || ' Hz', m.mode) AS mode, m.drive_v2_per_s AS drive,\n           m.step_noise_v2_per_s AS noise, s.f0_hz, f.levitation, m.mode AS name\n    FROM modes m\n    JOIN files f USING (path)\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\n        WHERE $__timeFilter(m.t)\n          AND f.run IN (${run:sqlstring})\n          AND m.mode IN (${mode:sqlstring})\n      AND m.drive_v2_per_s IS NOT NULL\n),\nusual AS (\n    SELECT levitation, name,\n           percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + noise) / ln(2.0::float8)\n           - avg(noise) AS drive\n    FROM x\n    GROUP BY levitation, name\n),\ntimes AS (\n    SELECT x.t, x.mode, x.f0_hz, x.drive / usual.drive AS times\n    FROM x\n    JOIN usual USING (levitation, name)\n    WHERE usual.drive > 0\n)\nSELECT t AS \"time\",\n       'kick: ' || string_agg(mode || ' ' || round(times)::text || 'x', ', ' ORDER BY f0_hz) AS text\nFROM times\nWHERE times >= 5\nGROUP BY t\nHAVING max(times) > 20\nORDER BY t DESC\nLIMIT 100"
+          "rawSql": "WITH x AS (\n    SELECT m.t, coalesce(to_char(s.f0_hz, 'FM9990.0') || ' Hz', m.mode) AS mode, m.drive_v2_per_s AS drive,\n           m.step_noise_v2_per_s AS noise, s.f0_hz, f.levitation, m.mode AS name\n    FROM modes m\n    JOIN files f USING (path)\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\n        WHERE $__timeFilter(m.t)\n          AND f.run IN (${run:sqlstring})\n          AND m.mode IN (${mode:sqlstring})\n      AND m.drive_v2_per_s IS NOT NULL\n),\nusual AS (\n    SELECT levitation, name,\n           percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + noise) / ln(2.0::float8)\n           - avg(noise) AS drive\n    FROM x\n    GROUP BY levitation, name\n),\ntimes AS (\n    SELECT x.t, x.mode, x.f0_hz, x.drive / usual.drive AS times\n    FROM x\n    JOIN usual USING (levitation, name)\n    WHERE usual.drive > 0\n)\nSELECT t AS \"time\",\n       'kick: ' || string_agg(mode || ' ' || round(times)::text || 'x', ', ' ORDER BY f0_hz) AS text\nFROM times\nWHERE times >= 5\nGROUP BY t\nHAVING max(times) > 20\nORDER BY t DESC\nLIMIT 500"
+        },
+        "filter": {
+          "exclude": false,
+          "ids": [
+            8,
+            9
+          ]
         }
       },
       {
@@ -366,6 +385,27 @@
           "format": "table",
           "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1 DESC\nLIMIT 500"
         }
+      },
+      {
+        "name": "Logbook",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "#17becf",
+        "target": {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t AS \"time\",\n    t_end AS \"timeEnd\",\n    replace(replace(replace(replace(text, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>')\n      || CASE WHEN who = '' THEN '' ELSE ' - ' || replace(replace(replace(replace(who, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>') END\n      || ' (#' || id || ')' AS text\nFROM logbook\nWHERE struck_at IS NULL\n  AND t <= $__timeTo()::timestamptz\n  AND coalesce(t_end, t) >= $__timeFrom()::timestamptz\nORDER BY coalesce(t_end, t) DESC\nLIMIT 200"
+        }
       }
     ]
   },
@@ -373,7 +413,7 @@
     {
       "id": 1,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 3,
         "x": 0,
         "y": 0
@@ -428,14 +468,14 @@
     {
       "id": 2,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 4,
         "x": 3,
         "y": 0
       },
       "type": "state-timeline",
       "title": "SQUID readout (inferred)",
-      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). A file that ends in zeros (an aborted acquisition) also reads out of lock in its last chunk. When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours also fires the alert 'poldq readout out of lock (inferred)'.",
+      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. A jump counts only if the signal changes within 0.5 ms by more than 30 times the usual spread of such changes, and by 0.1 V or more: a strong fast signal (a loud mode, noise at high frequencies) widens that spread and hides smaller jumps, and a step that takes longer than 0.5 ms (one that settles slowly, a drift) is no jump. A chunk with only such jumps reads in lock. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk, or a chunk in the zeros at the end of a file, if they last 0.1 s or longer, an aborted acquisition) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours, whose data ended in the last 6 hours, also fires the alert 'poldq readout out of lock (inferred)'.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -465,7 +505,7 @@
               "type": "value",
               "options": {
                 "1": {
-                  "text": "in lock (inferred)",
+                  "text": "in lock",
                   "color": "green",
                   "index": 0
                 },
@@ -480,12 +520,12 @@
                   "index": 2
                 },
                 "4": {
-                  "text": "jump (inferred)",
+                  "text": "jump",
                   "color": "yellow",
                   "index": 3
                 },
                 "5": {
-                  "text": "out of lock (inferred)",
+                  "text": "out of lock",
                   "color": "red",
                   "index": 4
                 }
@@ -501,7 +541,7 @@
       },
       "options": {
         "mergeValues": true,
-        "showValue": "auto",
+        "showValue": "never",
         "alignValue": "center",
         "rowHeight": 0.9,
         "legend": {
@@ -521,7 +561,7 @@
     {
       "id": 3,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 3,
         "x": 7,
         "y": 0
@@ -619,7 +659,7 @@
     {
       "id": 4,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 4,
         "x": 10,
         "y": 0
@@ -747,6 +787,34 @@
                 ]
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "heartbeat age"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "heartbeat"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "files pending"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "pending"
+              }
+            ]
           }
         ]
       },
@@ -763,13 +831,17 @@
         "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
-        "wideLayout": false
+        "wideLayout": false,
+        "text": {
+          "titleSize": 14,
+          "valueSize": 20
+        }
       }
     },
     {
       "id": 5,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 3,
         "x": 14,
         "y": 0
@@ -865,13 +937,17 @@
         "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
-        "wideLayout": false
+        "wideLayout": false,
+        "text": {
+          "titleSize": 14,
+          "valueSize": 32
+        }
       }
     },
     {
       "id": 6,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 3,
         "x": 17,
         "y": 0
@@ -950,14 +1026,14 @@
     {
       "id": 7,
       "gridPos": {
-        "h": 3,
+        "h": 4,
         "w": 4,
         "x": 20,
         "y": 0
       },
       "type": "alertlist",
       "title": "Alerts",
-      "description": "The alert rules of this system that fire now, or will fire if their condition holds a little longer (pending): each with its name, its state and how long it has been in it. Where a contact point is set up, Grafana also sends their alert messages to it. 'No alerts matching filters' (Grafana's words) means that none of them fires or is pending. The tile has room for one rule, the first by name: all of them, with their texts, are in Grafana's menu under Alerting, Alert rules. A rule whose query fails is listed only if it fires: the rule on the worker fires then, the others keep their last state.",
+      "description": "The alert rules of this system that fire now, or will fire if their condition holds a little longer (pending): each with its name, its state and how long it has been in it. Where a contact point is set up, Grafana also sends their alert messages to it. 'No alerts matching filters' (Grafana's words) means that none of them fires or is pending. The tile shows the first rule by name and below it the name of the second; turn the mouse wheel over the tile for the others. All of them, with their texts, are in Grafana's menu under Alerting, Alert rules. A rule whose query fails is listed only if it fires: the rule on the worker fires then, the others keep their last state.",
       "pluginVersion": "13.3.1",
       "options": {
         "viewMode": "list",
@@ -982,14 +1058,14 @@
     {
       "id": 8,
       "gridPos": {
-        "h": 10,
+        "h": 9,
         "w": 24,
         "x": 0,
-        "y": 3
+        "y": 4
       },
       "type": "timeseries",
       "title": "Mode temperature (equipartition, kelvin)",
-      "description": "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean energy of the mode in units of k_B, from the line power P (V^2, as in the amplitude panel), the measured frequency f, and the calibration of the mode in its levitation (conv in m/V, modal mass M in kg; table 'Mode settings' on dashboard POLONAISE DQ - Calibration). A mode without a calibration has no line. Each point is the mean over one time bucket. The energy of a thermal mode changes over about half its ring-down time (hours for Q ~ 1e6), so a single point scatters by about 100 %; the level over many hours is the temperature. A mode far hotter than its surroundings is driven by something else, usually vibration: 'Force noise' shows how hard, within minutes. Orange marks are kicks: one minute in which the force on a mode did 20 times its usual work (the median over the time range / ln 2); the mark names every mode at 5 times or more in that minute, with its factor. Several modes at once mean a knock on the cryostat, one mode alone that something drove it; the modes keep the energy for hours afterwards.",
+      "description": "T = M (2 pi f)^2 conv^2 P / k_B per mode (view mode_temperature): the mean energy of the mode in units of k_B, from the line power P (V^2, as in the amplitude panel), the measured frequency f, and the calibration of the mode in its levitation (conv in m/V, modal mass M in kg; table 'Mode settings' on dashboard POLONAISE DQ - Calibration). A mode without a calibration has no line. Each point is the mean over one time bucket. The energy of a thermal mode changes over about half its ring-down time (hours for Q ~ 1e6), so a single point scatters by about 100 %; the level over many hours is the temperature. A mode far hotter than its surroundings is driven by something else, usually vibration: 'Force noise' shows how hard, within minutes. White marks are kicks (switch 'Kicks', at the top; the newest 500 in the time range, on the plots of the modes' amplitude and temperature): one minute in which the force on a mode did 20 times its usual work (the median over the time range / ln 2); the mark names every mode at 5 times or more in that minute, with its factor. Several modes at once mean a knock on the cryostat, one mode alone that something drove it; the modes keep the energy for hours afterwards.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1005,7 +1081,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(m.t, $__interval, NULL) AS \"time\",\n    coalesce(lpad(to_char(s.f0_hz, 'FM9990.00'), 7) || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS metric,\n    avg(m.t_k) AS temperature\nFROM mode_temperature m\nJOIN files f USING (path)\nJOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\nGROUP BY 1, 2\nORDER BY 1, 2"
+          "rawSql": "SELECT\n    $__timeGroup(m.t, $__interval, NULL) AS \"time\",\n    coalesce(lpad(to_char(s.f0_hz, 'FM9990.00'), 7) || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS metric,\n    avg(m.t_k) AS temperature\nFROM mode_temperature m\nJOIN files f USING (path)\nJOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\n  AND m.t_k IS NOT NULL\nGROUP BY 1, 2\nORDER BY 1, 2"
         }
       ],
       "fieldConfig": {
@@ -1037,8 +1113,14 @@
               "title": "Open the file of this point on Signal",
               "url": "/d/poldq-signal?${__url_time_range}&${run:queryparam}&${mode:queryparam}&var-clicked=${__value.time}&var-file=${__value.time}",
               "targetBlank": false
+            },
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Mode%20temperature%20%28equipartition%2C%20kelvin%29%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
             }
-          ]
+          ],
+          "noValue": "No temperature in the time range: no data, or no chosen mode has m/V and mass (dashboard Calibration)"
         },
         "overrides": [
           {
@@ -1130,6 +1212,18 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byType",
+              "options": "number"
+            },
+            "properties": [
+              {
+                "id": "noValue",
+                "value": null
+              }
+            ]
           }
         ]
       },
@@ -1157,7 +1251,7 @@
       },
       "type": "timeseries",
       "title": "Mode amplitude (rms of the line, volts)",
-      "description": "For each tracked mode, the rms of its line in the SQUID signal: the square root of the line power, which is the PSD of a 60 s Hann chunk summed over the strongest bin in the mode's window and two bins on each side (column line_power_v2). Each point is the rms over one time bucket (square root of the mean power). The noise in those 5 bins is included, so a mode that is not there reads as the noise level. The line stops where a bucket has no data. Filtered by the Mode variable. If every mode rises at the same moment, look at 'SQUID readout (inferred)': a jump in the readout makes the line powers of its chunk read high. If one mode falls to the noise level, its line may have left the search window: compare 'Detected lines' on dashboard POLONAISE DQ - Signal with 'Mode settings' on dashboard POLONAISE DQ - Calibration. The tile 'Mode lines' says when most lines have moved.",
+      "description": "For each tracked mode, the rms of its line in the SQUID signal: the square root of the line power, which is the PSD of a 60 s Hann chunk summed over the strongest bin in the mode's window and two bins on each side (column line_power_v2). Each point is the rms over one time bucket (square root of the mean power). The noise in those 5 bins is included, so a mode that is not there reads as the noise level. The line stops where a bucket has no data. Filtered by the Mode variable. If every mode rises at the same moment, look at 'SQUID readout (inferred)': a jump in the readout makes the line powers of its chunk read high. If one mode falls to the noise level, its line may have left the search window: compare 'Detected lines' on dashboard POLONAISE DQ - Signal with 'Mode settings' on dashboard POLONAISE DQ - Calibration. The tile 'Mode lines' says when most lines have moved. White marks are kicks (switch 'Kicks', at the top; the newest 500 in the time range, on the plots of the modes' amplitude and temperature): one minute in which the force on a mode did 20 times its usual work (the median over the time range / ln 2); the mark names every mode at 5 times or more in that minute, with its factor. Several modes at once mean a knock on the cryostat, one mode alone that something drove it; the modes keep the energy for hours afterwards.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1204,6 +1298,11 @@
             {
               "title": "Open the file of this point on Signal",
               "url": "/d/poldq-signal?${__url_time_range}&${run:queryparam}&${mode:queryparam}&var-clicked=${__value.time}&var-file=${__value.time}",
+              "targetBlank": false
+            },
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Mode%20amplitude%20%28rms%20of%20the%20line%2C%20volts%29%2C%20${__field.displayName}%20%3D%20${__value.text}",
               "targetBlank": false
             }
           ]
@@ -1341,7 +1440,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "time_series",
-          "rawSql": "SELECT\n    $__timeGroup(m.t, $__interval, NULL) AS \"time\",\n    coalesce(lpad(to_char(s.f0_hz, 'FM9990.00'), 7) || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS metric,\n    1e18 * sqrt(nullif(greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.force_psd_step)\n                                / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0)) AS force_noise\nFROM mode_temperature m\nJOIN files f USING (path)\nJOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\nGROUP BY 1, 2\nORDER BY 1, 2"
+          "rawSql": "SELECT\n    $__timeGroup(m.t, $__interval, NULL) AS \"time\",\n    coalesce(lpad(to_char(s.f0_hz, 'FM9990.00'), 7) || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS metric,\n    1e18 * sqrt(nullif(greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.force_psd_step)\n                                / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0)) AS force_noise\nFROM mode_temperature m\nJOIN files f USING (path)\nJOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\n  AND m.force_psd_step IS NOT NULL\nGROUP BY 1, 2\nORDER BY 1, 2"
         }
       ],
       "fieldConfig": {
@@ -1373,8 +1472,14 @@
               "title": "Open the file of this point on Signal",
               "url": "/d/poldq-signal?${__url_time_range}&${run:queryparam}&${mode:queryparam}&var-clicked=${__value.time}&var-file=${__value.time}",
               "targetBlank": false
+            },
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Force%20noise%20on%20each%20mode%20%28aN%2F%E2%88%9AHz%29%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
             }
-          ]
+          ],
+          "noValue": "No force noise in the time range: no data, no line 15 dB above the noise, or no chosen mode has m/V and mass (dashboard Calibration)"
         },
         "overrides": [
           {
@@ -1466,6 +1571,18 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byType",
+              "options": "number"
+            },
+            "properties": [
+              {
+                "id": "noValue",
+                "value": null
+              }
+            ]
           }
         ]
       },
@@ -1493,7 +1610,7 @@
       },
       "type": "timeseries",
       "title": "Mass-spring bands (rms in each band, volts)",
-      "description": "How strongly the springs of the vibration isolation move, as the SQUID signal shows it: for each low-frequency band, the rms of the signal in that band, the square root of its power in the spectrum of each chunk (table band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where such springs resonate). Each point is the rms over one time bucket. The lines of a pulse-tube cooler and the tracked modes of the sample are left out of the bands; 'pulse-tube lines' is the rms of the cooler's lines alone, shown only when the worker measures them (metrics.pulse_tube_hz). Log scale: one decade is a factor 10 in amplitude. A band that rises means more shaking in its frequency range, for example from the cooler, pumps or other machines, or people nearby; compare with the mode amplitudes above. If every band drops far at once, the readout may have stopped measuring: see 'SQUID readout (inferred)'.",
+      "description": "How strongly the springs of the vibration isolation move, as the SQUID signal shows it: for each low-frequency band, the rms of the signal in that band, the square root of its power in the spectrum of each chunk (table band_power; the bands are metrics.band_edges_hz, by default 0.5 to 15 Hz, where such springs resonate). Each point is the rms over one time bucket. The lines of a pulse-tube cooler and the tracked modes of the sample are left out of the bands; 'pulse-tube lines' is the rms of the cooler's lines alone, shown only when the worker measures them (metrics.pulse_tube_hz), dashed. A band's shade is the darker the higher its frequency. Log scale: one decade is a factor 10 in amplitude. A band that rises means more shaking in its frequency range, for example from the cooler, pumps or other machines, or people nearby; compare with the mode amplitudes above. If every band drops far at once, the readout may have stopped measuring: see 'SQUID readout (inferred)'.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1529,10 +1646,119 @@
             }
           },
           "color": {
-            "mode": "palette-classic"
-          }
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "links": [
+            {
+              "title": "Write in the logbook at this time",
+              "url": "/d/poldq-logbook?orgId=2&var-at=${__value.time}&var-about=Mass-spring%20bands%20%28rms%20in%20each%20band%2C%20volts%29%2C%20${__field.displayName}%20%3D%20${__value.text}",
+              "targetBlank": false
+            }
+          ]
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^ *(0)\\.\\d+ to /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#ffc3e4"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^ *(1)\\.\\d+ to /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#f4a4d1"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^ *([23])\\.\\d+ to /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e779bb"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^ *([4-7])\\.\\d+ to /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d153a2"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^ *([89]|\\d{2,})\\.\\d+ to /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#b53989"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "pulse-tube lines"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    4,
+                    4
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -1558,7 +1784,7 @@
       },
       "type": "table",
       "title": "Modes over the time range",
-      "description": "Per mode over the time range, in the order of the frequency settings; a mode has one row per levitation. 'f': median measured frequency. 'rms (V)' and 'rms (pm)': the square root of the mean line power, and the motion it stands for. 'T mean' and 'T median': the equipartition temperature over the chunks; the mean is the definition. For a mode at rest with a steady random force the median is ln 2 = 0.69 of the mean; far below that, a few large excursions make the mean (kicks). 'T force': the temperature that the force noise keeps the mode at, S_F Q / (4 k_B M 2\u03c0f), empty without Q; for a mode that rings down within some minutes it reads up to 10 % low. Near 'T mean', the mode is in equilibrium with what drives it; 'T mean' far above it, the mode still holds energy from a kick. 'Force': the force noise, as in 'Force noise on each mode', over the whole time range. 'Detection': the detection noise near the mode as a motion, 2 to 6 half widths of the search window from it: what the readout can see. 'SNR': peak over the median PSD of the search window; about 8 dB means no line. 'set by': 'auto' means that the worker chose the strongest free line, which need not be a mode; drive it to confirm, then save its frequency. Empty cells: no calibration. The frequencies and calibrations are in 'Mode settings' on dashboard POLONAISE DQ - Calibration.",
+      "description": "Per mode over the time range, in the order of the frequency settings; a mode has one row per levitation, the newest levitation first. 'f': median measured frequency. 'rms (V)' and 'rms (pm)': the square root of the mean line power, and the motion it stands for. 'T mean' and 'T median': the equipartition temperature over the chunks; the mean is the definition. For a mode at rest with a steady random force the median is ln 2 = 0.69 of the mean; far below that, a few large excursions make the mean (kicks). 'T force': the temperature that the force noise keeps the mode at, S_F Q / (4 k_B M 2\u03c0f), a dash without Q; for a mode that rings down within some minutes it reads up to 10 % low. Near 'T mean', the mode is in equilibrium with what drives it; 'T mean' far above it, the mode still holds energy from a kick. 'Force': the force noise, as in 'Force noise on each mode', over the whole time range. 'Detection': the detection noise near the mode as a motion, 2 to 6 half widths of the search window from it: what the readout can see. 'SNR': peak over the median PSD of the search window; about 8 dB means no line. 'set by': 'auto' means that the worker chose the strongest free line, which need not be a mode; drive it to confirm, then save its frequency. A dash: no calibration. The frequencies and calibrations are in 'Mode settings' on dashboard POLONAISE DQ - Calibration.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1574,7 +1800,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT mode, \"f (Hz)\", \"rms (V)\", \"rms (pm)\", \"T mean (K)\", \"T median (K)\",\n       force_psd * t_k_per_force_psd AS \"T force (K)\",\n       1e18 * sqrt(force_psd) AS \"Force (aN/\u221aHz)\",\n       \"Detection (pm/\u221aHz)\", \"SNR (dB)\", \"set by\"\nFROM (\n    SELECT\n        coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS mode,\n        m.mode AS name,\n        s.f0_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS \"f (Hz)\",\n        sqrt(avg(m.line_power_v2)) AS \"rms (V)\",\n        1e12 * sqrt(avg(m.amp_rms ^ 2)) AS \"rms (pm)\",\n        avg(m.t_k) AS \"T mean (K)\",\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.t_k) AS \"T median (K)\",\n        nullif(greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.force_psd_step)\n                 / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0) AS force_psd,\n        avg(m.t_k_per_force_psd) AS t_k_per_force_psd,\n        1e12 * sqrt(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.noise_psd))\n            AS \"Detection (pm/\u221aHz)\",\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS \"SNR (dB)\",\n        s.source AS \"set by\"\n    FROM mode_temperature m\n    JOIN files f USING (path)\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\n    GROUP BY f.levitation, m.mode, s.f0_hz, s.source\n) per_mode\nORDER BY f0_hz NULLS LAST, name"
+          "rawSql": "SELECT mode, levitation, \"f (Hz)\", \"rms (V)\", \"rms (pm)\", \"T mean (K)\", \"T median (K)\",\n       force_psd * t_k_per_force_psd AS \"T force (K)\",\n       1e18 * sqrt(force_psd) AS \"Force (aN/\u221aHz)\",\n       \"Detection (pm/\u221aHz)\", \"SNR (dB)\", \"set by\"\nFROM (\n    SELECT\n        coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS mode,\n        f.levitation,\n        l.since,\n        m.mode AS name,\n        s.f0_hz,\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS \"f (Hz)\",\n        sqrt(avg(m.line_power_v2)) AS \"rms (V)\",\n        1e12 * sqrt(avg(m.amp_rms ^ 2)) AS \"rms (pm)\",\n        avg(m.t_k) AS \"T mean (K)\",\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.t_k) AS \"T median (K)\",\n        nullif(greatest(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.force_psd_step)\n                 / ln(2.0::float8) - avg(m.force_psd_noise), 0), 0) AS force_psd,\n        avg(m.t_k_per_force_psd) AS t_k_per_force_psd,\n        1e12 * sqrt(percentile_cont(0.5) WITHIN GROUP (ORDER BY m.noise_psd))\n            AS \"Detection (pm/\u221aHz)\",\n        percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS \"SNR (dB)\",\n        s.source AS \"set by\"\n    FROM mode_temperature m\n    JOIN files f USING (path)\n    JOIN levitations l ON l.name = f.levitation\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\nWHERE $__timeFilter(m.t)\n  AND f.run IN (${run:sqlstring})\n  AND m.mode IN (${mode:sqlstring})\n    GROUP BY f.levitation, l.since, m.mode, s.f0_hz, s.source\n) per_mode\nORDER BY since DESC, f0_hz NULLS LAST, name"
         }
       ],
       "fieldConfig": {
@@ -1590,6 +1816,18 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "levitation"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "f (Hz)"
             },
             "properties": [
@@ -1599,7 +1837,7 @@
               },
               {
                 "id": "custom.width",
-                "value": 95
+                "value": 80
               }
             ]
           },
@@ -1611,15 +1849,11 @@
             "properties": [
               {
                 "id": "unit",
-                "value": "sci"
-              },
-              {
-                "id": "decimals",
-                "value": 2
+                "value": "volt"
               },
               {
                 "id": "custom.width",
-                "value": 95
+                "value": 80
               }
             ]
           },
@@ -1634,8 +1868,12 @@
                 "value": "none"
               },
               {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
                 "id": "custom.width",
-                "value": 95
+                "value": 80
               }
             ]
           },
@@ -1650,8 +1888,12 @@
                 "value": "none"
               },
               {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
                 "id": "custom.width",
-                "value": 100
+                "value": 92
               }
             ]
           },
@@ -1666,8 +1908,12 @@
                 "value": "none"
               },
               {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
                 "id": "custom.width",
-                "value": 115
+                "value": 108
               }
             ]
           },
@@ -1682,8 +1928,12 @@
                 "value": "none"
               },
               {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
                 "id": "custom.width",
-                "value": 105
+                "value": 98
               }
             ]
           },
@@ -1698,8 +1948,12 @@
                 "value": "none"
               },
               {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
                 "id": "custom.width",
-                "value": 135
+                "value": 125
               }
             ]
           },
@@ -1714,8 +1968,12 @@
                 "value": "none"
               },
               {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
                 "id": "custom.width",
-                "value": 165
+                "value": 155
               }
             ]
           },
@@ -1731,7 +1989,7 @@
               },
               {
                 "id": "custom.width",
-                "value": 85
+                "value": 80
               }
             ]
           },
@@ -1743,7 +2001,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 75
+                "value": 70
               }
             ]
           }

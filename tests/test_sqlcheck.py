@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from conftest import LOGBOOK_STRIKE, LOGBOOK_WRITE, as_sent, hex_literal
 from poldq import sqlcheck
 from poldq.sqlcheck import Query, SqlCheckError, check_query, substitute
 
@@ -316,9 +317,14 @@ def test_form_requests_are_found_by_where_they_are(tmp_path):
     ("INSERT INTO mode_settings (name) VALUES ('a')", "only insert into levitations"),
     ("INSERT INTO levitations (name, note) VALUES ('a', 'b')", "may insert only"),
     ("INSERT INTO levitations VALUES ('a', '2026-01-01')", "may insert only"),
-    ("INSERT INTO levitations (name, since) SELECT name, t_start FROM files", "one row of constants"),
+    ("INSERT INTO levitations (name, since) SELECT name, t_start FROM files", "one row"),
     ("INSERT INTO levitations (name, since) VALUES ('a', now())", "one row of constants"),
-    ("INSERT INTO levitations (name, since) VALUES ('a', '2026-01-01'), ('b', '2026-01-02')", "one row of constants"),
+    ("INSERT INTO levitations (name, since) VALUES ('a', '2026-01-01'), ('b', '2026-01-02')", "one row"),
+    # A WITH inside the INSERT, before its VALUES, would read a relation unseen.
+    ("INSERT INTO levitations (name, since) WITH f AS (SELECT * FROM nosuch) VALUES ('a', '2026-01-01')",
+     "one row of VALUES and nothing else"),
+    ("INSERT INTO levitations (name, since) VALUES ('a', '2026-01-01') LIMIT (SELECT count(*) FROM files)",
+     "one row of VALUES and nothing else"),
     ("INSERT INTO levitations (name, since) VALUES ('a', '2026-01-01') ON CONFLICT (name) DO UPDATE SET note = 'x'",
      "ON CONFLICT"),
     ("UPDATE mode_settings SET f0_hz = NULL WHERE name <> ${payload.name}", "needs a WHERE"),
@@ -399,3 +405,109 @@ def test_only_the_update_request_of_a_form_panel_may_write(tmp_path):
     assert query.kind == sqlcheck.SELECT
     with pytest.raises(SqlCheckError, match="only SELECT"):
         check_query(query, KNOWN)
+
+
+# -- the logbook ---------------------------------------------------------------------------
+
+def test_a_form_may_write_the_logbook_and_cross_out_an_entry(tmp_path):
+    for sql in (LOGBOOK_WRITE, LOGBOOK_STRIKE):
+        check_query(form_queries(tmp_path, sql)[sqlcheck.FORM_UPDATE], KNOWN)
+    # And with the values the form's script sends in place of the payload.
+    for t, t_end in (("'2026-03-01T10:00:00+01:00'", "'2026-03-01T11:30:00+01:00'"), ("now()", "NULL")):
+        sent = as_sent(LOGBOOK_WRITE, "someone", t=t, t_end=t_end, text=hex_literal("it's \\ $__timeFrom()\né"),
+                       who=hex_literal(""))
+        assert sqlcheck.check_form_update(sent) == ("logbook", "INSERT")
+    assert sqlcheck.check_form_update(as_sent(LOGBOOK_STRIKE, id="7")) == ("logbook", "UPDATE")
+
+
+ENTRY = "INSERT INTO logbook (t, t_end, text, who, entered_as) VALUES "
+VALUES = "(now(), NULL, 'a', '', 'x')"
+
+
+@pytest.mark.parametrize("update_sql, message", [
+    # An entry: these five columns, one row, and nothing that runs or reads.
+    ("INSERT INTO logbook (t, t_end, text, who, entered_as, created_at) VALUES (now(), NULL, 'a', '', 'x', now())",
+     "exactly"),
+    ("INSERT INTO logbook (id, t, t_end, text, who, entered_as) VALUES (1, now(), NULL, 'a', '', 'x')", "exactly"),
+    ("INSERT INTO logbook (t, text, who, entered_as) VALUES (now(), 'a', '', 'x')", "exactly"),
+    ("INSERT INTO logbook VALUES (1, now(), NULL, 'a', '', 'x', now(), NULL)", "exactly"),
+    (ENTRY + VALUES + ", " + VALUES, "one row"),
+    (ENTRY.replace(" VALUES ", " ") + "SELECT t_start, NULL, path, '', 'x' FROM files", "one row"),
+    (ENTRY + "((SELECT max(t_start) FROM files), NULL, 'a', '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, (SELECT string_agg(path, ',') FROM files), '', 'x')", "only a constant"),
+    (ENTRY + "(clock_timestamp(), NULL, 'a', '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, pg_read_file('x'), '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, 'a', '', current_user)", "only a constant"),
+    (ENTRY + "(now()::text::timestamptz, NULL, 'a', '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, convert_from(decode('41', 'base64'), 'UTF8'), '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, convert_from(decode('41', 'hex'), 'LATIN1'), '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, convert_from('\\x41', 'UTF8'), '', 'x')", "only a constant"),
+    # decode of something that is not a constant
+    (ENTRY + "(now(), NULL, convert_from(decode(current_user, 'hex'), 'UTF8'), '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, convert_from(decode('41' || '42', 'hex'), 'UTF8'), '', 'x')", "only a constant"),
+    (ENTRY + "(now(), NULL, convert_from(decode((SELECT path FROM files LIMIT 1), 'hex'), 'UTF8'), '', 'x')",
+     "only a constant"),
+    (ENTRY.replace(" VALUES ", " WITH f AS (SELECT * FROM nosuch) VALUES ") + VALUES,
+     "one row of VALUES and nothing else"),
+    (ENTRY + VALUES + " ORDER BY (SELECT max(path) FROM files)", "one row of VALUES and nothing else"),
+    (ENTRY + VALUES + " LIMIT 1", "one row of VALUES and nothing else"),
+    (ENTRY + VALUES + " OFFSET (SELECT count(*) FROM files)", "one row of VALUES and nothing else"),
+    (ENTRY + VALUES + " ON CONFLICT DO NOTHING", "ON CONFLICT"),
+    ("WITH f AS (SELECT 1) " + ENTRY + VALUES, "WITH"),
+    (ENTRY + VALUES + " RETURNING (SELECT count(*) FROM files)", "RETURNING"),
+    # Crossing out: struck_at = now() of the one entry, if it stands, and nothing else.
+    ("UPDATE logbook SET text = 'changed' WHERE id = ${payload.id} AND struck_at IS NULL", "only set struck_at"),
+    ("UPDATE logbook SET struck_at = now(), who = 'x' WHERE id = 1 AND struck_at IS NULL", "only set struck_at"),
+    ("UPDATE logbook SET struck_at = NULL WHERE id = 1 AND struck_at IS NOT NULL", "only set struck_at"),
+    ("UPDATE logbook SET struck_at = '2000-01-01' WHERE id = 1 AND struck_at IS NULL", "only set struck_at"),
+    ("UPDATE logbook SET struck_at = now() WHERE id = ${payload.id} RETURNING id", "needs a WHERE clause id"),
+    ("UPDATE logbook SET struck_at = now() WHERE struck_at IS NULL", "needs a WHERE clause id"),
+    ("UPDATE logbook SET struck_at = now()", "needs a WHERE clause id"),
+    ("UPDATE logbook SET struck_at = now() WHERE id = 1 AND struck_at IS NULL OR true", "needs a WHERE clause id"),
+    ("UPDATE logbook SET struck_at = now() WHERE id >= 1 AND struck_at IS NULL", "needs a WHERE clause id"),
+    ("UPDATE logbook SET struck_at = now() WHERE id = (SELECT max(id) FROM logbook) AND struck_at IS NULL",
+     "needs a WHERE clause id"),
+    ("UPDATE logbook SET struck_at = now() FROM files WHERE id = 1 AND struck_at IS NULL", "WITH or FROM"),
+    ("DELETE FROM logbook WHERE id = ${payload.id}", "must be one UPDATE or INSERT"),
+    # The same statements on another table: this door is the logbook's alone.
+    (LOGBOOK_WRITE.replace("logbook", "heartbeat"), "only insert into levitations or logbook, not heartbeat"),
+    (LOGBOOK_STRIKE.replace("logbook", "files"), "only update mode_settings or logbook, not files"),
+    (LOGBOOK_STRIKE.replace("logbook", "public.logbook"), "not public.logbook"),
+])
+def test_the_logbook_takes_an_entry_and_its_crossing_out_and_nothing_else(tmp_path, update_sql, message):
+    query = form_queries(tmp_path, update_sql)[sqlcheck.FORM_UPDATE]
+    with pytest.raises(SqlCheckError, match=message):
+        check_query(query, KNOWN)
+
+
+WRITTEN = dict(zip(("t", "t_end", "text", "who", "entered_as"), (
+    "${payload.t}", "${payload.t_end}", "convert_from(decode(${payload.text}, 'hex'), 'UTF8')",
+    "convert_from(decode(${payload.who}, 'hex'), 'UTF8')", "${__user.login:sqlstring}")))
+
+
+@pytest.mark.parametrize("column, value, message", [
+    # A dashboard variable: an address sets it, and the request is JSON text the data source expands.
+    ("text", "convert_from(decode(${about:sqlstring}, 'hex'), 'UTF8')", "names dashboard variable"),
+    ("text", "${about:sqlstring}", "names dashboard variable"),
+    # The payload pasted as it is, a fixed value, a macro.
+    ("text", "${payload.text}", r"not so: \['text'\]"),
+    ("who", "convert_from(decode('41', 'hex'), 'UTF8')", r"not so: \['who'\]"),
+    ("entered_as", "'admin'", r"not so: \['entered_as'\]"),
+    ("entered_as", "${payload.who}", r"not so: \['entered_as'\]"),
+    ("t", "'2030-03-10 14:00 Europe/Berlin'", r"not so: \['t'\]"),
+    ("t_end", "$__timeTo()", r"not so: \['t_end'\]"),
+    ("t_end", "now()", r"not so: \['t_end'\]"),
+])
+def test_the_logbook_form_writes_each_column_from_the_payload_or_the_login(tmp_path, column, value, message):
+    sql = (f"INSERT INTO logbook ({', '.join(WRITTEN)}) VALUES ({', '.join({**WRITTEN, column: value}.values())}) "
+           "RETURNING id")
+    with pytest.raises(SqlCheckError, match=message):
+        check_query(form_queries(tmp_path, sql)[sqlcheck.FORM_UPDATE], KNOWN)
+
+
+def test_a_forms_read_names_no_dashboard_variable(tmp_path):
+    queries = form_queries(tmp_path, UPDATE, read_sql="SELECT id FROM logbook WHERE text = ${about:sqlstring}")
+    with pytest.raises(SqlCheckError, match="names dashboard variable"):
+        check_query(queries[sqlcheck.FORM_READ], KNOWN)
+    # Elsewhere a variable is as usual.
+    check("SELECT id FROM logbook WHERE text = ${about:sqlstring}")

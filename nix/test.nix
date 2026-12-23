@@ -9,7 +9,8 @@
 # that the transfer pipeline's ignore list names), lets the real worker
 # process it into the real PostgreSQL, and checks that the ignored folder is
 # passed over, the views, the FLAC copies, the sandbox, the database roles,
-# every dashboard query, the unit that processes everything again (from the
+# the daily backup of what people typed and a restore from it, every
+# dashboard query, the unit that processes everything again (from the
 # FLAC copies, while the raw files cannot be read), and Grafana itself: data
 # sources, plugins, dashboards, the organisation of the forms, and the alert
 # rules actually being evaluated. At the end it switches the machine to mock
@@ -28,10 +29,11 @@
 # the wall display lists among it; that only the VPN, the machine itself
 # (the wall display), or a login of a member of organisation Settings, may
 # change the mode settings, whatever headers, ports or host names a request
-# tries; and that the wall display shows the dashboard and writes its
-# picture of the screen. It keeps that picture (kiosk-screen.png) and one
-# taken by the test driver (wall.png) in its output, for a person to look
-# at.
+# tries; that the wall display shows the dashboard and writes its picture
+# of the screen; and, last, that it goes back to its own page a minute
+# after a key, and not again untouched. It keeps that picture
+# (kiosk-screen.png) and one taken by the test driver (wall.png) in its
+# output, for a person to look at.
 #
 # This is the first place where the three parts of the project (worker,
 # Grafana files, NixOS module) run together. Read a failure here as "one of
@@ -129,9 +131,9 @@ let
     path = ../grafana/alerting/rules.json;
     name = "poldq-alert-rules.json";
   };
-  settingsPage = builtins.path {
-    path = ../grafana/settings/settings.json;
-    name = "poldq-settings-page.json";
+  settingsPages = builtins.path {
+    path = ../grafana/settings;
+    name = "poldq-settings-pages";
   };
 
   # The module's warnings on a machine with anonymous viewers. Only
@@ -239,6 +241,13 @@ pkgs.testers.runNixOSTest {
       # without calibration. The test switches to it at the end.
       specialisation.precalibration.configuration.services.poldq.kiosk.dashboard =
         lib.mkForce "poldq-precalibration";
+      # That machine again, whose display goes back to its own page a
+      # minute after someone used it. The test switches to it last: a return
+      # in the middle of the other subtests would break them.
+      specialisation.returning.configuration.services.poldq.kiosk = {
+        dashboard = lib.mkForce "poldq-precalibration";
+        returnAfter = 1;
+      };
 
       networking.firewall.allowedTCPPorts = [
         80
@@ -304,7 +313,8 @@ pkgs.testers.runNixOSTest {
     DSN = "${dsn}"
     DASHBOARDS = "${dashboards}"
     ALERT_RULES = "${alertRules}"
-    SETTINGS_PAGE = "${settingsPage}"
+    SETTINGS_PAGE = "${settingsPages}/settings.json"
+    LOGBOOK_PAGE = "${settingsPages}/logbook.json"
     VERSION = "${nodes.machine.services.poldq.package.version}"
     MOCK_SYSTEM = "${nodes.machine.system.build.toplevel}/specialisation/mock"
     MOCK_ARCHIVE = "${mockArchive}"
@@ -325,6 +335,7 @@ pkgs.testers.runNixOSTest {
     IN_SETTINGS = "--header 'X-Grafana-Org-Id: 2'"
     KIOSK_PICTURE = "/var/lib/poldq-kiosk/screen.png"
     PRECALIBRATION_WALL = "${nodes.wall.system.build.toplevel}/specialisation/precalibration"
+    RETURNING_WALL = "${nodes.wall.system.build.toplevel}/specialisation/returning"
     CURL = "curl --silent --show-error --fail-with-body --user admin:${adminPassword}"
     # poldq as an operator types it, with the configuration the units use.
     POLDQ = "cd /tmp && sudo -u poldq poldq --config /etc/poldq/poldq.toml"
@@ -379,6 +390,35 @@ pkgs.testers.runNixOSTest {
 
     def remove_test_mode() -> None:
         sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
+
+
+    # Free text in the logbook's requests: a quote, a backslash, a line break,
+    # a macro of the PostgreSQL data source and a letter outside ASCII.
+    LOGBOOK_TEXT = "it's a \\ test\nof $__timeFilter(t) at 5 µK"
+
+
+    def logbook_write(text: str, login: str = "vm-test", t: str = "now()", t_end: str = "NULL") -> str:
+        """The logbook's request for an entry (LOGBOOK_WRITE in
+        tests/conftest.py) with the form's values in place: the times as SQL
+        literals, free text as the hex of its UTF-8 bytes."""
+        return (
+            "INSERT INTO logbook (t, t_end, text, who, entered_as)"
+            f" VALUES ({t}, {t_end},"
+            f" convert_from(decode('{text.encode().hex()}', 'hex'), 'UTF8'),"
+            f" convert_from(decode('{login.encode().hex()}', 'hex'), 'UTF8'),"
+            f" '{login}')"
+            " RETURNING id"
+        )
+
+
+    def logbook_strike(entry: str) -> str:
+        """The logbook's request that crosses out an entry (LOGBOOK_STRIKE)."""
+        return f"UPDATE logbook SET struck_at = now() WHERE id = {entry} AND struck_at IS NULL RETURNING id"
+
+
+    def logbook_text(entry: str) -> str:
+        """The text of an entry as the hex of its UTF-8 bytes, read as role grafana."""
+        return sql(f"SELECT encode(convert_to(text, 'UTF8'), 'hex') FROM logbook WHERE id = {entry}")
 
 
     def wait_for_heartbeat(condition: str, timeout: int = 120) -> None:
@@ -652,6 +692,9 @@ pkgs.testers.runNixOSTest {
         add_test_mode()
         t.assertIn("permission denied", refusal(f"UPDATE mode_settings SET f0_hz = 1 WHERE name = '{TEST_MODE}'", "grafana"))
         remove_test_mode()
+        # A time limit for each statement, set with the role; none for the worker.
+        t.assertEqual(sql("SHOW statement_timeout"), "2min")
+        t.assertEqual(sql("SHOW statement_timeout", "poldq"), "0")
 
     with subtest("role poldq_settings: only system user grafana, only what the two forms change"):
         add_test_mode()
@@ -687,8 +730,47 @@ pkgs.testers.runNixOSTest {
         # take the role.
         for user in ["poldq", "root"]:
             t.assertIn("authentication failed", refusal("SELECT 1", user, "poldq_settings"), user)
+        t.assertEqual(sql("SHOW statement_timeout", "grafana", "poldq_settings"), "30s")
         remove_test_mode()
         sql("DELETE FROM levitations WHERE name = 'vm-test'", "poldq")
+
+    with subtest("role poldq_settings writes an entry in the logbook and crosses it out, and nothing else"):
+        # psql prints the command's tag after the rows it returns.
+        entry, tag = sql(logbook_write(LOGBOOK_TEXT), "grafana", "poldq_settings").splitlines()
+        t.assertEqual(tag, "INSERT 0 1")
+        # Role grafana, of the dashboards, reads it.
+        t.assertEqual(logbook_text(entry), LOGBOOK_TEXT.encode().hex())
+        t.assertEqual(sql(f"SELECT who, entered_as, struck_at IS NULL FROM logbook WHERE id = {entry}"), "vm-test|vm-test|t")
+        t.assertEqual(sql(logbook_strike(entry), "grafana", "poldq_settings").splitlines(), [entry, "UPDATE 1"])
+        t.assertEqual(sql(logbook_strike(entry), "grafana", "poldq_settings"), "UPDATE 0")
+        for statement in [
+            f"DELETE FROM logbook WHERE id = {entry}",
+            f"UPDATE logbook SET text = 'changed' WHERE id = {entry}",
+            "INSERT INTO logbook (id, t, text, entered_as) OVERRIDING SYSTEM VALUE VALUES (999, now(), 'x', 'x')",
+            "INSERT INTO logbook (t, text, entered_as, created_at) VALUES (now(), 'x', 'x', now())",
+        ]:
+            t.assertIn("permission denied", refusal(statement, "grafana", "poldq_settings"), statement)
+        t.assertEqual(logbook_text(entry), LOGBOOK_TEXT.encode().hex())
+        t.assertIn("permission denied", refusal(logbook_write("x"), "grafana"))
+
+    with subtest("poldq-backup copies what people typed, and a restore brings back what was lost"):
+        kept = sql(logbook_write("kept"), "grafana", "poldq_settings").splitlines()[0]
+        machine.succeed("systemctl start poldq-backup.service")
+        # Today's file, by name: the timer may have written another day's.
+        backup = f"/var/lib/poldq/backup/settings-{machine.succeed('date +%d').strip()}.sql"
+        t.assertEqual(machine.succeed(f"stat --format '%U %a' {backup}").strip(), "poldq 644")
+        t.assertIn(f"OVERRIDING SYSTEM VALUE VALUES ({kept}, ", machine.succeed(f"cat {backup}"))
+        later = sql(logbook_write("written after the backup"), "grafana", "poldq_settings").splitlines()[0]
+        sql(f"DELETE FROM logbook WHERE id = {kept}", "poldq")
+        # The restore as the comment at poldq-backup in nix/module.nix says.
+        restored = machine.succeed(f"cd /tmp && sudo -u poldq psql -d poldq -f {backup} 2>&1")
+        t.assertNotIn("ERROR", restored)
+        next_id = "SELECT setval(pg_get_serial_sequence('logbook', 'id'), max(id)) FROM logbook"
+        machine.succeed(f"cd /tmp && sudo -u poldq psql -d poldq -c {shlex.quote(next_id)}")
+        t.assertEqual(logbook_text(kept), "kept".encode().hex())
+        # The file set the next id back to before `later`; it is past it again.
+        newer = sql(logbook_write("written after the restore"), "grafana", "poldq_settings").splitlines()[0]
+        t.assertGreater(int(newer), int(later))
 
     with subtest("every dashboard and alert query runs as role grafana, on stored data"):
         # Values for the dashboard variables run, file and mode that exist
@@ -718,7 +800,7 @@ pkgs.testers.runNixOSTest {
         )
         print(machine.succeed(
             f"cd /tmp && sudo -u grafana poldq check-sql --dsn {shlex.quote(DSN)} {variables}"
-            f" {DASHBOARDS} {ALERT_RULES} {SETTINGS_PAGE}"
+            f" {DASHBOARDS} {ALERT_RULES} {SETTINGS_PAGE} {LOGBOOK_PAGE}"
         ))
 
     with subtest("the worker's sandbox cannot write to the archive"):
@@ -839,10 +921,11 @@ pkgs.testers.runNixOSTest {
             print(plugin_id, found.get("info", {}).get("version"), found.get("signature"))
             t.assertEqual(found["id"], plugin_id)
             t.assertEqual(found["info"]["version"], version, plugin_id)
-        # The form's options in the page of the forms are written for one
+        # The form's options in the pages of the forms are written for one
         # version of Business Forms (FORM_PANEL_VERSION in grafana/build.py).
-        page = json.loads(machine.succeed(f"cat {SETTINGS_PAGE}"))
-        form_versions = {panel["pluginVersion"] for panel in page["panels"] if panel["type"] == "volkovlabs-form-panel"}
+        pages = [json.loads(machine.succeed(f"cat {path}")) for path in (SETTINGS_PAGE, LOGBOOK_PAGE)]
+        form_versions = {panel["pluginVersion"] for page in pages for panel in page["panels"]
+                         if panel["type"] == "volkovlabs-form-panel"}
         t.assertEqual(form_versions, {PLUGIN_VERSIONS["volkovlabs-form-panel"]})
         # With key download off (no internet), the signatures are checked
         # against Grafana's built-in key: both plugins must still be valid.
@@ -875,16 +958,17 @@ pkgs.testers.runNixOSTest {
     with subtest("Grafana: the forms and their data source are in organisation Settings, and only there"):
         machine.wait_for_unit("poldq-grafana-settings.service")
         t.assertEqual(api("/api/orgs/2")["name"], "Settings")
-        page = json.loads(machine.succeed(f"{CURL} {IN_SETTINGS} {GRAFANA}/api/dashboards/uid/poldq-settings"))
-        t.assertEqual(page["dashboard"]["title"], json.loads(machine.succeed(f"cat {SETTINGS_PAGE}"))["title"])
-        # Not in the main organisation, the one of anonymous visitors.
-        machine.fail(f"{CURL} {GRAFANA}/api/dashboards/uid/poldq-settings")
+        for uid, path in (("poldq-settings", SETTINGS_PAGE), ("poldq-logbook", LOGBOOK_PAGE)):
+            page = json.loads(machine.succeed(f"{CURL} {IN_SETTINGS} {GRAFANA}/api/dashboards/uid/{uid}"))
+            t.assertEqual(page["dashboard"]["title"], json.loads(machine.succeed(f"cat {path}"))["title"])
+            # Not in the main organisation, the one of anonymous visitors.
+            machine.fail(f"{CURL} {GRAFANA}/api/dashboards/uid/{uid}")
         machine.fail(f"{CURL} {GRAFANA}/api/datasources/uid/poldq-settings")
         # No trusted networks here, so no user of theirs.
         members = json.loads(machine.succeed(f"{CURL} {GRAFANA}/api/orgs/2/users"))
         t.assertEqual([member["login"] for member in members], ["admin"])
 
-    with subtest("Grafana: data source poldq-settings can change mode_settings and nothing else"):
+    with subtest("Grafana: data source poldq-settings can change mode_settings, write the logbook, and nothing else"):
         health = f"{CURL} {IN_SETTINGS} {GRAFANA}/api/datasources/uid/poldq-settings/health"
         machine.wait_until_succeeds(health, timeout=120)
         t.assertEqual(json.loads(machine.succeed(health))["status"], "OK")
@@ -923,6 +1007,13 @@ pkgs.testers.runNixOSTest {
         result = query_settings("SELECT count(*)::float8 AS n FROM files")
         t.assertIn("permission denied", result.get("error", ""))
         remove_test_mode()
+        # An entry in the logbook, with a time as the form sends it. The data
+        # source expands its macros even inside a string, but finds none in hex.
+        result = query_settings(logbook_write(LOGBOOK_TEXT, "vm-test-grafana", t="'2026-03-01T10:00:00+01:00'"))
+        t.assertNotIn("error", result)
+        (entry,) = result["frames"][0]["data"]["values"][0]
+        t.assertEqual(logbook_text(str(entry)), LOGBOOK_TEXT.encode().hex())
+        t.assertEqual(sql(f"SELECT t = '2026-03-01T09:00:00Z' FROM logbook WHERE id = {entry}"), "t")
 
     with subtest("Grafana: the eight dashboards are in folder POLONAISE"):
         folder_uids = set()
@@ -1228,6 +1319,9 @@ pkgs.testers.runNixOSTest {
         t.assertIn("Mode settings", [panel["title"] for panel in page["dashboard"]["panels"]])
         # The machine itself (the wall display) uses 127.0.0.1.
         wall.succeed("curl --silent --fail http://127.0.0.1:3000/api/health")
+        # The bare address leads to the display's dashboard.
+        home = json.loads(lab.succeed("curl --silent --fail http://wall:3000/api/dashboards/home"))
+        t.assertEqual(home["redirectUri"], "/d/poldq-modes?orgId=1")
         # Grafana Live is off: browsers open no websocket.
         frontend = json.loads(lab.succeed("curl --silent --fail http://wall:3000/api/frontend/settings"))
         t.assertFalse(frontend["liveEnabled"])
@@ -1355,6 +1449,71 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(f0_after(lab, LAB_QUERY, 31.0, *ORG), 18.0)
         wall_sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
 
+    with subtest("wall: an anonymous visitor cannot write the logbook"):
+        def wall_logbook(text: str, uid: str, *options: str) -> str:
+            """Grafana's reply to an entry sent from the lab network."""
+            request = query_request(uid, logbook_write(text, ""))
+            return lab.execute(
+                "curl --silent --show-error --max-time 30 --header 'Content-Type: application/json' "
+                + " ".join(shlex.quote(option) for option in options)
+                + f" --data {shlex.quote(json.dumps(request))} {LAB_QUERY}"
+            )[1]
+
+        # A member of organisation Settings can, the same way.
+        wall_logbook("member", "poldq-settings", *ORG, "--cookie", "/tmp/member")
+        t.assertEqual(wall_sql("SELECT count(*) FROM logbook WHERE text = 'member'"), "1")
+        # Not through the forms' data source, which is not in the main
+        # organisation, and not through the dashboards' one, which only reads.
+        wall_logbook("anonymous", "poldq-settings", *ORG)
+        t.assertIn("permission denied", wall_logbook("anonymous", "poldq-pg"))
+        t.assertEqual(wall_sql("SELECT count(*) FROM logbook WHERE text = 'anonymous'"), "0")
+
+    with subtest("wall: page Logbook is there for the VPN; its own request stores an entry as the visitor's login"):
+        hub.succeed(f"curl --silent --fail {IN_SETTINGS} {WALL_GRAFANA}/api/dashboards/uid/poldq-logbook")
+        lab.fail(f"curl --silent --fail {IN_SETTINGS} http://wall:3000/api/dashboards/uid/poldq-logbook")
+        to_login = lab.succeed(
+            "curl --silent --output /dev/null --write-out '%{http_code} %{redirect_url}'"
+            " 'http://wall:3000/d/poldq-logbook?orgId=2&var-at=1893456000000&var-about=x'"
+        )
+        t.assertRegex(to_login, r"^302 http://wall:3000/login")
+        # The request of the page's form, with what its script makes of a
+        # typed entry, and the login that Grafana's page puts in its place.
+        (form,) = [panel for panel in json.loads(wall.succeed(f"cat {LOGBOOK_PAGE}"))["panels"]
+                   if panel["title"] == "Write in the logbook"]
+        login = json.loads(hub.succeed(f"curl --silent --fail {WALL_GRAFANA}/api/user"))["login"]
+        t.assertEqual(login, "trusted-network")
+        text_hex = LOGBOOK_TEXT.encode().hex()
+        filled = {
+            "''${payload.t}": "'2030-03-10 14:00:00 Europe/Berlin'",
+            "''${payload.t_end}": "NULL",
+            "''${payload.text}": f"'{text_hex}'",
+            "''${payload.who}": "'" + "AB".encode().hex() + "'",
+            "''${__user.login:sqlstring}": f"'{login}'",
+        }
+        raw_sql = form["options"]["update"]["payload"]["rawSql"]
+        for name, literal in filled.items():
+            t.assertIn(name, raw_sql)
+            raw_sql = raw_sql.replace(name, literal)
+        request = shlex.quote(json.dumps(query_request("poldq-settings", raw_sql)))
+        reply = json.loads(hub.succeed(
+            f"curl --silent --fail --header 'Content-Type: application/json' {IN_SETTINGS}"
+            f" --data {request} {VPN_QUERY}"
+        ))
+        (entry,) = reply["results"]["A"]["frames"][0]["data"]["values"][0]
+        t.assertEqual(
+            wall_sql("SELECT entered_as, who, encode(convert_to(text, 'UTF8'), 'hex'), t = '2030-03-10T13:00:00Z'"
+                     f" FROM logbook WHERE id = {entry}"),
+            f"trusted-network|AB|{text_hex}|t",
+        )
+        # The same request from the lab network, anonymous, stores nothing.
+        lab.execute(
+            f"curl --silent --show-error --max-time 30 --header 'Content-Type: application/json' {IN_SETTINGS}"
+            f" --data {request} {LAB_QUERY}"
+        )
+        t.assertEqual(wall_sql(
+            f"SELECT count(*) FROM logbook WHERE encode(convert_to(text, 'UTF8'), 'hex') = '{text_hex}'"
+        ), "1")
+
     with subtest("wall: the wall display shows the dashboard and writes a picture of the screen"):
         wall.wait_for_unit("cage-tty1.service")
         wall.wait_until_succeeds("pgrep -u poldq-kiosk firefox", timeout=300)
@@ -1426,5 +1585,30 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(f0_after(wall, f"{GRAFANA}/api/ds/query", 20.0, *ORG), 20.0)
         t.assertEqual(f0_after(lab, LAB_QUERY, 32.0, *ORG), 20.0)
         wall_sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
+
+    with subtest("wall: a display left after use goes back to its own page, an untouched one stays"):
+        # The same dashboard as before: the switch only adds the unit.
+        wall.succeed(f"{RETURNING_WALL}/bin/switch-to-configuration test")
+        wall.wait_for_unit("poldq-kiosk-return.service")
+        wall.wait_until_succeeds("pgrep -u poldq-kiosk swayidle", timeout=60)
+        restarts = int(cage_unit("NRestarts"))
+        # A key counts after 10 s without input, swayidle's first timeout.
+        wall.sleep(15)
+        wall.send_key("shift")
+        wall.wait_for_file("/run/poldq-kiosk-return/used", timeout=30)
+        # A minute later the browser ends, and cage with it.
+        wall.wait_until_succeeds(
+            f"test $(systemctl show --property NRestarts --value cage-tty1.service) -gt {restarts}", timeout=150
+        )
+        t.assertEqual(int(cage_unit("NRestarts")), restarts + 1)
+        wall.wait_until_succeeds("pgrep -u poldq-kiosk -f 'firefox.*/d/poldq-precalibration'", timeout=300)
+        # Nobody touches the new display: it stays, past the minute.
+        wall.sleep(130)
+        t.assertEqual(int(cage_unit("NRestarts")), restarts + 1)
+        wall.succeed("systemctl is-active poldq-kiosk-return.service")
+        # Not because nothing watched it: swayidle is on the new cage, and
+        # the use before the return is forgotten.
+        wall.succeed("pgrep -u poldq-kiosk swayidle")
+        wall.fail("test -e /run/poldq-kiosk-return/used")
   '';
 }

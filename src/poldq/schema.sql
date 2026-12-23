@@ -1,7 +1,9 @@
 -- poldq database schema (PostgreSQL 15+, no extensions required).
 --
 -- THIS FILE IS THE CONTRACT between the worker (writes) and the displays
--- (Grafana or anything else; read-only). Change it deliberately.
+-- (Grafana or anything else), which only read; but Grafana's forms write to
+-- the tables levitations, mode_settings and logbook, as far as role
+-- poldq_settings may (nix/module.nix). Change it deliberately.
 --
 -- Rules:
 --   * Idempotent: the whole file can be re-run at any time (`poldq init-db`).
@@ -368,6 +370,30 @@ CREATE TABLE IF NOT EXISTS heartbeat (
 );
 ALTER TABLE heartbeat ADD COLUMN IF NOT EXISTS ok boolean NOT NULL DEFAULT true;
 
+-- The logbook: what people write about a time on the plots ------------------
+-- Written through a form in Grafana, which may add an entry and cross it
+-- out, and nothing else: what an entry says is never deleted or changed
+-- there, so the logbook keeps what was written and when. Only the owner of
+-- the database can delete an entry, by hand.
+CREATE TABLE IF NOT EXISTS logbook (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    t           timestamptz NOT NULL CHECK (isfinite(t)),        -- when it happened
+    -- NULL: a moment; else the end of a period that began at t.
+    t_end       timestamptz CHECK (isfinite(t_end) AND t_end > t),
+    -- At most 500 characters, and not only blanks; the form trims what is
+    -- typed. The length of the whole text, so that blanks cannot fill it.
+    text        text NOT NULL CHECK (length(text) <= 500 AND btrim(text, E' \t\r\n') <> ''),
+    -- Who wrote it, as typed into the form; nothing checks it.
+    who         text NOT NULL DEFAULT '' CHECK (length(who) <= 40),
+    -- The Grafana login the browser sent with the entry; empty for a
+    -- visitor who did not log in. Bounded, as the form's role may send
+    -- anything here.
+    entered_as  text NOT NULL CHECK (length(entered_as) <= 200),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    struck_at   timestamptz                  -- when it was crossed out; NULL: it stands
+);
+CREATE INDEX IF NOT EXISTS logbook_t ON logbook (t);
+
 -- ===========================================================================
 -- Views: everything that is relative to neighbours or to the run
 -- ===========================================================================
@@ -544,7 +570,16 @@ CROSS JOIN LATERAL (
 
 -- The state of the SQUID readout per chunk, INFERRED from the recorded
 -- signal: no lock or reset signal is recorded. The first rule that holds:
---   'no data'      the chunk holds NaN or infinity (chunks.rms is NULL)
+--   'no data'      the chunk holds NaN or infinity (chunks.rms is NULL), or
+--                  it lies in the zeros at the end of a file, if they last
+--                  0.1 s or longer (an aborted acquisition, check
+--                  no_trailing_zeros): the zeros are no readout at all.
+--                  The chunk in which they begin reads 'no data' if its
+--                  flat run fits into its part of them (its flat run is
+--                  the zeros) and no other rule below holds; a longer flat
+--                  run is a rail and reads 'out of lock'. The last stored
+--                  chunk is taken to end with the file, also when the
+--                  worker left out a rest shorter than half a chunk.
 --   'unknown'      stored before 0.3.0, without the readout columns
 --   'out of lock'  - the output stood still for 0.1 s or longer: a working
 --                    readout always shows some noise, and an unlocked loop
@@ -562,35 +597,54 @@ CROSS JOIN LATERAL (
 --                  step leaks into the spectrum, so the chunk's line powers
 --                  (table modes) read high.
 --   'in lock'      none of these
--- A file that ends in zeros (an aborted acquisition, check
--- no_trailing_zeros) also reads 'out of lock' in its last chunk.
 -- t_end is the start of the file's next chunk, or the end of the file.
 -- reason says which rule decided, for every state but 'in lock'.
 CREATE VIEW readout_state AS
 SELECT c.path, f.run, c.t,
-       -- not lead(): a window function would keep a condition on t out of
-       -- the view, and every query would read every chunk
-       coalesce((SELECT min(n.t) FROM chunks n WHERE n.path = c.path AND n.t > c.t), f.t_end) AS t_end,
+       coalesce(nxt.t, f.t_end) AS t_end,
        CASE
-           WHEN c.rms IS NULL THEN 'no data'
+           WHEN c.rms IS NULL OR c.t >= zeros.t THEN 'no data'
            WHEN c.n_jumps IS NULL OR c.flat_s IS NULL THEN 'unknown'
-           WHEN c.flat_s >= 0.1 OR c.n_jumps >= 10 OR lf.share < 0.1 THEN 'out of lock'
+           WHEN (c.flat_s >= 0.1 AND NOT flat.in_zeros) OR c.n_jumps >= 10 OR lf.share < 0.1 THEN 'out of lock'
+           WHEN c.flat_s >= 0.1 THEN 'no data'
            WHEN c.n_jumps >= 1 THEN 'jump'
            ELSE 'in lock'
        END AS state,
        CASE
            WHEN c.rms IS NULL THEN 'NaN or infinity in the chunk'
+           WHEN c.t >= zeros.t THEN zeros.reason
            WHEN c.n_jumps IS NULL OR c.flat_s IS NULL THEN 'stored before the readout was measured'
-           WHEN c.flat_s >= 0.1 THEN format('the output stood still for %s s', round(c.flat_s::numeric, 2))
+           WHEN c.flat_s >= 0.1 AND NOT flat.in_zeros
+               THEN format('the output stood still for %s s', round(c.flat_s::numeric, 2))
            WHEN c.n_jumps >= 10 THEN format('%s jumps', c.n_jumps)
            WHEN lf.share < 0.1
                THEN format('the low bands hold only %s %% of the variance', round(100 * lf.share::numeric, 1))
+           WHEN c.flat_s >= 0.1 THEN zeros.reason
            WHEN c.n_jumps >= 1
                THEN format('%s jump(s), the largest change %s V', c.n_jumps, round(c.max_step_v::numeric, 3))
        END AS reason,
        c.n_jumps, c.flat_s, c.max_step_v, c.min, c.max, lf.share AS lf_share
 FROM chunks c
 JOIN files f USING (path)
+-- not lead(): a window function would keep a condition on t out of the
+-- view, and every query would read every chunk
+LEFT JOIN LATERAL (SELECT min(n.t) AS t FROM chunks n WHERE n.path = c.path AND n.t > c.t) nxt ON true
+-- Where the zeros at the end of the file begin, if they last 0.1 s or longer
+-- (else NULL), and whether the chunk's flat run fits into its part of them;
+-- 10 ms for the rounding of the times.
+-- Expressions only, without WHERE, so that PostgreSQL pulls them up and a
+-- join on (path, t) still reaches the chunks: with a WHERE it computed the
+-- whole view for every row joined to it (PostgreSQL 17, no statistics).
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN f.trailing_zeros / nullif(f.fs_hz, 0) >= 0.1
+                THEN f.t_end - make_interval(secs => f.trailing_zeros / f.fs_hz) END AS t,
+           format('the file ends in %s zeros (%s s)', f.trailing_zeros,
+                  round((f.trailing_zeros / nullif(f.fs_hz, 0))::numeric, 2)) AS reason
+) zeros
+CROSS JOIN LATERAL (
+    SELECT coalesce(c.t < zeros.t AND c.flat_s <= extract(epoch FROM coalesce(nxt.t, f.t_end) - zeros.t) + 0.01,
+                    false) AS in_zeros
+) flat
 LEFT JOIN LATERAL (
     -- The line powers are weighted by the window and the rms is not, so beside
     -- a strong mode the rest can come out smaller than the bands: at most 1.

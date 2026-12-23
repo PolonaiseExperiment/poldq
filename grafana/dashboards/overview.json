@@ -251,6 +251,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Logbook",
+      "url": "/d/poldq-logbook?orgId=2",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Logbook",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
     }
   ],
   "templating": {
@@ -311,6 +323,27 @@
           "rawQuery": true,
           "format": "table",
           "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1 DESC\nLIMIT 500"
+        }
+      },
+      {
+        "name": "Logbook",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "#17becf",
+        "target": {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t AS \"time\",\n    t_end AS \"timeEnd\",\n    replace(replace(replace(replace(text, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>')\n      || CASE WHEN who = '' THEN '' ELSE ' - ' || replace(replace(replace(replace(who, '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), chr(10), '<br>') END\n      || ' (#' || id || ')' AS text\nFROM logbook\nWHERE struck_at IS NULL\n  AND t <= $__timeTo()::timestamptz\n  AND coalesce(t_end, t) >= $__timeFrom()::timestamptz\nORDER BY coalesce(t_end, t) DESC\nLIMIT 200"
         }
       }
     ]
@@ -899,7 +932,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN at AT TIME ZONE 'Europe/Berlin' - (at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS heartbeat_at,\n    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS last_pass,\n    message,\n    last_path,\n    version\nFROM heartbeat\nORDER BY at DESC\nLIMIT 1"
+          "rawSql": "SELECT\n    to_char(at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN at AT TIME ZONE 'Europe/Berlin' - (at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS heartbeat_at,\n    CASE WHEN ok THEN 'ok' ELSE 'failed' END AS last_pass,\n    message,\n    last_path,\n    version\nFROM heartbeat\nORDER BY at DESC\nLIMIT 1"
         }
       ],
       "fieldConfig": {
@@ -1180,7 +1213,7 @@
       },
       "type": "state-timeline",
       "title": "SQUID readout (inferred)",
-      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). A file that ends in zeros (an aborted acquisition) also reads out of lock in its last chunk. When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours also fires the alert 'poldq readout out of lock (inferred)'.",
+      "description": "The state of the SQUID readout, INFERRED from the recorded signal: nothing records whether the SQUID is locked (view readout_state). Every chunk of data gets a state. Red, 'out of lock (inferred)': the output stood still for 0.1 s or longer (an unlocked loop rails at a constant value), or the chunk holds 10 or more jumps, or the low-frequency bands and the pulse-tube lines hold less than 10 % of its variance (a working readout of a sensor in a cryostat is dominated by the cryostat's vibration; a readout that does not measure flux shows noise without it). Yellow, 'jump (inferred)': 1 to 9 jumps, each a flux jump or a reset of the flux-locked loop; the step also makes the mode amplitudes of that chunk read high. A jump counts only if the signal changes within 0.5 ms by more than 30 times the usual spread of such changes, and by 0.1 V or more: a strong fast signal (a loud mode, noise at high frequencies) widens that spread and hides smaller jumps, and a step that takes longer than 0.5 ms (one that settles slowly, a drift) is no jump. A chunk with only such jumps reads in lock. Green, 'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the chunk, or a chunk in the zeros at the end of a file, if they last 0.1 s or longer, an aborted acquisition) or 'unknown' (processed before the readout was measured). The strip is cut into time buckets of about 1/300 of the time range, and each bucket shows the worst state of its chunks, so one bad chunk is never hidden; hover over a bar for its time. Where there is no bar, no chunk was stored (no file, or a gap between files). When it is red: check the SQUID electronics and lock the SQUID again; the numbers behind the states are in the 'Readout' panels of dashboard POLONAISE DQ - Signal. Out of lock in a file checked in the last 2 hours, whose data ended in the last 6 hours, also fires the alert 'poldq readout out of lock (inferred)'.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1246,7 +1279,7 @@
       },
       "options": {
         "mergeValues": true,
-        "showValue": "auto",
+        "showValue": "never",
         "alignValue": "center",
         "rowHeight": 0.9,
         "legend": {
@@ -1289,7 +1322,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    t.name,\n    to_char(t.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t.t_start AT TIME ZONE 'Europe/Berlin' - (t.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t_start,\n    t.fs_hz,\n    t.duration_s,\n    t.gap_before_s,\n    array_to_string(t.flags, ' ') AS flags,\n    t.verdict,\n    c.ratio\nFROM file_timeline t\nLEFT JOIN compression c USING (path)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nORDER BY t.t_start DESC\nLIMIT 100"
+          "rawSql": "SELECT\n    t.name,\n    to_char(t.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN t.t_start AT TIME ZONE 'Europe/Berlin' - (t.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t_start,\n    t.fs_hz,\n    t.duration_s,\n    t.gap_before_s,\n    array_to_string(t.flags, ' ') AS flags,\n    t.verdict,\n    c.ratio\nFROM file_timeline t\nLEFT JOIN compression c USING (path)\nWHERE $__timeFilter(t.t_start)\n  AND t.run IN (${run:sqlstring})\nORDER BY t.t_start DESC\nLIMIT 100"
         }
       ],
       "fieldConfig": {
@@ -1448,7 +1481,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS t_start,\n    f.name,\n    f.fs_hz,\n    k.name AS check_name,\n    k.quality,\n    k.value,\n    k.detail\nFROM checks k\nJOIN files f USING (path)\nWHERE k.quality <> 'good'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY f.t_start DESC, k.name\nLIMIT 200"
+          "rawSql": "SELECT\n    to_char(f.t_start AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.t_start AT TIME ZONE 'Europe/Berlin' - (f.t_start AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS t_start,\n    f.name,\n    f.fs_hz,\n    k.name AS check_name,\n    k.quality,\n    k.value,\n    k.detail\nFROM checks k\nJOIN files f USING (path)\nWHERE k.quality <> 'good'\n  AND $__timeFilter(f.t_start)\n  AND f.run IN (${run:sqlstring})\nORDER BY f.t_start DESC, k.name\nLIMIT 200"
         }
       ],
       "fieldConfig": {
@@ -1469,7 +1502,19 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 260
+                "value": 215
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 215
               }
             ]
           },
@@ -1482,6 +1527,22 @@
               {
                 "id": "unit",
                 "value": "hertz"
+              },
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "check_name"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 140
               }
             ]
           },
@@ -1527,6 +1588,34 @@
                   "type": "color-background",
                   "mode": "basic"
                 }
+              },
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "value"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "detail"
+            },
+            "properties": [
+              {
+                "id": "custom.wrapText",
+                "value": true
               }
             ]
           }
@@ -1563,7 +1652,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    to_char(mtime AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN mtime AT TIME ZONE 'Europe/Berlin' - (mtime AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS mtime,\n    run,\n    name,\n    size_bytes,\n    reason\nFROM unreadable_files\nWHERE $__timeFilter(mtime)\n  AND run IN (${run:sqlstring})\nORDER BY unreadable_files.mtime DESC\nLIMIT 100"
+          "rawSql": "SELECT\n    to_char(mtime AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN mtime AT TIME ZONE 'Europe/Berlin' - (mtime AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST' ELSE ' CET' END AS mtime,\n    run,\n    name,\n    size_bytes,\n    reason\nFROM unreadable_files\nWHERE $__timeFilter(mtime)\n  AND run IN (${run:sqlstring})\nORDER BY unreadable_files.mtime DESC\nLIMIT 100"
         }
       ],
       "fieldConfig": {
@@ -1573,7 +1662,8 @@
             "cellOptions": {
               "type": "auto"
             }
-          }
+          },
+          "noValue": "none"
         },
         "overrides": [
           {

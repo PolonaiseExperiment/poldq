@@ -28,7 +28,7 @@ def test_schema_parses_and_has_the_expected_relations(schema):
     assert set(schema.tables) == {
         "files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low", "spectra_fine", "spectrogram",
         "spectrogram_bands",
-        "compression", "heartbeat", "detected_lines", "levitations", "mode_settings"}
+        "compression", "heartbeat", "detected_lines", "levitations", "mode_settings", "logbook"}
     assert schema.views == {"run_reference", "file_timeline", "unreadable_files",
                             "livetime_daily", "spectrogram_long", "spectra_long", "mode_temperature",
                             "readout_state"}
@@ -76,7 +76,8 @@ def test_heartbeat_ok_cannot_be_missing(schema):
 def test_store_writes_exactly_the_columns_of_the_schema(schema):
     # store.TABLES is what the INSERT statements are built from (see below),
     # so this compares the code that writes with the schema, not two lists.
-    assert set(store.TABLES) == set(schema.tables)
+    # People write the logbook, through Grafana; the worker never does.
+    assert set(store.TABLES) == set(schema.tables) - {"logbook"}
     for table, columns in store.TABLES.items():
         assert len(set(columns)) == len(columns), table
         assert set(columns) == set(schema.tables[table]), table

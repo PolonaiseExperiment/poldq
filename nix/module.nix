@@ -18,10 +18,11 @@
 #   poldq-init-db.service  As role poldq: role grafana is given SELECT on
 #                          whatever poldq creates from then on, "poldq
 #                          init-db" creates the tables and views, and role
-#                          poldq_settings gets its rights on mode_settings.
+#                          poldq_settings gets its rights on mode_settings,
+#                          levitations and logbook.
 #   poldq.service          The worker, "poldq run", in a sandbox.
-#   grafana.service        Reads the database as role grafana; its two
-#                          forms write as role poldq_settings. It listens
+#   grafana.service        Reads the database as role grafana; its forms
+#                          write as role poldq_settings. It listens
 #                          only on a unix socket, for nginx.
 #   poldq-grafana-settings.service
 #                          After Grafana: makes its organisation Settings,
@@ -39,6 +40,8 @@
 #   poldq-reprocess.service  "poldq once --all" in the worker's sandbox, only
 #                            when asked:
 #                              systemctl start --no-block poldq-reprocess
+#   poldq-backup.timer       Every day: a copy of what people typed into
+#                            Grafana's forms (poldq-backup.service).
 #   poldq-mock.timer         Only with services.poldq.mock.enable: writes one
 #                            synthetic file into the mock archive every
 #                            mock.intervalMinutes (poldq-mock.service).
@@ -70,6 +73,8 @@ let
   cfg = config.services.poldq;
 
   stateDir = "/var/lib/poldq";
+  # Where poldq-backup.service writes what people typed (see there).
+  backupDir = "${stateDir}/backup";
   # Without a trailing "/", so that the prefix checks below hold for every
   # spelling ("/data/polonaise/" would otherwise slip past them).
   withoutSlash =
@@ -151,11 +156,15 @@ let
   # "poldq init-db" typed by hand before this module was enabled, or a
   # database restored from a dump without its privileges.
   #
-  # The rest is for role poldq_settings, the role of the Grafana form that
-  # edits the modes and begins a levitation: it may read tables
-  # mode_settings and levitations, change these columns of the first, and
-  # add a levitation or move its start. It cannot delete anything, and it
-  # cannot read any other table or view. The tables must exist first, hence
+  # The rest is for role poldq_settings, the role of the Grafana forms that
+  # edit the modes, begin a levitation and write the logbook: it may read
+  # tables mode_settings, levitations and logbook, change these columns of
+  # the first, add a levitation or move its start, and add an entry to the
+  # logbook or cross one out. It cannot delete anything, cannot change what
+  # an entry says, and cannot read any other table or view. In the logbook
+  # it can do more than the form does (check-sql holds only our own
+  # dashboards to that): set struck_at of any entry to any time or back to
+  # NULL, and write any entered_as. The tables must exist first, hence
   # after init-db. init-db never drops a table, so these rights stay.
   grantsAfterSql = pkgs.writeText "poldq-grants-after.sql" ''
     GRANT SELECT ON ALL TABLES IN SCHEMA public TO grafana;
@@ -163,6 +172,7 @@ let
     GRANT USAGE ON SCHEMA public TO poldq_settings;
     GRANT SELECT, UPDATE (f0_hz, half_width_hz, check_snr, conv_per_v, modal_mass, q, source, updated_at, updated_by) ON mode_settings TO poldq_settings;
     GRANT SELECT, INSERT (name, since, updated_by), UPDATE (since, updated_by) ON levitations TO poldq_settings;
+    GRANT SELECT, INSERT (t, t_end, text, who, entered_as), UPDATE (struck_at) ON logbook TO poldq_settings;
   '';
 
   # ---- sandbox shared by all poldq services --------------------------------
@@ -343,14 +353,16 @@ let
   trustedLogin = "trusted-network";
   # Whether nginx ever names trustedLogin.
   anyoneTrusted = cfg.grafana.trustedNetworks != [ ] || cfg.grafana.trustThisMachine;
-  # The page of the forms, made by grafana/build.py for that organisation.
-  settingsPage = builtins.path {
-    path = ../grafana/settings/settings.json;
-    name = "poldq-settings-page.json";
+  # The pages of the forms (settings and logbook), made by grafana/build.py
+  # for that organisation.
+  settingsPages = builtins.path {
+    path = ../grafana/settings;
+    name = "poldq-settings-pages";
   };
-  # Role poldq_settings may change mode_settings and add or move a
-  # levitation, and nothing else (grantsAfterSql above). See the data source
-  # poldq below for url, sslmode and maxOpenConns.
+  # Role poldq_settings may change mode_settings, add or move a levitation,
+  # and add an entry to the logbook or cross one out, and nothing else
+  # (grantsAfterSql above). See the data source poldq below for url,
+  # sslmode and maxOpenConns.
   settingsDatasource = pkgs.writeText "poldq-settings-datasource.json" (
     builtins.toJSON {
       name = "poldq-settings";
@@ -422,8 +434,10 @@ let
     else
       in_org --data @${settingsDatasource} --output /dev/null $url/api/datasources
     fi
-    jq --null-input --slurpfile page ${settingsPage} '{dashboard: $page[0], overwrite: true}' \
-      | in_org --data @- --output /dev/null $url/api/dashboards/db
+    for page in ${settingsPages}/*.json; do
+      jq --null-input --slurpfile page "$page" '{dashboard: $page[0], overwrite: true}' \
+        | in_org --data @- --output /dev/null $url/api/dashboards/db
+    done
     ${lib.optionalString anyoneTrusted ''
 
       # The first request in its name makes the user (Grafana's auth proxy,
@@ -458,11 +472,11 @@ let
   # platform.
   #
   # volkovlabs-form-panel (Business Forms): the forms that edit tables
-  # mode_settings and levitations. Pinned the same way, and not taken from
-  # nixpkgs, because the forms' options in the dashboards are written for
-  # this one version (FORM_PANEL_VERSION in grafana/build.py; the VM test
-  # compares the two). nixpkgs release-26.11 has the same version from the
-  # same download.
+  # mode_settings and levitations and write the logbook. Pinned the same
+  # way, and not taken from nixpkgs, because the forms' options in the
+  # dashboards are written for this one version (FORM_PANEL_VERSION in
+  # grafana/build.py; the VM test compares the two). nixpkgs release-26.11
+  # has the same version from the same download.
   #
   # Both declare "grafanaDependency >=12.3.0" in their plugin.json. The VM
   # test (nix/test.nix) loads both into Grafana 13.3.2 (nixpkgs of
@@ -595,6 +609,31 @@ let
       fi
     done
     rm -f ${kioskPicture} ${kioskPicture}.new
+  '';
+
+  # kiosk.returnAfter: swayidle on cage's socket ends the browser after that
+  # many minutes without a key or the mouse, if someone used the display
+  # since this unit started. swayidle runs a "resume" command only after its
+  # own timeout: the first, 10 s, makes the next input after a pause leave a
+  # mark; the second finds the mark, takes it and ends the browser.
+  # "Failed to parse get BlockInhibited property" at each start is harmless:
+  # swayidle asks logind for inhibitors even when, as here, it has no bus.
+  kioskReturnMark = "/run/poldq-kiosk-return/used";
+  kioskReturn = pkgs.writeShellScript "poldq-kiosk-return" ''
+    export XDG_RUNTIME_DIR=/run/user/$(id -u)
+    # No socket while cage starts again.
+    while true; do
+      for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+        if [ -S "$socket" ]; then
+          export WAYLAND_DISPLAY=''${socket##*/}
+          exec ${pkgs.swayidle}/bin/swayidle \
+            timeout 10 true resume ${lib.escapeShellArg "touch ${kioskReturnMark}"} \
+            timeout ${toString (cfg.kiosk.returnAfter * 60)} \
+            ${lib.escapeShellArg "rm ${kioskReturnMark} 2>/dev/null && pkill -u poldq-kiosk firefox"}
+        fi
+      done
+      sleep 2
+    done
   '';
 in
 {
@@ -898,11 +937,12 @@ in
         example = [ "10.100.0.0/24" ];
         description = ''
           Networks (an address, or a range like 10.100.0.0/24) whose
-          visitors may change the mode settings and the levitations without
-          logging in. Everyone else changes nothing without a login: only
-          members of Grafana's organisation Settings reach the page of the
-          forms and their data source. See "Who may change what" in
-          module.nix.
+          visitors may change the mode settings and the levitations, and
+          write the logbook, without logging in. Everyone else changes
+          nothing without a login: only members of Grafana's organisation
+          Settings reach the pages of the forms (Settings and Logbook) and
+          their data source. See
+          "Who may change what" in module.nix.
 
           A visitor from such a network who is not logged in is Grafana's
           user `trusted-network`, a member of organisation Settings with
@@ -937,8 +977,8 @@ in
         default = false;
         description = ''
           Let the machine itself change the mode settings and the
-          levitations without logging in, as Grafana's user
-          `trusted-network`, whatever
+          levitations, and write the logbook, without logging in, as
+          Grafana's user `trusted-network`, whatever
           {option}`services.poldq.grafana.trustedNetworks` holds. That
           needs a TCP connection from one of this machine's addresses to
           the same address, such as the wall display's from 127.0.0.1 to
@@ -1042,7 +1082,7 @@ in
           time range, the runs and modes shown and, on the pre-calibration
           dashboard, the frequency window of its spectra. What is set
           there stays until someone sets it again, or until the display
-          starts again.
+          starts again (see {option}`services.poldq.kiosk.returnAfter`).
 
           Every minute a picture of exactly what the monitor shows is
           written to `/var/lib/poldq-kiosk/screen.png`, readable by every
@@ -1060,12 +1100,35 @@ in
         type = types.str;
         default = "poldq-overview";
         description = ''
-          uid of the Grafana dashboard that the wall display shows.
+          uid of the Grafana dashboard that the wall display shows, and
+          that the bare address of Grafana opens, with or without a display.
           `poldq-modes` is made for it: mode amplitude and temperature, the
           inferred state of the SQUID readout, and whether data still come
           in, on one screen of 1920 x 1200 without scrolling.
           `poldq-precalibration` is the same for a run without calibration,
           in volts and hertz, with the spectrum and the modes marked on it.
+        '';
+      };
+
+      returnAfter = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        example = 30;
+        description = ''
+          Minutes without a key or the mouse after which a wall display
+          that someone used goes back to its own dashboard, with the time
+          range, the refresh and the values saved in it: the browser ends,
+          and cage with it, and systemd starts both again, as after a crash
+          (unit `poldq-kiosk-return`, with swayidle). The monitor is dark
+          for some seconds meanwhile (cage starts again after 10 s, then the
+          browser loads the page), and NRestarts of `cage-tty1.service`
+          counts these returns as well as crashes. A display that nobody
+          touched since it started is never restarted. A page that keeps
+          the screen awake (a video, the Screen Wake Lock API) counts as
+          use, and while it does, the display does not return.
+
+          `null`: the display stays where it was left until it starts again,
+          at the latest after a day.
         '';
       };
     };
@@ -1161,7 +1224,7 @@ in
     ];
 
     # See the option's description.
-    warnings = lib.optional cfg.grafana.anonymousViewer "services.poldq: grafana.anonymousViewer lets anyone who can reach Grafana read every table of database poldq without logging in, through the data source poldq (also with Grafana's HTTP API), and send it queries that keep the machine busy. Changing the mode settings and the levitations needs a login, a network in grafana.trustedNetworks, or the machine itself with grafana.trustThisMachine.";
+    warnings = lib.optional cfg.grafana.anonymousViewer "services.poldq: grafana.anonymousViewer lets anyone who can reach Grafana read every table of database poldq without logging in, through the data source poldq (also with Grafana's HTTP API), and send it queries that keep the machine busy. Changing the mode settings and the levitations, and writing the logbook, needs a login, a network in grafana.trustedNetworks, or the machine itself with grafana.trustThisMachine.";
 
     # ---- user --------------------------------------------------------------
 
@@ -1188,11 +1251,13 @@ in
     environment.systemPackages = [ cfg.package ];
     environment.etc."poldq/poldq.toml".source = configFile;
 
-    # The two directories the worker may write to, and the mock's run
-    # folders. Order matters: a directory inside another comes after it.
+    # The two directories the worker may write to, the backup's, and the
+    # mock's run folders. Order matters: a directory inside another comes
+    # after it.
     systemd.tmpfiles.rules = [
       "d ${stateDir} 0755 poldq poldq -"
       "d ${quoted compressedRoot} 0755 poldq poldq -"
+      "d ${backupDir} 0755 poldq poldq -"
     ]
     # The mock's run folder exists from the start: an archive without a run
     # folder fails every pass (see archiveRoot). Only it is given to user
@@ -1237,8 +1302,14 @@ in
     # Grafana anyone could fill the disk as role poldq_settings. Only the
     # superuser can take that back; postgresql-setup runs as the superuser,
     # at every start, after the database exists.
+    # Anyone who can open Grafana can also send it SQL of their own: a time
+    # limit for each statement of its two roles (the dashboards' and the
+    # forms'), which PostgreSQL keeps with the role and applies from the
+    # next connection on. The worker's role has none.
     systemd.services.postgresql-setup.script = lib.mkAfter ''
       psql -d poldq -tAc 'REVOKE EXECUTE ON FUNCTION lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea) FROM PUBLIC'
+      psql -tAc "ALTER ROLE grafana SET statement_timeout = '120s'"
+      psql -tAc "ALTER ROLE poldq_settings SET statement_timeout = '30s'"
     '';
 
     systemd.services.poldq-init-db = {
@@ -1353,6 +1424,62 @@ in
         # systemd sets no time limit on the start of a "oneshot" unit.
         Type = "oneshot";
         ExecStart = "${poldq} once --all";
+      };
+    };
+
+    # ---- backup --------------------------------------------------------------
+
+    # What people typed into Grafana's forms is the only data here that
+    # cannot be made again from the archive or the configuration. Once a
+    # day the rows of levitations, mode_settings and logbook go, as INSERT
+    # statements, into backupDir/settings-DD.sql, DD the day of the month:
+    # 31 files of a few kilobytes, each overwritten a month later. They are
+    # readable by every user of the machine (the default umask), as Grafana
+    # shows the same rows to everyone. Copy the folder off the machine to
+    # keep them when its disk is lost.
+    #
+    # To restore what was lost: the first line adds the rows that are
+    # missing and changes none; the file also sets the logbook's next id
+    # back to that day's, and the second line moves it past the highest id
+    # there is.
+    #   sudo -u poldq psql -d poldq -f /var/lib/poldq/backup/settings-DD.sql
+    #   sudo -u poldq psql -d poldq -c "SELECT setval(pg_get_serial_sequence('logbook', 'id'), max(id)) FROM logbook"
+    # Into a new database, after a lost disk, these two lines alone would
+    # keep the rows the worker has already made from the configuration in
+    # place of the modes people edited. So stop what writes, empty those
+    # two tables, run the two lines, and start again. Do it before anyone
+    # writes in the new logbook: an entry written there first takes the id
+    # of one in the file, which is then left out.
+    #   systemctl stop poldq-start.timer poldq grafana
+    #   sudo -u poldq psql -d poldq -c "DELETE FROM levitations WHERE name <> 'default'; DELETE FROM mode_settings"
+    #   (the two lines above)
+    #   systemctl start grafana poldq-start.timer poldq
+    systemd.services.poldq-backup = {
+      description = "poldq: copy what people typed into Grafana";
+      after = databaseUnits;
+      requires = [ "postgresql.target" ];
+      path = [ config.services.postgresql.finalPackage ]; # pg_dump
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        ReadWritePaths = [ backupDir ];
+      };
+      # Written whole under another name, then renamed: a dump that fails
+      # leaves the file of a month ago as it was.
+      script = ''
+        file=${backupDir}/settings-$(date +%d).sql
+        pg_dump --dbname ${lib.escapeShellArg finalSettings.database.dsn} --data-only --column-inserts \
+          --on-conflict-do-nothing --table levitations --table mode_settings --table logbook --file "$file.tmp"
+        mv "$file.tmp" "$file"
+      '';
+    };
+
+    systemd.timers.poldq-backup = {
+      description = "poldq: copy what people typed into Grafana, every day";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        # A day missed while the machine was off is made up when it starts.
+        Persistent = true;
       };
     };
 
@@ -1499,6 +1626,11 @@ in
           header_property = "username";
           auto_sign_up = true;
         };
+
+        # The bare address opens the display's dashboard, not Grafana's own
+        # start page, which says nothing about the experiment. In the main
+        # organisation by name, also for a login last used in another.
+        users.home_page = "/d/${cfg.kiosk.dashboard}?orgId=1";
 
         # Grafana Live, its websockets, off: nothing here uses them, and
         # Grafana would refuse every one, because nginx gives it the host
@@ -1655,7 +1787,14 @@ in
           (umask 077 && head -c 32 /dev/urandom | base64 > ${generatedSecretKey})
         fi
       '';
-      serviceConfig.LoadCredential = [ adminCredential ];
+      serviceConfig = {
+        LoadCredential = [ adminCredential ];
+        # nixpkgs restarts Grafana on failure after systemd's default of
+        # 100 ms, and systemd gives up after 5 starts in 10 s: a short crash
+        # loop would leave it failed for good, the wall display dark and no
+        # alert evaluated. 5 s apart, 5 starts take longer than 10 s.
+        RestartSec = "5s";
+      };
     };
     # Grafana gives its socket to nginx's group, of which it must be a member.
     users.users.grafana.extraGroups = [ "nginx" ];
@@ -1829,6 +1968,62 @@ in
       timerConfig = {
         OnCalendar = "minutely";
         AccuracySec = "5s";
+      };
+    };
+
+    # kiosk.returnAfter (kioskReturn above). It comes and goes with the
+    # display: cage-tty1 wants it at each of its starts, and a stop or
+    # restart of cage-tty1 (a switch, by hand) reaches it through partOf.
+    # partOf, not bindsTo: this unit never starts or holds the display. When
+    # cage ends by itself, swayidle loses its socket and ends, and Restart
+    # starts it afresh on the new cage.
+    # graphical.target wants it too: the switch that first brings this unit
+    # leaves cage-tty1 running, so nothing would start it before the next
+    # boot; a switch does start what the active targets want.
+    systemd.services.poldq-kiosk-return = mkIf (cfg.kiosk.enable && cfg.kiosk.returnAfter != null) {
+      description = "POLONAISE wall display: back to its own page when left";
+      wantedBy = [ "graphical.target" "cage-tty1.service" ];
+      after = [ "cage-tty1.service" ];
+      partOf = [ "cage-tty1.service" ];
+      path = [ pkgs.procps ];
+      serviceConfig = {
+        User = "poldq-kiosk";
+        ExecStart = kioskReturn;
+        # Holds the mark: empty at every start, removed at every stop, so a
+        # use before a restart never counts after it.
+        RuntimeDirectory = "poldq-kiosk-return";
+        Restart = "always";
+        # Five starts take more than systemd's 10 s, so a socket that is
+        # not there yet never stops the unit for good.
+        RestartSec = "5s";
+        # Not used, on purpose: ProtectHome hides /run/user, where cage's
+        # socket is; ProtectProc=invisible hides a process that is not
+        # dumpable even from its own user, and pkill must find the browser.
+        # The read-only file system does not keep it from the socket.
+        ProtectSystem = "strict";
+        PrivateTmp = true;
+        PrivateDevices = true;
+        PrivateNetwork = true; # the socket is a file
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        RestrictAddressFamilies = "AF_UNIX";
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+        ];
+        SystemCallErrorNumber = "EPERM";
       };
     };
 
