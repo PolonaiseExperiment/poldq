@@ -326,11 +326,13 @@ let
   # Enterprise and Cloud). So the forms and their data source poldq-settings
   # are in an organisation of their own, Settings. Its members are the
   # people the admin made members, after logging in, and visitors from
-  # grafana.trustedNetworks, without logging in: nginx names them to Grafana
-  # as user trustedLogin (Grafana's auth proxy), a member that
+  # grafana.trustedNetworks, and with grafana.trustThisMachine the machine
+  # itself, without logging in: nginx names them to Grafana as user
+  # trustedLogin (Grafana's auth proxy), a member that
   # poldq-grafana-settings makes. Anonymous visitors, the wall display
-  # among them, are in the main organisation (id 1), which has the
-  # read-only data source alone, and so change nothing.
+  # among them unless the machine trusts itself, are in the main
+  # organisation (id 1), which has the read-only data source alone, and so
+  # change nothing.
   #
   # Id and name: SETTINGS_ORG_ID and SETTINGS_ORG_NAME of grafana/build.py,
   # whose links name the id; trustedLogin is its TRUSTED_LOGIN.
@@ -339,6 +341,8 @@ let
     name = "Settings";
   };
   trustedLogin = "trusted-network";
+  # Whether nginx ever names trustedLogin.
+  anyoneTrusted = cfg.grafana.trustedNetworks != [ ] || cfg.grafana.trustThisMachine;
   # The page of the forms, made by grafana/build.py for that organisation.
   settingsPage = builtins.path {
     path = ../grafana/settings/settings.json;
@@ -420,7 +424,7 @@ let
     fi
     jq --null-input --slurpfile page ${settingsPage} '{dashboard: $page[0], overwrite: true}' \
       | in_org --data @- --output /dev/null $url/api/dashboards/db
-    ${lib.optionalString (cfg.grafana.trustedNetworks != [ ]) ''
+    ${lib.optionalString anyoneTrusted ''
 
       # The first request in its name makes the user (Grafana's auth proxy,
       # auto_sign_up), in the main organisation only.
@@ -905,24 +909,48 @@ in
           role Viewer; `updated_by` then holds that name. That needs all of:
           the TCP connection comes from an address in such a network to
           this machine's own address in it, and not from that address
-          itself, so that no user of this machine counts, whichever of its
-          addresses it connects from or to (headers such as X-Forwarded-For
-          do not count either); the browser names this machine by an IP
-          address or by {option}`services.poldq.grafana.domain` (so that a
-          web page under another name cannot use a visitor's browser, DNS
-          rebinding); and it sends no Grafana login cookie (a visitor who
-          logs in is themselves). All such visitors share that one user, so
-          for them a page that names no organisation is always in the main
-          one: Grafana's switch of organisation does not stay, and the link
-          on dashboard Calibration leads to the forms.
+          itself, so that this option lets in no user of this machine,
+          whichever of its addresses it connects from or to (headers such
+          as X-Forwarded-For do not count either); the browser names this
+          machine by an IP address or by
+          {option}`services.poldq.grafana.domain` (so that a web page under
+          another name cannot use a visitor's browser, DNS rebinding); and
+          it sends no Grafana login cookie (a visitor who logs in is
+          themselves). All such visitors share that one user, so for them a
+          page that names no organisation is always in the main one:
+          Grafana's switch of organisation does not stay, and the link on
+          dashboard Calibration leads to the forms.
 
           Only for networks whose every address is a person allowed to
           change the settings, such as a WireGuard VPN whose peers each
           have their own key, and in which this machine has one address
           only: a user of this machine could connect from one of its
-          addresses there to another. So never 127.0.0.0/8. A relay on a
-          machine of such a network (an ssh tunnel, a TCP relay) lets in
-          everyone who can use it.
+          addresses there to another. So never 127.0.0.0/8: for the machine
+          itself there is {option}`services.poldq.grafana.trustThisMachine`.
+          A relay on a machine of such a network (an ssh tunnel, a TCP
+          relay) lets in everyone who can use it.
+        '';
+      };
+
+      trustThisMachine = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Let the machine itself change the mode settings and the
+          levitations without logging in, as Grafana's user
+          `trusted-network`, whatever
+          {option}`services.poldq.grafana.trustedNetworks` holds. That
+          needs a TCP connection from one of this machine's addresses to
+          the same address, such as the wall display's from 127.0.0.1 to
+          127.0.0.1; a browser that names this machine by an IP address or
+          by {option}`services.poldq.grafana.domain`; and no Grafana login
+          cookie, as for a trusted network.
+
+          Then every account on this machine may change the settings
+          without a login, and so may everyone who can use a relay running
+          on it (an ssh tunnel that ends here, a TCP relay), from wherever
+          they come. Meant for a wall display whose keyboard and mouse
+          people use.
         '';
       };
 
@@ -1133,7 +1161,7 @@ in
     ];
 
     # See the option's description.
-    warnings = lib.optional cfg.grafana.anonymousViewer "services.poldq: grafana.anonymousViewer lets anyone who can reach Grafana read every table of database poldq without logging in, through the data source poldq (also with Grafana's HTTP API), and send it queries that keep the machine busy. Changing the mode settings and the levitations needs a login, or a network in grafana.trustedNetworks.";
+    warnings = lib.optional cfg.grafana.anonymousViewer "services.poldq: grafana.anonymousViewer lets anyone who can reach Grafana read every table of database poldq without logging in, through the data source poldq (also with Grafana's HTTP API), and send it queries that keep the machine busy. Changing the mode settings and the levitations needs a login, a network in grafana.trustedNetworks, or the machine itself with grafana.trustThisMachine.";
 
     # ---- user --------------------------------------------------------------
 
@@ -1462,10 +1490,10 @@ in
           org_role = "Viewer";
         };
 
-        # The user that nginx names for a visitor from a trusted network
-        # (userHeader, trustedLogin above). Grafana makes it on its first
-        # request, in the main organisation with role Viewer.
-        "auth.proxy" = mkIf (cfg.grafana.trustedNetworks != [ ]) {
+        # The user that nginx names for a visitor from a trusted network or
+        # the machine itself (userHeader, trustedLogin above). Grafana makes
+        # it on its first request, in the main organisation with role Viewer.
+        "auth.proxy" = mkIf anyoneTrusted {
           enabled = true;
           header_name = userHeader;
           header_property = "username";
@@ -1662,9 +1690,10 @@ in
     # set: to trustedLogin for a visitor from a trusted network (see the
     # option trustedNetworks: the addresses at both ends of the TCP
     # connection, a host name that cannot be a stranger's, no login
-    # cookie), empty for every other, and empty on the login form, where a
-    # visitor from a trusted network logs in as themselves. An empty value
-    # is not sent, and a header of that name from the browser never is.
+    # cookie) or, with trustThisMachine, from the machine to itself; empty
+    # for every other, and empty on the login form, where such a visitor
+    # logs in as themselves. An empty value is not sent, and a header of
+    # that name from the browser never is.
     # trustedLogin is one user for all those visitors, and Grafana keeps
     # the organisation a user last switched to, so for it a request that
     # names no organisation is in the main one.
@@ -1673,6 +1702,9 @@ in
       commonHttpConfig =
         let
           trusted = lib.concatMapStrings (network: "\n  ${network} 1;") cfg.grafana.trustedNetworks;
+          # This machine to itself, whether or not that address is in a
+          # trusted network.
+          here = lib.optionalString cfg.grafana.trustThisMachine "\n  0011 ${trustedLogin};\n  1111 ${trustedLogin};";
         in
         ''
           geo $poldq_from_trusted {
@@ -1694,7 +1726,7 @@ in
           # Grafana's login cookie (its default login_cookie_name).
           map "$poldq_from_trusted$poldq_to_trusted$poldq_from_here$poldq_known_name$cookie_grafana_session" $poldq_user {
             default "";
-            1101 ${trustedLogin};
+            1101 ${trustedLogin};${here}
           }
           map "$poldq_user:$http_x_grafana_org_id" $poldq_org_id {
             default $http_x_grafana_org_id;

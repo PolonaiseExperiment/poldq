@@ -19,8 +19,9 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   gaps, overlaps, RMS and ADC step. Verdict: good, warn or bad; unknown
   for a kind of file the reader does not take.
 - **Summarises every minute of data:** RMS, peak-to-peak, kurtosis, a
-  spectrogram; and per file a spectrum, its lowest 20 Hz at full resolution,
-  and its strongest narrow lines.
+  spectrogram; and per file a spectrum, its lowest 20 Hz at the resolution
+  of a minute, the spectrum up to 250 Hz at the resolution of 600 s, and
+  its strongest narrow lines.
 - **Infers the state of the SQUID readout** from the signal alone, minute
   by minute: in lock, a jump (a step of the flux-locked loop), or out of
   lock (stuck at one value, many jumps, or a signal without its usual
@@ -54,13 +55,16 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   directory and deleted afterwards. A file processed again whose raw file
   is unchanged is computed from its kept copy alone, without reading the
   archive again.
-- **Shows it in Grafana:** seven dashboards (Overview, Signal, Timeline,
-  Storage, Modes, Pre-calibration, Calibration) and four alert rules (worker
+- **Shows it in Grafana:** eight dashboards (Overview, Signal, Mode,
+  Timeline, Storage, Modes, Pre-calibration, Calibration; Mode shows one
+  mode at full resolution, reached from a point of a mode on the others)
+  and four alert rules (worker
   stopped, bad file, no new data, SQUID readout out of lock as inferred from
   the signal).
   Times are stored in UTC and shown in Central European time. Anyone may
   look without logging in; the mode settings and the levitations change only
-  on a page of their own, after a login or from a network the machine trusts.
+  on a page of their own, after a login or from a network the machine trusts
+  (the machine itself too, if it trusts itself).
 - **Runs as NixOS services** (`services.poldq`): worker, PostgreSQL and
   Grafana, with no need for the internet. Options add a wall display (one
   dashboard full screen on the machine's monitor), a replay of old data as
@@ -148,7 +152,7 @@ internet, synthetic data, the replay, the wall display.
 
 ## Status
 
-Version 0.4.0. Tested with Python 3.14, PostgreSQL 17 and 18,
+Version 0.5.0. Tested with Python 3.14, PostgreSQL 17 and 18,
 Grafana 13.3 and NixOS 26.11, and on real experiment data: the FLAC copies
 are bit-exact, and amplitudes and temperatures agree with an independent
 computation from the raw files. What to know when reading the numbers:

@@ -26,7 +26,8 @@ def parse_one(sql: str):
 
 def test_schema_parses_and_has_the_expected_relations(schema):
     assert set(schema.tables) == {
-        "files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low", "spectrogram", "spectrogram_bands",
+        "files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low", "spectra_fine", "spectrogram",
+        "spectrogram_bands",
         "compression", "heartbeat", "detected_lines", "levitations", "mode_settings"}
     assert schema.views == {"run_reference", "file_timeline", "unreadable_files",
                             "livetime_daily", "spectrogram_long", "spectra_long", "mode_temperature",
@@ -106,7 +107,7 @@ def test_single_precision_columns_are_exactly_those_of_the_schema(schema):
     assert store.REAL_COLUMNS == expected
     # and no other array columns exist that the store would not cast
     arrays = {(t, n) for t, cols in schema.tables.items() for n, c in cols.items() if c.is_array}
-    assert arrays <= set(store.REAL_COLUMNS)
+    assert arrays <= set(store.CASTS)
 
 
 def test_deleting_the_files_row_removes_every_row_of_a_file(schema):

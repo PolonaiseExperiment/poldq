@@ -25,12 +25,13 @@
 # (services.poldq.kiosk). Two small machines look at it: "hub", the VPN's
 # hub, and "lab", a neighbour on the local network. The test checks the
 # worker's resource limits there; that everyone may read, the alert rules
-# the wall display lists among it; that only the VPN, or a login of a member
-# of organisation Settings, may change the mode settings, whatever headers,
-# ports or host names a request tries; and that the wall display shows the
-# dashboard and writes its picture of the screen. It keeps that picture
-# (kiosk-screen.png) and one taken by the test driver (wall.png) in its
-# output, for a person to look at.
+# the wall display lists among it; that only the VPN, the machine itself
+# (the wall display), or a login of a member of organisation Settings, may
+# change the mode settings, whatever headers, ports or host names a request
+# tries; and that the wall display shows the dashboard and writes its
+# picture of the screen. It keeps that picture (kiosk-screen.png) and one
+# taken by the test driver (wall.png) in its output, for a person to look
+# at.
 #
 # This is the first place where the three parts of the project (worker,
 # Grafana files, NixOS module) run together. Read a failure here as "one of
@@ -228,6 +229,8 @@ pkgs.testers.runNixOSTest {
           extraPorts = [ 80 ];
           anonymousViewer = true;
           trustedNetworks = [ "10.100.0.0/24" ];
+          # The wall display may change the settings too.
+          trustThisMachine = true;
         };
         kiosk.enable = true;
         kiosk.dashboard = "poldq-modes";
@@ -330,8 +333,8 @@ pkgs.testers.runNixOSTest {
     # Files 2 to 6 of the archive, in this order; the other five are good.
     BAD = ["constant", "trailing_zeros", "short", "pause", "spiky"]
     DASHBOARD_UIDS = [
-        "poldq-overview", "poldq-signal", "poldq-timeline", "poldq-storage", "poldq-modes", "poldq-precalibration",
-        "poldq-calibration"]
+        "poldq-overview", "poldq-signal", "poldq-mode", "poldq-timeline", "poldq-storage", "poldq-modes",
+        "poldq-precalibration", "poldq-calibration"]
     RULE_UIDS = ["poldq-bad-file", "poldq-heartbeat", "poldq-no-new-file", "poldq-readout"]
 
 
@@ -698,9 +701,20 @@ pkgs.testers.runNixOSTest {
         modes = sql("SELECT DISTINCT mode FROM modes ORDER BY mode").splitlines()
         print(modes)
         t.assertGreater(len(modes), 0, "table modes is empty")
+        # The fine spectrum of a file: 250 rows of 1 Hz, from 20 s padded to
+        # 600 s (stretches 0), its strongest bin of 41 to 42 Hz within 1/60 Hz
+        # of the first line of the synthetic files.
+        t.assertEqual(sql(f"SELECT count(*), max(stretches) FROM spectra_fine WHERE path = '{first_file}'"), "250|0")
+        strongest = sql(
+            "SELECT r.f_hz + (u.i - 1) * r.df_hz FROM spectra_fine r"
+            " CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)"
+            f" WHERE r.path = '{first_file}' AND r.hz = 41 ORDER BY u.db DESC NULLS LAST LIMIT 1"
+        )
+        t.assertLess(abs(float(strongest) - 41.3125), 1 / 60, strongest)
+        # Variables of dashboard mode too: its Mode variable is `focus`.
         variables = " ".join(
             "--var " + shlex.quote(variable)
-            for variable in [f"run={RUN}", f"file={first_file}", "mode=" + ",".join(modes)]
+            for variable in [f"run={RUN}", f"file={first_file}", "mode=" + ",".join(modes), f"focus={modes[0]}"]
         )
         print(machine.succeed(
             f"cd /tmp && sudo -u grafana poldq check-sql --dsn {shlex.quote(DSN)} {variables}"
@@ -761,7 +775,7 @@ pkgs.testers.runNixOSTest {
             f"SELECT '{table}', md5(string_agg(row_text, ',' ORDER BY row_text))"
             f" FROM (SELECT (to_jsonb(a_row) - 'processed_at' - 'from_copy')::text AS row_text FROM {table} a_row) AS r"
             for table in ["files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low",
-                          "spectrogram", "detected_lines", "compression"]
+                          "spectra_fine", "spectrogram", "detected_lines", "compression"]
         )
         stored_before = sql(stored)
         machine.succeed(f"chmod a-r {raw_files}")
@@ -910,7 +924,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("permission denied", result.get("error", ""))
         remove_test_mode()
 
-    with subtest("Grafana: the seven dashboards are in folder POLONAISE"):
+    with subtest("Grafana: the eight dashboards are in folder POLONAISE"):
         folder_uids = set()
         for uid in DASHBOARD_UIDS:
             machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/dashboards/uid/{uid}", timeout=120)
@@ -1096,9 +1110,10 @@ pkgs.testers.runNixOSTest {
         wall.wait_until_succeeds(psql_command("SELECT count(*) FROM files", "grafana") + " | grep -qx 3", timeout=300)
 
     with subtest("wall: the replay writes the old files with their time moved, and they are processed"):
-        # A source run folder laid out like the real ones (files in TDMS/).
+        # A source run folder laid out like the real ones (files in TDMS/),
+        # of files as long as one stretch of the fine spectrum.
         wall.succeed(
-            "cd /tmp && poldq synth /srv/replay-source --run Run01_test --files 3 --seconds 20"
+            "cd /tmp && poldq synth /srv/replay-source --run Run01_test --files 3 --seconds 600"
             " && mkdir /srv/replay-source/Run01_test/TDMS"
             " && mv /srv/replay-source/Run01_test/*.tdms /srv/replay-source/Run01_test/TDMS/"
         )
@@ -1119,6 +1134,19 @@ pkgs.testers.runNixOSTest {
             "FROM mode_temperature WHERE mode = 'mode1' AND path LIKE 'Replay_Run01_test/%'", "grafana")).strip().split("|")
         t.assertNotEqual(rows[0], "0")
         t.assertEqual(rows[0], rows[1])
+        # The fine spectrum of a file of 600 s: one whole stretch, and the 5
+        # bins around its strongest of 41 to 42 Hz hold the mean square of the
+        # synthetic line at 41.3125 Hz (half way between two bins), 0.1^2/2 V^2,
+        # which is what dashboard mode takes for the line's power.
+        stretches, power = wall.succeed(psql_command(
+            "WITH b AS (SELECT r.stretches, r.df_hz, u.i, 10 ^ (u.db / 1000.0::float8) AS psd"
+            " FROM spectra_fine r CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)"
+            " WHERE r.path = (SELECT min(path) FROM files WHERE run = 'Replay_Run01_test') AND r.hz = 41),"
+            " top AS (SELECT i FROM b ORDER BY psd DESC NULLS LAST LIMIT 1)"
+            " SELECT max(b.stretches), sum(b.psd * b.df_hz) FROM b, top WHERE abs(b.i - top.i) <= 2",
+            "grafana")).strip().split("|")
+        t.assertEqual(stretches, "1")
+        t.assertLess(abs(float(power) / 0.005 - 1), 0.02, power)
 
     def query_request(uid: str, raw_sql: str) -> dict:
         """One query as a panel or a form sends it to Grafana's /api/ds/query."""
@@ -1204,7 +1232,7 @@ pkgs.testers.runNixOSTest {
         frontend = json.loads(lab.succeed("curl --silent --fail http://wall:3000/api/frontend/settings"))
         t.assertFalse(frontend["liveEnabled"])
 
-    with subtest("wall: only the VPN, or a login of a member of organisation Settings, changes the mode settings"):
+    with subtest("wall: only the VPN, the machine itself, or a member of organisation Settings, changes the mode settings"):
         wall.wait_for_unit("poldq-grafana-settings.service")
         wall_sql(ADD_TEST_MODE, "poldq")
         clients = {"lab": lab, "hub": hub, "wall": wall}
@@ -1215,10 +1243,13 @@ pkgs.testers.runNixOSTest {
             ("lab", LAB_QUERY, []),
             ("lab", LAB_QUERY + "?orgId=2", ORG),
             ("lab", "http://wall/api/ds/query", ORG),
-            # Headers that would make it the user of the VPN, or a visitor from it.
+            # Headers that would make it the user of the VPN, or a visitor from
+            # it or from the machine itself.
             ("lab", LAB_QUERY, [*ORG, "--header", "X-Poldq-User: trusted-network",
                                 "--header", "X-Forwarded-For: ${hubVpn}", "--header", "X-Real-IP: ${hubVpn}"]),
             ("lab", LAB_QUERY, [*ORG, "--header", "X-Poldq-User: admin"]),
+            ("lab", LAB_QUERY, [*ORG, "--header", "Host: 127.0.0.1",
+                                "--header", "X-Forwarded-For: 127.0.0.1", "--header", "X-Real-IP: 127.0.0.1"]),
             # hub, but not through the VPN.
             ("hub", LAB_QUERY, ORG),
             # Through the VPN, but under a name that is not this machine's: what
@@ -1228,21 +1259,19 @@ pkgs.testers.runNixOSTest {
             ("hub", VPN_QUERY, [*ORG, "--header", "Origin: http://grafana.example.org"]),
             # ... or with a login cookie that is not valid: a login counts, not the VPN.
             ("hub", VPN_QUERY, [*ORG, "--cookie", "grafana_session=0123456789abcdef"]),
-            # The machine itself: the wall display, and any user of it, also
-            # to its own address on the VPN, or from that address.
-            ("wall", "http://127.0.0.1:3000/api/ds/query", ORG),
-            ("wall", VPN_QUERY, ORG),
-            ("wall", "http://127.0.0.1:3000/api/ds/query", [*ORG, "--interface", "${wallVpn}"]),
+            # The machine itself, but from its address on the VPN to 127.0.0.1,
+            # under a name that is not its own, or with a login cookie.
+            ("wall", f"{GRAFANA}/api/ds/query", [*ORG, "--interface", "${wallVpn}"]),
+            ("wall", f"{GRAFANA}/api/ds/query", [*ORG, "--header", "Host: grafana.example.org"]),
+            ("wall", f"{GRAFANA}/api/ds/query", [*ORG, "--cookie", "grafana_session=0123456789abcdef"]),
         ]
         for n, (name, url, options) in enumerate(refused):
             t.assertEqual(f0_after(clients[name], url, 20.0 + n, *options), 10.0, f"{name} {url} {options}")
-        # The last two do reach Grafana, which takes them for an anonymous visitor.
-        for url, source in [
-            (f"{WALL_GRAFANA}/api/user", ""),
-            ("http://127.0.0.1:3000/api/user", "--interface ${wallVpn}"),
-        ]:
-            code = wall.succeed(f"curl --silent --output /dev/null --write-out '%{{http_code}}' {source} {url}")
-            t.assertEqual(code, "401", f"{url} {source}")
+        # The first of those three does reach Grafana, which takes it for an anonymous visitor.
+        code = wall.succeed(
+            f"curl --silent --output /dev/null --write-out '%{{http_code}}' --interface ${wallVpn} {GRAFANA}/api/user"
+        )
+        t.assertEqual(code, "401")
 
         # Through the VPN, without a login, as Grafana's user trusted-network;
         # on port 80 too.
@@ -1250,6 +1279,13 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(user["login"], "trusted-network")
         t.assertEqual(f0_after(hub, VPN_QUERY, 11.0, *ORG), 11.0)
         t.assertEqual(f0_after(hub, "http://${wallVpn}/api/ds/query", 12.0, *ORG), 12.0)
+        # The machine to itself, as the wall display: the same user, to
+        # 127.0.0.1 and to its own address on the VPN.
+        for base in [GRAFANA, WALL_GRAFANA]:
+            user = json.loads(wall.succeed(f"curl --silent --fail {base}/api/user"))
+            t.assertEqual(user["login"], "trusted-network", base)
+        t.assertEqual(f0_after(wall, f"{GRAFANA}/api/ds/query", 13.0, *ORG), 13.0)
+        t.assertEqual(f0_after(wall, VPN_QUERY, 14.0, *ORG), 14.0)
         # trusted-network is one user for every visitor from the VPN. Grafana
         # keeps the organisation a user switches to, which a link on any web
         # page can do; but for this user a request that names no organisation
@@ -1292,9 +1328,9 @@ pkgs.testers.runNixOSTest {
             f"{CURL} --header 'Content-Type: application/json'"
             f" --data {shlex.quote(json.dumps(membership))} {GRAFANA}/api/orgs/2/users"
         )
-        t.assertEqual(f0_after(lab, LAB_QUERY, 13.0, *ORG, "--cookie", "/tmp/member"), 13.0)
-        t.assertEqual(f0_after(lab, "http://wall/api/ds/query", 14.0, *ORG, "--cookie", "/tmp/member"), 14.0)
-        t.assertEqual(f0_after(lab, LAB_QUERY, 30.0, *ORG, "--cookie", "/tmp/outsider"), 14.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 15.0, *ORG, "--cookie", "/tmp/member"), 15.0)
+        t.assertEqual(f0_after(lab, "http://wall/api/ds/query", 16.0, *ORG, "--cookie", "/tmp/member"), 16.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 30.0, *ORG, "--cookie", "/tmp/outsider"), 16.0)
         members = json.loads(wall.succeed(f"{CURL} {GRAFANA}/api/orgs/2/users"))
         t.assertEqual(sorted(member["login"] for member in members), ["admin", "member", "trusted-network"])
 
@@ -1313,10 +1349,10 @@ pkgs.testers.runNixOSTest {
         )
         t.assertNotEqual(settings_run(), before)
         hub.wait_until_succeeds(f"curl --silent --fail {WALL_GRAFANA}/api/health", timeout=300)
-        t.assertEqual(f0_after(hub, VPN_QUERY, 15.0, *ORG), 15.0)
+        t.assertEqual(f0_after(hub, VPN_QUERY, 17.0, *ORG), 17.0)
         log_in("member")
-        t.assertEqual(f0_after(lab, LAB_QUERY, 16.0, *ORG, "--cookie", "/tmp/member"), 16.0)
-        t.assertEqual(f0_after(lab, LAB_QUERY, 31.0, *ORG), 16.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 18.0, *ORG, "--cookie", "/tmp/member"), 18.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 31.0, *ORG), 18.0)
         wall_sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
 
     with subtest("wall: the wall display shows the dashboard and writes a picture of the screen"):
@@ -1384,10 +1420,11 @@ pkgs.testers.runNixOSTest {
         wall.sleep(30)
         wall.screenshot("wall-after-switch")
 
-    with subtest("wall: after the switch, changes still need the VPN or a login"):
+    with subtest("wall: after the switch, changes still need the VPN, the machine itself or a login"):
         wall_sql(ADD_TEST_MODE, "poldq")
-        t.assertEqual(f0_after(hub, VPN_QUERY, 17.0, *ORG), 17.0)
-        t.assertEqual(f0_after(lab, LAB_QUERY, 32.0, *ORG), 17.0)
+        t.assertEqual(f0_after(hub, VPN_QUERY, 19.0, *ORG), 19.0)
+        t.assertEqual(f0_after(wall, f"{GRAFANA}/api/ds/query", 20.0, *ORG), 20.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 32.0, *ORG), 20.0)
         wall_sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
   '';
 }

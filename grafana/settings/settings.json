@@ -170,6 +170,30 @@
   "links": [
     {
       "type": "link",
+      "title": "Pre-calibration (wall)",
+      "url": "/d/poldq-precalibration?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Modes (wall)",
+      "url": "/d/poldq-modes?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
       "title": "Overview",
       "url": "/d/poldq-overview?orgId=1",
       "icon": "dashboard",
@@ -194,6 +218,18 @@
     },
     {
       "type": "link",
+      "title": "Mode",
+      "url": "/d/poldq-mode?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Mode",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
       "title": "Timeline",
       "url": "/d/poldq-timeline?orgId=1",
       "icon": "dashboard",
@@ -210,30 +246,6 @@
       "url": "/d/poldq-storage?orgId=1",
       "icon": "dashboard",
       "tooltip": "POLONAISE DQ - Storage",
-      "tags": [],
-      "asDropdown": false,
-      "targetBlank": false,
-      "includeVars": false,
-      "keepTime": false
-    },
-    {
-      "type": "link",
-      "title": "Modes",
-      "url": "/d/poldq-modes?orgId=1",
-      "icon": "dashboard",
-      "tooltip": "POLONAISE DQ - Modes",
-      "tags": [],
-      "asDropdown": false,
-      "targetBlank": false,
-      "includeVars": false,
-      "keepTime": false
-    },
-    {
-      "type": "link",
-      "title": "Pre-calibration",
-      "url": "/d/poldq-precalibration?orgId=1",
-      "icon": "dashboard",
-      "tooltip": "POLONAISE DQ - Pre-calibration",
       "tags": [],
       "asDropdown": false,
       "targetBlank": false,

@@ -127,6 +127,10 @@ class Metrics:
     # The smallest change over 0.5 ms that counts as a jump of the readout
     # (volts; chunks.n_jumps).
     jump_min_v: float = 0.1
+    # The spectrum at full resolution (table spectra_fine): from 0 Hz to
+    # fine_top_hz, in bins of 1 / fine_stretch_s.
+    fine_top_hz: float = 250.0
+    fine_stretch_s: float = 600.0
     modes: tuple[Mode, ...] = DEFAULT_MODES
 
 
@@ -320,6 +324,8 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("metrics.pulse_tube_hz must be 0 (no pulse tube) or a positive, finite frequency")
     if not 0 < m.jump_min_v < math.inf:
         raise ConfigError("metrics.jump_min_v must be positive and finite")
+    if not 0 < m.fine_top_hz < math.inf or not 0 < m.fine_stretch_s < math.inf:
+        raise ConfigError("metrics.fine_top_hz and metrics.fine_stretch_s must be positive and finite")
     if cfg.worker.jobs < 1:
         raise ConfigError("worker.jobs must be at least 1")
     if cfg.worker.scan_interval_s < 0 or cfg.archive.skip_recent_minutes < 0:

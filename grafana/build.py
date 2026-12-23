@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate every Grafana file of poldq: seven dashboards, the page of the
+"""Generate every Grafana file of poldq: eight dashboards, the page of the
 forms and the alert rules.
 
     python grafana/build.py           write the files
@@ -9,6 +9,7 @@ Output (committed; never edit by hand, edit this file and re-run):
 
     grafana/dashboards/overview.json   uid poldq-overview   the shifter page
     grafana/dashboards/signal.json     uid poldq-signal     RMS, readout, bands, modes, spectrum
+    grafana/dashboards/mode.json       uid poldq-mode       one mode at full resolution
     grafana/dashboards/timeline.json   uid poldq-timeline   gaps, segments, live time, flags
     grafana/dashboards/storage.json    uid poldq-storage    compression
     grafana/dashboards/modes.json      uid poldq-modes      the wall display: modes, readout
@@ -63,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import textwrap
 from pathlib import Path
@@ -91,25 +93,34 @@ RULE_GROUP = "poldq"
 # Labels of every alert rule: what a notification policy can match on, and
 # how the wall displays' list of alerts finds the rules of this system.
 RULE_LABELS = {"service": "poldq"}
-# file name -> (uid, title). The order is the order of the header links.
+# file name -> (uid, title). The order is the order of the header links,
+# after the wall displays.
 DASHBOARDS = {
     "overview": ("poldq-overview", "POLONAISE DQ - Overview"),
     "signal": ("poldq-signal", "POLONAISE DQ - Signal"),
+    "mode": ("poldq-mode", "POLONAISE DQ - Mode"),
     "timeline": ("poldq-timeline", "POLONAISE DQ - Timeline"),
     "storage": ("poldq-storage", "POLONAISE DQ - Storage"),
     "modes": ("poldq-modes", "POLONAISE DQ - Modes"),
     "precalibration": ("poldq-precalibration", "POLONAISE DQ - Pre-calibration"),
     "calibration": ("poldq-calibration", "POLONAISE DQ - Calibration"),
 }
+# The wall displays: modes, and precalibration for a run without
+# calibration. Their links come first in the row of links, marked, so that
+# whoever followed a link away from the wall finds the way back at once:
+# that row does not wrap, and a wide one loses its last links.
+WALL_DISPLAYS = ("precalibration", "modes")
 # Grafana lets every user of an organisation, an anonymous one too, send any
 # query to any datasource of that organisation (permissions per datasource
 # are Grafana Enterprise's). So the forms and their datasource live in an
 # organisation of their own. Its members reach it: people the admin made
-# members, after logging in, and visitors from a trusted network, as the
-# Grafana user TRUSTED_LOGIN without logging in. Anonymous visitors, the wall
-# display among them, stay in the main organisation, which has the read-only
-# datasource alone. The NixOS module (nix/module.nix) makes that organisation
-# with this id and name, and puts the datasource and the page into it.
+# members, after logging in, and visitors from a trusted network (or the
+# machine itself, if it trusts itself), as the Grafana user TRUSTED_LOGIN
+# without logging in. Anonymous visitors, the wall display among them unless
+# the machine trusts itself, stay in the main organisation, which has the
+# read-only datasource alone. The NixOS module (nix/module.nix) makes that
+# organisation with this id and name, and puts the datasource and the page
+# into it.
 MAIN_ORG_ID = 1
 SETTINGS_ORG_ID = 2
 SETTINGS_ORG_NAME = "Settings"
@@ -594,7 +605,8 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
     `legend` False leaves the legend out.
     `per_mode` True: one line per mode (column metric made from the mode's
     name), in the colours of the modes (mode_colors()), and each point links
-    to its file on dashboard Signal (FILE_LINK).
+    to its mode on dashboard Mode (MODE_LINK) and to its file on dashboard
+    Signal (FILE_LINK).
     """
     if style == "points":
         custom = {"drawStyle": "points", "pointSize": 3, "showPoints": "always"}
@@ -625,7 +637,7 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
         defaults["thresholds"] = thresholds(("transparent", None), (NEUTRAL, line_at))
         custom["thresholdsStyle"] = {"mode": "dashed"}
     if per_mode:
-        defaults["links"] = [FILE_LINK]
+        defaults["links"] = [MODE_LINK, FILE_LINK]
     options = {"legend": LEGEND_ON if legend else LEGEND_OFF, "tooltip": {"mode": "multi", "sort": "none"}}
     extra = {"interval": min_interval} if min_interval else {}
     return panel("timeseries", title, description, w, query, "time_series",
@@ -1117,6 +1129,19 @@ FILE_LINK = {
            "&var-clicked=${__value.time}&var-file=${__value.time}",
     "targetBlank": False,
 }
+# The same point opens the mode of its line on dashboard Mode too: the link
+# gives the name of the point's series, "mode2" or " 45.25 Hz (mode2)" (see
+# MODE_SERIES), to the hidden variable `line` and to the Mode variable
+# (`focus`), whose options offer the mode under that name, as File offers
+# the file of `clicked`. Mode has no variable `mode`: its links back would
+# give one mode to the walls.
+MODE_SHORT = DASHBOARDS["mode"][1].split(" - ")[-1]
+MODE_LINK = {
+    "title": f"Open this mode in the file of this point on {MODE_SHORT}",
+    "url": f"/d/{DASHBOARDS['mode'][0]}?${{__url_time_range}}&${{run:queryparam}}"
+           "&var-clicked=${__value.time}&var-file=${__value.time}&var-line=${__field.name}&var-focus=${__field.name}",
+    "targetBlank": False,
+}
 
 
 def clicked_file(at: str) -> str:
@@ -1251,11 +1276,12 @@ class Dashboard:
         # its time range (the dashboards have their own) and variables (it has none).
         back = self.key in SETTINGS_PAGE
         links = [
-            {"type": "link", "title": title.split(" - ")[-1],
+            {"type": "link", "title": title.split(" - ")[-1] + (" (wall)" if key in WALL_DISPLAYS else ""),
              "url": f"/d/{uid}" + (f"?orgId={MAIN_ORG_ID}" if back else ""),
              "icon": "dashboard", "tooltip": title, "tags": [], "asDropdown": False,
              "targetBlank": False, "includeVars": not back, "keepTime": not back}
-            for uid, title in DASHBOARDS.values() if uid != self.uid
+            for key in [*WALL_DISPLAYS, *(key for key in DASHBOARDS if key not in WALL_DISPLAYS)]
+            for uid, title in [DASHBOARDS[key]] if uid != self.uid
         ]
         return {
             "uid": self.uid,
@@ -1277,11 +1303,16 @@ class Dashboard:
         }
 
 
+GAP_MARKS = 500
+
+
 def annotate_gaps(d: Dashboard) -> None:
     # Gaps: a grey region where no file of a chosen run holds data, from the
     # end of one file to the start of the next of its run, when that is longer
     # than GAP_TOLERANCE_S (view file_timeline, where such a gap starts a new
-    # segment). The plots have no points there; the region says why.
+    # segment). The plots have no points there; the region says why. At most
+    # GAP_MARKS, the newest: a long time range of short files with gaps
+    # between them would otherwise send thousands.
     d.annotate("Gaps", color=VERDICT_COLORS["unknown"], query=f"""
         SELECT
             t_start - gap_before_s * interval '1 second' AS "time",
@@ -1296,7 +1327,8 @@ def annotate_gaps(d: Dashboard) -> None:
           AND run IN (${{run:sqlstring}})
           AND t_start >= $__timeFrom()::timestamptz
           AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz
-        ORDER BY 1
+        ORDER BY 1 DESC
+        LIMIT {GAP_MARKS}
     """)
 
 
@@ -2948,8 +2980,8 @@ def calibration_notes(*, w: int) -> dict:
                 'Begin a levitation'. Grafana opens it after a login with an account
                 that its admin has made a member of organisation {SETTINGS_ORG_NAME},
                 and without a login from a network this machine trusts (a VPN, for
-                example). Everyone else sees the tables of this page, which hold the
-                same rows.
+                example) and, if it trusts itself, from this machine. Everyone else
+                sees the tables of this page, which hold the same rows.
 
                 Per mode, with P the line power (V^2), f its measured frequency, D the
                 power the force feeds into it per second (V^2/s), c = conv_per_v,
@@ -3706,14 +3738,15 @@ def modes() -> Dashboard:
     # whether the lines of the modes are where they were, and which alerts
     # fire. Its tiles are short and wide, so they keep the name above the
     # value (wide_layout False, see stat()); Worker and Newest data are the
-    # overview's tiles. The alert list is 4 units wide: on this screen that is
+    # overview's tiles. Newest data is 3 units wide: with 2 its title was cut
+    # to "Newes...". The alert list is 4 units wide: on this screen that is
     # too narrow for Grafana's link text beside a rule's name (it hides it
     # below 320 px), which leaves the name the most room.
     d.row(
         3,
         runs_shown_tile(w=3),
-        readout_timeline(w=5, legend=False),
-        newest_data_tile(w=2, text_mode="value", wide_layout=False),
+        readout_timeline(w=4, legend=False),
+        newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=4, wide_layout=False),
         stat(
             "FLAC copies",
@@ -4116,8 +4149,8 @@ def precalibration() -> Dashboard:
     d.row(
         3,
         runs_shown_tile(w=3),
-        readout_timeline(w=5, legend=False),
-        newest_data_tile(w=2, text_mode="value", wide_layout=False),
+        readout_timeline(w=4, legend=False),
+        newest_data_tile(w=3, text_mode="value", wide_layout=False),
         worker_tile(w=4, wide_layout=False),
         calibration_tile(w=3),
         lines_tile(w=3),
@@ -4382,6 +4415,883 @@ def calibration() -> Dashboard:
         ),
         calibration_notes(w=12),
     )
+    return d
+
+
+# =============================================================================
+# Dashboard 8: mode (one mode at full resolution)
+# =============================================================================
+# One mode in the spectrum of table spectra_fine (metrics.fine_spectrum, bins
+# 1/600 Hz apart by default), reached from a point of a mode (MODE_LINK). A
+# file stored before that table existed has no fine spectrum until it is
+# processed again: its stored Welch spectrum (table spectra) stands in, and
+# its numbers come from its chunks (table modes).
+
+# The spans the Span variable offers around the line: a share of its
+# frequency (the default), then fixed half widths.
+MODE_SPAN_SHARE = 0.1
+MODE_SPANS_HZ = (1.0, 0.1)
+# The most files whose spectra the median and the mean of the time range
+# read, and the most rows of the table: each file holds 600 bins per hertz.
+MODE_FILES = 50
+MODE_TABLE_FILES = 200
+# The most rows of the zoomed spectrogram; a wide span shows the largest bin
+# of each group of bins. Its columns are the newest SPECTROGRAM_BUCKETS
+# buckets of the time range.
+MODE_SPECTROGRAM_ROWS = 300
+# The line is the strongest bin of the mode's window, its half width around
+# where the chunks put the line. The more bins the window holds, the more
+# often noise alone puts one of them high: the significance counts them all.
+# A file in whose chunks the line does not stand out is searched where it
+# stood in the newest earlier file of its levitation in which it did, at
+# most this many hours before; else at f0.
+LINE_CENTRE_HOURS = 24
+# The bins on each side of the strongest bin that the line's own shape fills
+# (through a Hann window 3 bins for a line on a bin, 4 to 8 between bins):
+# multiplied by offset^2 they show the line, not the force noise.
+LINE_NEAR_BINS = 8
+# The floor of the fine spectrum: its bins from 2 to 6 half widths of the
+# mode's window away from the line, on both sides, as the worker measures
+# the detection noise (metrics.NOISE_RING); both sides together, since a
+# line covers few bins of the fine spectrum. Each side holds at least
+# FLOOR_RING_MIN_BINS bins: the median of fewer scatters so much that noise
+# alone passes SIGNIFICANCE_MIN in up to 1 % of the files of a narrow window.
+FLOOR_RING = (2, 6)
+FLOOR_RING_MIN_BINS = 170
+# A line counts, and has a frequency, an rms and an error, when noise alone
+# would put the strongest bin of the window that far above the floor no
+# more often than a normal distribution goes this many standard deviations
+# up (0.135 % for 3).
+SIGNIFICANCE_MIN = 3
+# The chances of noise alone sum over at most this many stretches (a file
+# of about 17 hours); a longer file is counted as this many, which
+# overstates the chance.
+STRETCHES_COUNTED = 100
+# The standard deviation of the PSD summed over the 5 bins of a line, for
+# noise alone through a Hann window, in units of the floor: neighbouring
+# bins share 4/9 of their fluctuation of power, bins two apart 1/36.
+LINE_NOISE_STD = math.sqrt(5 + 2 * (4 * 4 / 9 + 3 / 36))
+# A steady line beats with the noise in its 5 bins, which adds 2 LINE_CROSS q
+# to that variance, q the line's part of the 5 bins in units of the floor:
+# 35/18 for a Hann window and a line on a bin, at most 0.5 % more between bins.
+LINE_CROSS = 35 / 18
+# The upper limit on the line's power, given for every file: the power whose
+# line would read more than measured in 95 % of the files (UPPER_LIMIT_Z
+# standard deviations of a normal distribution).
+UPPER_LIMIT = "95 % upper limit"
+UPPER_LIMIT_Z = 1.645
+# A bin of the wings counts in N when it stands this many times above the floor.
+WING_FLOOR_FACTOR = 5
+BOLTZMANN = 1.380649e-23
+# How often noise alone passes SIGNIFICANCE_MIN, how N compares with 'N by
+# chance' for a file with a line, and how much N scatters: simulated with
+# white noise through a Hann window, the floor measured as fine_floor() does,
+# in windows of 3 to 300 bins a side (tests/test_dashboards.py: 6 and 42).
+NOISE_PASSES = "0.15 to 0.22 % of the files (a normal distribution: 0.135 %)"
+N_BY_CHANCE_WORDS = ("for a file with a line, noise alone gives an N up to about 10 % above it, as the floor "
+                     "scatters; for a file without one, less, since the strongest bin of noise and its "
+                     "neighbours are then left out")
+N_SPREAD = 1.2
+NEEDS_CALIBRATION = "needs m/V and mass"
+
+# The mode of the Mode variable (`focus`): its value is the mode's name, or
+# a series name that ends in it in brackets (MODE_LINK).
+MODE_IN_BRACKETS = r"'\(([A-Za-z0-9_.-]+)\)$'"
+
+
+def mode_of(value: str) -> str:
+    return f"coalesce(substring({value}, {MODE_IN_BRACKETS}), {value})"
+
+
+FOCUS = mode_of("${focus:sqlstring}")
+
+
+def var_focus() -> dict:
+    # Every mode of table mode_settings; the mode of a click (`line`) first,
+    # under the name of the clicked series, which the link gives the variable.
+    return variable(
+        "focus", "Mode", multi=False,
+        query=f"""
+            WITH clicked AS (
+                SELECT ${{line:sqlstring}} AS value, {mode_of("${line:sqlstring}")} AS name
+            )
+            SELECT coalesce(m.name, '(no modes)') AS __text, coalesce(m.value, '(no modes)') AS __value
+            FROM (SELECT 1) AS one
+            LEFT JOIN (
+                SELECT DISTINCT s.name, coalesce(c.value, s.name) AS value, c.value IS NOT NULL AS clicked
+                FROM mode_settings s
+                LEFT JOIN clicked c USING (name)
+            ) AS m ON true
+            ORDER BY m.clicked DESC, m.name
+        """,
+    )
+
+
+def var_line() -> dict:
+    """The name of the series a link came from, see MODE_LINK. As with
+    `clicked` (var_clicked()), an address that puts a macro into it makes
+    the query of the Mode variable fail; the link only writes series names."""
+    return text_box("line", "Clicked series", hidden=True)
+
+
+def span_choices() -> list[tuple[str, str]]:
+    """(text, value) of each span, the default first."""
+    return [(f"±{100 * MODE_SPAN_SHARE:g} %", f"{100 * MODE_SPAN_SHARE:g}%"),
+            *((f"±{hz:g} Hz", f"{hz:g}Hz") for hz in MODE_SPANS_HZ)]
+
+
+def var_span() -> dict:
+    choices = " UNION ALL ".join(f"SELECT {i} AS o, '{text}' AS label, '{value}' AS value"
+                                 for i, (text, value) in enumerate(span_choices()))
+    return variable("span", "Span", multi=False,
+                    query=f"SELECT label AS __text, value AS __value FROM ({choices}) AS v ORDER BY o")
+
+
+def half_span(centre: str) -> str:
+    """SQL: half the span of the Span variable around frequency `centre`."""
+    fixed_spans = " ".join(f"WHEN '{value}' THEN {hz:g}"
+                           for (_text, value), hz in zip(span_choices()[1:], MODE_SPANS_HZ))
+    return f"CASE ${{span:sqlstring}} {fixed_spans} ELSE {MODE_SPAN_SHARE:g} * {centre} END"
+
+
+def clear_line(path: str, mode: str) -> str:
+    """SQL: the median frequency of the chunks of file `path` in which the
+    line of `mode` stands LINE_SNR_DB above the median of its window."""
+    return (f"(SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY lc.freq_hz) FROM modes lc"
+            f" WHERE lc.path = {path} AND lc.mode = {mode} AND lc.snr_db >= {LINE_SNR_DB:g})")
+
+
+def line_centre(file: str, mode: str, f0: str) -> str:
+    """SQL: where the line of `mode` lies in `file` (columns path, run,
+    levitation and t_start of files): clear_line() of the file; if its
+    chunks see none, that of the newest earlier file of the same run and
+    levitation in which they do, at most LINE_CENTRE_HOURS before; else `f0`."""
+    earlier = (f"(SELECT e.path FROM files e WHERE e.run = {file}.run AND e.levitation = {file}.levitation"
+               f" AND e.t_start < {file}.t_start AND e.t_start >= {file}.t_start - interval '{LINE_CENTRE_HOURS} hours'"
+               f" AND EXISTS (SELECT 1 FROM modes x WHERE x.path = e.path AND x.mode = {mode}"
+               f" AND x.snr_db >= {LINE_SNR_DB:g}) ORDER BY e.t_start DESC LIMIT 1)")
+    return f"coalesce({clear_line(f'{file}.path', mode)}, {clear_line(earlier, mode)}, {f0})"
+
+
+def gamma_median(k: str) -> str:
+    """SQL: the median of the mean of `k` exponential draws of mean 1: ln 2
+    for one, else (1 - 1/9k)^3 (Wilson and Hilferty; 0.4 % high for two)."""
+    return f"CASE WHEN {k} = 1 THEN ln(2.0::float8) ELSE (1 - 1 / (9.0 * {k})) ^ 3 END"
+
+
+def gamma_tail_ln(k: str, x: str) -> str:
+    """SQL: ln of the chance that the mean of `k` exponential draws of mean 1
+    (a bin of the fine spectrum of noise alone over its mean, from k
+    stretches) is `x` or more: ln sum_{j<k} e^-kx (kx)^j / j!. From kx = 700
+    on, where exp() would leave the range of a float8, its last term times
+    1 / (1 - (k-1)/kx), which bounds the others by a geometric series."""
+    kx = f"({k} * {x})"
+    return (f"CASE WHEN {kx} < 700 THEN ln((SELECT sum(exp(tail.j * ln({kx}) - {kx}) / factorial(tail.j))"
+            f" FROM generate_series(0, {k} - 1) AS tail (j)))"
+            f" ELSE ({k} - 1) * ln({kx}) - {kx} - ln(factorial({k} - 1)) - ln(1 - ({k} - 1) / {kx}) END")
+
+
+def significance(x: str, k: str, n: str) -> str:
+    """SQL: how significant a line is whose strongest bin, of the `n`
+    searched, stands `x` times above the floor, each bin the mean of `k`
+    stretches: the chance p that noise alone puts one of them that high
+    (counted as independent bins), as the standard deviations that a normal
+    distribution goes up with the same chance (Abramowitz and Stegun
+    26.2.23, within 0.0005); 0 where p is a half or more; NULL without x."""
+    ln_p = f"least(0.0, ln(({n})::float8) + {gamma_tail_ln(k, x)})"
+    return (f"(SELECT CASE WHEN sig.t > {math.sqrt(2 * math.log(2)):.6f}"
+            " THEN sig.t - (2.515517 + 0.802853 * sig.t + 0.010328 * sig.t ^ 2)"
+            " / (1 + 1.432788 * sig.t + 0.189269 * sig.t ^ 2 + 0.001308 * sig.t ^ 3) ELSE 0 END"
+            f" FROM (SELECT sqrt(-2 * {ln_p}) AS t WHERE {x} > 0 AND {k} >= 1) AS sig)")
+
+
+def upper_limit(excess: str, k: str) -> str:
+    """SQL: the UPPER_LIMIT U on a line's part of its 5 bins, in units of
+    the floor, from the `excess` of the 5 bins over 5 floors (in floors, at
+    least 0) in the mean of `k` stretches: the root of U = excess + z
+    sqrt((LINE_NOISE_STD^2 + 2 LINE_CROSS U) / k), z = UPPER_LIMIT_Z."""
+    a = f"({UPPER_LIMIT_Z ** 2:.6f} / {k})"
+    return (f"({excess} + {LINE_CROSS:.6f} * {a}"
+            f" + sqrt({a} * ({LINE_NOISE_STD ** 2:.6f} + {2 * LINE_CROSS:.6f} * {excess} + {LINE_CROSS ** 2:.6f} * {a})))")
+
+
+def line_share(df: str, q: str, f: str) -> str:
+    """SQL: the share of a line's mean square in its 5 bins of width `df`:
+    with a quality factor `q`, that of a Lorentzian of half width at half
+    maximum f / 2Q (f the line's frequency) within 2.5 bins of its centre;
+    without one, 1, as for a line much narrower than a bin."""
+    return f"coalesce(2 / pi() * atan(5 * {q} * {df} / {f}), 1)"
+
+
+def between_bins(top: str, below: str, above: str) -> str:
+    """SQL: where between its strongest bin and the stronger neighbour a line
+    lies, in bins, from the PSD of those bins, as for a Hann window."""
+    return (f"(SELECT least(0.5, greatest(0.0, (2 * q.r - 1) / (q.r + 1)))"
+            f" * CASE WHEN {above} >= {below} OR {below} IS NULL THEN 1 ELSE -1 END"
+            f" FROM (SELECT sqrt(greatest({below}, {above}) / {top}) AS r) AS q)")
+
+
+# CTEs `chosen`, the file of the File variable with the setting of the mode,
+# where its line lies (f_hz), the half width of the mode's window (hw) and
+# the bin width of its fine spectrum (df, NULL without one); and `span`, the
+# same with the ends of the span around f_hz.
+CHOSEN_SQL = f"""
+    chosen AS (
+        SELECT f.path, f.run, round(f.fs_hz) AS fs, f.levitation, s.name AS mode, s.half_width_hz AS hw,
+               {line_centre("f", "s.name", "s.f0_hz")} AS f_hz,
+               (SELECT x.df_hz FROM spectra_fine x WHERE x.path = f.path LIMIT 1) AS df
+        FROM files f
+        JOIN mode_settings s ON s.levitation = f.levitation AND s.name = {FOCUS}
+        WHERE f.path IN ({FILE_VARIABLE.paths})
+    ),
+    span AS (
+        SELECT chosen.*, chosen.f_hz - h.hz AS lo, chosen.f_hz + h.hz AS hi
+        FROM chosen
+        CROSS JOIN LATERAL (SELECT {half_span("chosen.f_hz")} AS hz) AS h
+    )
+"""
+# The bins of CTE `wanted` (path, lo, hi, fine) as rows of CTE `points`
+# (path, freq_hz, psd): from lo to hi from the fine spectrum, or where
+# `fine` is false the points of the Welch spectrum that reach into lo to hi,
+# with the nearest point on each side. A fine bin's frequency is counted from
+# its number, so that equal bins of two files are equal numbers.
+FINE_BIN = "(round(r.f_hz / r.df_hz) + u.i - 1)"
+FINE_PSD = "10 ^ (u.db / 1000.0::float8)"
+POINTS_SQL = f"""
+    points AS (
+        SELECT w.path, {FINE_BIN} * r.df_hz AS freq_hz, {FINE_PSD} AS psd
+        FROM wanted w
+        JOIN spectra_fine r ON r.path = w.path AND r.hz BETWEEN floor(w.lo) AND floor(w.hi)
+        CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+        WHERE w.fine
+          AND u.db IS NOT NULL
+          AND {FINE_BIN} * r.df_hz BETWEEN w.lo AND w.hi
+        UNION ALL
+        SELECT p.path, p.freq_hz, p.psd
+        FROM (
+            SELECT w.path, w.lo, w.hi, s.freq_hz, s.psd,
+                   lag(s.freq_hz) OVER (PARTITION BY w.path ORDER BY s.freq_hz) AS below,
+                   lead(s.freq_hz) OVER (PARTITION BY w.path ORDER BY s.freq_hz) AS above
+            FROM wanted w
+            JOIN spectra_long s ON s.path = w.path
+            WHERE NOT w.fine
+              AND s.psd > 0
+        ) AS p
+        WHERE coalesce(p.above, p.freq_hz) >= p.lo
+          AND coalesce(p.below, p.freq_hz) <= p.hi
+    )
+"""
+
+
+def ring_far(hw: str, df: str) -> str:
+    """SQL: how far from the line the ring of the floor reaches, for a
+    window of half width `hw` and bins `df` apart."""
+    near, far = FLOOR_RING
+    return f"greatest({far} * {hw}, {near} * {hw} + {FLOOR_RING_MIN_BINS} * {df})"
+
+
+def fine_floor(path: str, centre: str, hw: str, df: str) -> str:
+    """SQL: the detection noise (V^2/Hz) in the fine spectrum of file `path`
+    (bins `df` apart) around a line at `centre` in a window of half width
+    `hw`: the median of its bins in the ring (FLOOR_RING, ring_far()) over
+    that of noise alone (gamma_median()), which a few lines in the ring
+    hardly move; NULL without a whole stretch."""
+    near, far = f"{FLOOR_RING[0]} * {hw}", ring_far(hw, df)
+    return (f"(SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY {FINE_PSD}) / {gamma_median('min(r.stretches)')}"
+            f" FROM spectra_fine r CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)"
+            f" WHERE r.path = {path} AND r.stretches > 0"
+            f" AND r.hz BETWEEN floor({centre} - {far}) AND floor({centre} + {far})"
+            f" AND u.db IS NOT NULL AND abs({FINE_BIN} * r.df_hz - {centre}) BETWEEN {near} AND {far})")
+
+
+# CTE `noise`: the floor of the chosen file (V^2/Hz): fine_floor(), else the
+# mean detection noise near the mode over its chunks (modes.noise_v2_hz);
+# computed once, not again for each row it is joined to. `fine`: whether it
+# comes from the fine spectrum.
+NOISE_SQL = f"""
+    noise AS MATERIALIZED (
+        SELECT coalesce(x.v2, (SELECT avg(m.noise_v2_hz) FROM modes m WHERE m.path = span.path AND m.mode = span.mode))
+                   AS v2,
+               x.v2 IS NOT NULL AS fine
+        FROM span
+        CROSS JOIN LATERAL (SELECT {fine_floor("span.path", "span.f_hz", "span.hw", "span.df")} AS v2) AS x
+    )
+"""
+FLOOR_WORDS = ("the detection noise near the mode: in the fine spectrum the median of its bins "
+               f"{FLOOR_RING[0]} to {FLOOR_RING[1]} half widths of the mode's search window away from the line on "
+               f"both sides (each side at least {FLOOR_RING_MIN_BINS} bins wide), divided by the median of noise "
+               "alone (ln 2 for one stretch), so that noise alone gives its mean; for a file without a whole "
+               "stretch of the fine spectrum, the mean over its chunks (modes.noise_v2_hz, the same ring around "
+               "f0, the quieter side, which reads 8 % low with the default window and up to 17 % with a narrow one)")
+SPAN_WORDS = (f"The span is set by the variable 'Span' (±{100 * MODE_SPAN_SHARE:g} % of the frequency, "
+              + ", ".join(f"±{hz:g} Hz" for hz in MODE_SPANS_HZ) + ") around the line: the median "
+              f"frequency of the file's chunks in which the line stands {LINE_SNR_DB:g} dB above the median of "
+              "its search window; if there are none, that of the newest earlier file of the levitation that has "
+              f"some, at most {LINE_CENTRE_HOURS} hours before; else the frequency setting f0.")
+FINE_WORDS = ("The fine spectrum of a file (table spectra_fine) is the mean PSD of its whole stretches of "
+              "metrics.fine_stretch_s (600 s by default, so bins 1/600 Hz apart) through a Hann window. A file "
+              "processed before that table existed has none until it is processed again "
+              "(poldq-reprocess); for such a file this panel shows the stored Welch spectrum, whose points are "
+              "about half a percent of the frequency apart.")
+# The bins of the floor on the spectrum around the mode: a wide grey band.
+FLOOR_RING_WORDS = "ring of the floor"
+RING_COLOR = "rgba(128, 128, 128, 0.35)"
+# What a plot of the page shows without rows.
+NO_MODE_IN_FILE = "No file chosen, or the levitation of the chosen file has no such mode"
+
+
+def mode_spectrum(*, w: int) -> dict:
+    near, far = f"{FLOOR_RING[0]} * span.hw", ring_far("span.hw", "span.df")
+    query = "WITH " + sql(CHOSEN_SQL) + ",\n" + sql(f"""
+        newest AS (
+            SELECT f.path, span.lo, span.hi, span.df IS NOT NULL AS fine
+            FROM span
+            JOIN files f ON f.run = span.run AND round(f.fs_hz) = span.fs
+            WHERE $__timeFilter(f.t_start)
+              AND CASE WHEN span.df IS NULL THEN NOT EXISTS (SELECT 1 FROM spectra_fine x WHERE x.path = f.path)
+                       ELSE EXISTS (SELECT 1 FROM spectra_fine x
+                                    WHERE x.path = f.path AND x.df_hz = span.df AND x.stretches > 0) END
+            ORDER BY f.t_start DESC
+            LIMIT {MODE_FILES}
+        ),
+        wanted AS (
+            SELECT path, lo, hi, df IS NOT NULL AS fine
+            FROM span
+            UNION
+            SELECT path, lo, hi, fine
+            FROM newest
+        ),
+    """) + "\n" + sql(POINTS_SQL) + ",\n" + sql(f"""
+        med AS (
+            SELECT p.freq_hz, percentile_cont(0.5) WITHIN GROUP (ORDER BY p.psd) AS psd
+            FROM newest
+            JOIN points p USING (path)
+            GROUP BY p.freq_hz
+        ),
+    """) + "\n" + sql(NOISE_SQL) + "\n" + sql(f"""
+        SELECT
+            p.freq_hz,
+            sqrt(med.psd) AS "median of the time range",
+            sqrt(p.psd) AS "this file",
+            sqrt(noise.v2) AS "floor",
+            sqrt({WING_FLOOR_FACTOR} * noise.v2) AS "{WING_FLOOR_FACTOR} x floor",
+            CASE WHEN noise.fine AND span.f_hz - p.freq_hz BETWEEN {near} AND {far}
+                 THEN sqrt(noise.v2) END AS "{FLOOR_RING_WORDS}",
+            CASE WHEN noise.fine AND p.freq_hz - span.f_hz BETWEEN {near} AND {far}
+                 THEN sqrt(noise.v2) END AS "{FLOOR_RING_WORDS} above"
+        FROM span
+        JOIN points p USING (path)
+        LEFT JOIN med USING (freq_hz)
+        CROSS JOIN noise
+        ORDER BY p.freq_hz
+    """)
+    markers = "WITH " + sql(CHOSEN_SQL) + ",\n" + sql("""
+        wanted AS (
+            SELECT path, lo, hi, df IS NOT NULL AS fine
+            FROM span
+        ),
+    """) + "\n" + sql(POINTS_SQL) + ",\n" + sql(f"""
+        ends AS (
+            SELECT sqrt(min(psd)) AS y
+            FROM points
+            UNION ALL
+            SELECT sqrt(max(psd))
+            FROM points
+        ),
+        marks AS (
+            SELECT DISTINCT ON (n) s.f0_hz, right(s.name, 1)::int AS n
+            FROM span
+            JOIN mode_settings s ON s.levitation = span.levitation
+            WHERE s.f0_hz BETWEEN span.lo AND span.hi
+              AND s.name ~ '(^|[^0-9.])[1-{len(MODE_COLORS)}]$'
+            ORDER BY n, s.name
+        )
+        SELECT
+            m.f0_hz AS freq_hz,
+    """) + "\n" + F0_MARKER_COLUMNS + "\n" + sql("""
+        FROM marks m
+        CROSS JOIN ends e
+        ORDER BY m.n, m.f0_hz, e.y
+    """)
+    floor_ = {"color": fixed(NEUTRAL), "custom.lineStyle": {"fill": "dash", "dash": [4, 4]}}
+    ring = {"color": fixed(RING_COLOR), "custom.lineWidth": 8}
+    panel = xychart(
+        "Spectrum around the mode in this file",
+        w=w,
+        x="freq_hz",
+        x_unit="hertz",
+        x_label="frequency",
+        y_unit="sci",
+        y_label="V/√Hz",
+        log_x=False,
+        colors={"median of the time range": VERDICT_COLORS["unknown"], "this file": SERIES_COLOR},
+        description=(
+            "The amplitude spectral density (the square root of the PSD) of the file chosen with the "
+            "variable 'File', around the line of the mode chosen with 'Mode', one point per bin. "
+            + SPAN_WORDS + " " + FINE_WORDS + " 'median of the time range' (grey, behind) is the median, "
+            "per bin, over the files of the same run and sample rate that start in the time range, the "
+            f"newest {MODE_FILES} of them at most, of the same kind as the chosen file (a fine spectrum of "
+            "whole stretches, or a Welch spectrum). "
+            f"'floor' (dashed) is {FLOOR_WORDS}; "
+            f"'{WING_FLOOR_FACTOR} x floor' is {WING_FLOOR_FACTOR} times that in power; '{FLOOR_RING_WORDS}' "
+            "(wide, grey) marks the bins the floor is taken from, where they lie in the span. Each dashed "
+            "vertical line in a colour stands at the f0 of a numbered mode of the file's levitation, in "
+            "the colour of the mode on the other plots. In volts: the calibration to metres waits for "
+            "the lab's choice of units. Lines of a cooler or of the mains are not marked."
+        ),
+        query=query,
+    )
+    panel["targets"].append(target(markers, "table", "B"))
+    panel["fieldConfig"]["defaults"]["noValue"] = NO_MODE_IN_FILE
+    panel["fieldConfig"]["overrides"] += [
+        override("floor", floor_), override(f"{WING_FLOOR_FACTOR} x floor", floor_),
+        override(FLOOR_RING_WORDS, ring),
+        override(f"{FLOOR_RING_WORDS} above", {**ring, "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}}),
+        *(override(name, {"color": fixed(color), "custom.lineStyle": {"fill": "dash", "dash": [10, 10]},
+                          "custom.hideFrom": {"legend": True, "tooltip": False, "viz": False}})
+          for name, color in zip(F0_MARKERS, MODE_COLORS))]
+    return panel
+
+
+def force_noise(*, w: int) -> dict:
+    # CTE `shifted`: the bins of the span of the chosen file (own) and of the
+    # newest files with a whole stretch (in_mean), each with its offset from
+    # its own line, where between its bins the strongest of its window lies.
+    shifted = "WITH " + sql(CHOSEN_SQL) + ",\n" + sql(f"""
+        newest AS (
+            SELECT f.path
+            FROM span
+            JOIN files f ON f.run = span.run AND round(f.fs_hz) = span.fs
+            WHERE $__timeFilter(f.t_start)
+              AND EXISTS (SELECT 1 FROM spectra_fine x WHERE x.path = f.path AND x.df_hz = span.df AND x.stretches > 0)
+            ORDER BY f.t_start DESC
+            LIMIT {MODE_FILES}
+        ),
+        wanted AS (
+            SELECT u.path, bool_or(u.own) AS own, bool_or(NOT u.own) AS in_mean
+            FROM (
+                SELECT path, true AS own
+                FROM span
+                WHERE df IS NOT NULL
+                UNION ALL
+                SELECT path, false
+                FROM newest
+            ) AS u
+            GROUP BY u.path
+        ),
+        centres AS (
+            SELECT w.path, w.own, w.in_mean, {line_centre("f", "s.name", "s.f0_hz")} AS f_hz, s.half_width_hz AS hw
+            FROM wanted w
+            JOIN files f USING (path)
+            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = {FOCUS}
+        ),
+        bins AS (
+            SELECT c.path, {FINE_BIN} AS k, {FINE_PSD} AS psd
+            FROM centres c
+            CROSS JOIN span
+            CROSS JOIN LATERAL (SELECT greatest(span.hi - span.f_hz, c.hw) + 1 AS hz) AS reach
+            JOIN spectra_fine r ON r.path = c.path
+                AND r.hz BETWEEN floor(c.f_hz - reach.hz) AND floor(c.f_hz + reach.hz)
+            CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+            WHERE u.db IS NOT NULL
+        ),
+        peaks AS (
+            SELECT DISTINCT ON (b.path) b.path, b.k
+            FROM bins b
+            JOIN centres c USING (path)
+            CROSS JOIN span
+            WHERE abs(b.k * span.df - c.f_hz) <= c.hw
+            ORDER BY b.path, b.psd DESC
+        ),
+        lines AS (
+            SELECT n.path, n.k, n.k + {between_bins("n.top", "n.below", "n.above")} AS line
+            FROM (
+                SELECT p.path, p.k,
+                       max(b.psd) FILTER (WHERE b.k = p.k) AS top,
+                       max(b.psd) FILTER (WHERE b.k = p.k - 1) AS below,
+                       max(b.psd) FILTER (WHERE b.k = p.k + 1) AS above
+                FROM peaks p
+                JOIN bins b ON b.path = p.path AND abs(b.k - p.k) <= 1
+                GROUP BY p.path, p.k
+            ) AS n
+        ),
+        shifted AS (
+            SELECT c.own, c.in_mean, b.k - l.k AS j, (b.k - l.line) * span.df AS offset_hz, b.psd
+            FROM bins b
+            JOIN lines l USING (path)
+            JOIN centres c USING (path)
+            CROSS JOIN span
+            WHERE abs(b.k - l.k) * span.df <= span.hi - span.f_hz
+              AND b.k <> l.k
+        )""")
+    query = shifted + ",\n" + sql(NOISE_SQL) + "\n" + sql(f"""
+        SELECT
+            x.offset_hz,
+            x.psd * x.offset_hz ^ 2 AS "this file",
+            CASE WHEN abs(x.j) <= {LINE_NEAR_BINS} THEN x.psd * x.offset_hz ^ 2 END AS "next to the line",
+            noise.v2 * x.offset_hz ^ 2 AS "floor x offset^2"
+        FROM shifted x
+        CROSS JOIN noise
+        WHERE x.own
+        ORDER BY x.offset_hz
+    """)
+    mean = shifted + "\n" + sql("""
+        SELECT avg(x.offset_hz) AS offset_hz, avg(x.psd * x.offset_hz ^ 2) AS "mean of the time range"
+        FROM shifted x
+        WHERE x.in_mean
+        GROUP BY x.j
+        ORDER BY 1
+    """)
+    panel = xychart(
+        "Force noise: spectrum x offset^2",
+        w=w,
+        x="offset_hz",
+        x_unit="hertz",
+        x_label="offset from the line",
+        y_unit="sci",
+        y_label="V^2 Hz",
+        log_x=False,
+        colors={"mean of the time range": VERDICT_COLORS["unknown"], "this file": SERIES_COLOR,
+                "next to the line": VERDICT_COLORS["unknown"]},
+        description=(
+            "The PSD of the fine spectrum around the line times the square of the offset from the line, "
+            "over the span of 'Spectrum around the mode in this file'. The line is the strongest bin of "
+            "the mode's window, as in the table below, placed between the bins as there. A mode driven "
+            "by a white force has a Lorentzian line, which falls off as 1/offset^2 beside it: where the "
+            "force noise dominates this is flat, at a level proportional to the force noise (times "
+            "(8π^2 M f m/V)^2 it is the force noise PSD in N^2/Hz); where the detection noise dominates "
+            "it rises as 'floor x offset^2' (dashed), and the two meet where the detection noise takes "
+            f"over. 'next to the line' (grey): the {LINE_NEAR_BINS} bins on each side of the strongest, "
+            "which the line's own shape fills through the Hann window, more when the line moved during "
+            "the file: read nothing there. 'mean of the time range' (grey, behind): the mean over the "
+            "files of the same run and bin width with at least one whole stretch that start in the time "
+            f"range, the newest {MODE_FILES} at most, each at its offset from its own line. Only from the "
+            "fine spectrum: a file processed before it existed shows nothing here until it is processed "
+            "again. A readout jump or a kick in a file spreads over its whole spectrum and lifts the wings."
+        ),
+        query=query,
+    )
+    panel["targets"].append(target(mean, "table", "B"))
+    panel["fieldConfig"]["overrides"].append(
+        override("floor x offset^2", {"color": fixed(NEUTRAL), "custom.lineStyle": {"fill": "dash", "dash": [4, 4]}}))
+    panel["fieldConfig"]["defaults"]["noValue"] = (
+        "No fine spectrum of the chosen file: a file processed before it existed gets one when processed again")
+    return panel
+
+
+def mode_spectrogram(*, w: int) -> dict:
+    rows = MODE_SPECTROGRAM_ROWS
+    query = "WITH " + sql(CHOSEN_SQL) + ",\n" + sql(f"""
+        grid AS (
+            SELECT span.lo, g.dh, ceil((span.hi - span.lo) / g.dh)::int AS n
+            FROM span
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN span.df IS NULL THEN (span.hi - span.lo) / {rows}
+                            ELSE ceil((span.hi - span.lo) / {rows} / span.df) * span.df END AS dh
+            ) AS g
+        ),
+        range_ AS (
+            SELECT extract(epoch FROM $__timeFrom()::timestamptz) AS t0,
+                   $__interval_ms / 1000.0 AS s,
+                   floor(extract(epoch FROM $__timeTo()::timestamptz - $__timeFrom()::timestamptz)
+                         / ($__interval_ms / 1000.0))::int AS n
+        ),
+        buckets AS (
+            SELECT to_timestamp(range_.t0 + b.i * range_.s) AS t0, to_timestamp(range_.t0 + (b.i + 1) * range_.s) AS t1
+            FROM range_
+            CROSS JOIN generate_series(greatest(0, range_.n - {SPECTROGRAM_BUCKETS}), range_.n - 1) AS b (i)
+        ),
+        cols AS (
+            SELECT bk.t1, x.path
+            FROM buckets bk
+            LEFT JOIN LATERAL (
+                SELECT f.path
+                FROM files f
+                WHERE f.run IN (${{run:sqlstring}})
+                  AND f.t_start < bk.t1
+                  AND f.t_end > bk.t0
+                ORDER BY f.t_start DESC
+                LIMIT 1
+            ) AS x ON true
+        ),
+        shown AS (
+            SELECT DISTINCT c.path, EXISTS (SELECT 1 FROM spectra_fine x WHERE x.path = c.path) AS fine
+            FROM cols c
+            WHERE c.path IS NOT NULL
+        ),
+        cells AS (
+            SELECT r.path, floor(({FINE_BIN} * r.df_hz - grid.lo) / grid.dh) AS g, max(u.db) / 100.0 AS db
+            FROM shown s
+            CROSS JOIN grid
+            JOIN spectra_fine r ON r.path = s.path AND r.hz BETWEEN floor(grid.lo) AND floor(grid.lo + grid.n * grid.dh)
+            CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+            WHERE {FINE_BIN} * r.df_hz >= grid.lo
+              AND {FINE_BIN} * r.df_hz < grid.lo + grid.n * grid.dh
+            GROUP BY 1, 2
+            UNION ALL
+            SELECT p.path, e.g, 10 * log10(p.psd)
+            FROM (
+                SELECT s.path, w.freq_hz, w.psd, lead(w.freq_hz) OVER (PARTITION BY s.path ORDER BY w.freq_hz) AS above
+                FROM shown s
+                JOIN spectra_long w ON w.path = s.path
+                WHERE NOT s.fine
+                  AND w.psd > 0
+            ) AS p
+            CROSS JOIN grid
+            CROSS JOIN generate_series(greatest(0, ceil((p.freq_hz - grid.lo) / grid.dh)::int),
+                                       least(grid.n, ceil((p.above - grid.lo) / grid.dh)::int) - 1) AS e (g)
+        )
+        SELECT
+            c.t1 AS "time",
+            round((grid.lo + rg.g * grid.dh)::numeric, 4)::text AS metric,
+            x.db AS psd_db
+        FROM cols c
+        CROSS JOIN grid
+        CROSS JOIN generate_series(0, grid.n - 1) AS rg (g)
+        LEFT JOIN cells x ON x.path = c.path AND x.g = rg.g
+        ORDER BY 1
+    """)
+    panel = heatmap(
+        "Spectrogram around the mode",
+        w=w,
+        y_unit="hertz",
+        cell_unit="dB",
+        value_name="PSD",
+        description=(
+            "The fine spectrum of each file over the time range, around the line of the chosen mode in "
+            "the chosen file and over the same span as 'Spectrum around the mode in this file': PSD in dB "
+            "(10 log10 V^2/Hz). Each column is one time bucket and shows the newest file of the chosen "
+            "runs that has data in it, so a file longer than a bucket fills several columns and a long "
+            f"time range skips files. At most {rows} rows: a wide span shows the strongest bin of each "
+            f"group of bins; each label is the lower edge of its row. At most {SPECTROGRAM_BUCKETS} "
+            "columns, the newest: a longer range shows its newest part. A file without a fine spectrum "
+            "shows its Welch spectrum, each point up to the next. Empty columns are times without a file. "
+            + FINE_WORDS.split(". ", 1)[0] + "."
+        ),
+        query=query,
+    )
+    panel["fieldConfig"]["defaults"]["noValue"] = NO_MODE_IN_FILE
+    return panel
+
+
+def sci_text(number: str, digits: int = 3) -> str:
+    """SQL: a number as text with `digits` digits and its power of ten, so
+    that '<' can mark an upper limit and '±' an error."""
+    return f"btrim(to_char({number}, '9.{'9' * (digits - 1)}EEEE'))"
+
+
+def mode_files(*, w: int) -> dict:
+    # CTE `power`: the line's power (V^2) where a line is, and from the fine
+    # spectrum its standard deviation and the upper limit; e: the line's part
+    # of its 5 bins, in floors.
+    stretches = f"least(p.stretches, {STRETCHES_COUNTED})"
+    counted = f"p.z >= {SIGNIFICANCE_MIN}"
+    def kelvin(v2: str, f: str = "p.f_line", digits: int = 3) -> str:
+        return sci_text(f"p.modal_mass * (2 * pi() * {f}) ^ 2 * p.conv_per_v ^ 2 * {v2} / {BOLTZMANN}", digits)
+
+    by_chance = f"p.wing_bins * exp({gamma_tail_ln(stretches, f'{WING_FLOOR_FACTOR}::float8')})"
+    query = sql(f"""
+        WITH f AS (
+            SELECT f.path, f.run, f.t_start, f.levitation, s.name AS mode, s.f0_hz, s.half_width_hz AS hw,
+                   s.conv_per_v, s.modal_mass, s.q
+            FROM files f
+            JOIN mode_settings s ON s.levitation = f.levitation AND s.name = {FOCUS}
+            WHERE f.t_end >= $__timeFrom()::timestamptz
+              AND f.t_start <= $__timeTo()::timestamptz
+              AND f.run IN (${{run:sqlstring}})
+            ORDER BY f.t_start DESC
+            LIMIT {MODE_TABLE_FILES}
+        ),
+        chunk AS (
+            SELECT f.path,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) FILTER (WHERE m.snr_db >= {LINE_SNR_DB:g})
+                       AS f_hz,
+                   avg(m.line_power_v2) AS power_v2,
+                   avg(m.noise_v2_hz) AS floor_v2_hz,
+                   count(m.line_power_v2) AS chunks
+            FROM f
+            JOIN modes m ON m.path = f.path AND m.mode = f.mode
+            GROUP BY f.path
+        ),
+        centre AS (
+            SELECT c.path, c.f_hz, c.hw,
+                   coalesce({fine_floor("c.path", "c.f_hz", "c.hw", "c.df")}, ch.floor_v2_hz) AS floor_v2_hz
+            FROM (
+                SELECT f.path, {line_centre("f", "f.mode", "f.f0_hz")} AS f_hz, f.hw,
+                       (SELECT x.df_hz FROM spectra_fine x WHERE x.path = f.path LIMIT 1) AS df
+                FROM f
+            ) AS c
+            LEFT JOIN chunk ch USING (path)
+        ),
+        bins AS (
+            SELECT c.path, {FINE_BIN} AS k, r.df_hz, r.stretches, {FINE_PSD} AS psd
+            FROM centre c
+            JOIN spectra_fine r ON r.path = c.path AND r.stretches > 0
+                AND r.hz BETWEEN floor(c.f_hz - c.hw) - 1 AND floor(c.f_hz + c.hw) + 1
+            CROSS JOIN LATERAL unnest(r.db) WITH ORDINALITY AS u (db, i)
+            WHERE u.db IS NOT NULL
+        ),
+        peak AS (
+            SELECT DISTINCT ON (b.path) b.path, b.k
+            FROM bins b
+            JOIN centre c USING (path)
+            WHERE abs(b.k * b.df_hz - c.f_hz) <= c.hw
+            ORDER BY b.path, b.psd DESC
+        ),
+        line AS (
+            SELECT
+                p.path,
+                p.k,
+                min(b.df_hz) AS df_hz,
+                min(b.stretches) AS stretches,
+                sum(b.psd) FILTER (WHERE abs(b.k - p.k) <= 2) AS sum5,
+                max(b.psd) FILTER (WHERE b.k = p.k) AS top,
+                max(b.psd) FILTER (WHERE b.k = p.k - 1) AS below,
+                max(b.psd) FILTER (WHERE b.k = p.k + 1) AS above,
+                count(*) FILTER (WHERE abs(b.k * b.df_hz - c.f_hz) <= c.hw) AS searched,
+                count(*) FILTER (WHERE abs(b.k - p.k) > {LINE_NEAR_BINS} AND abs(b.k * b.df_hz - c.f_hz) <= c.hw)
+                    AS wing_bins,
+                count(*) FILTER (WHERE abs(b.k - p.k) > {LINE_NEAR_BINS} AND abs(b.k * b.df_hz - c.f_hz) <= c.hw
+                                 AND b.psd > {WING_FLOOR_FACTOR} * c.floor_v2_hz) AS wings
+            FROM peak p
+            JOIN bins b USING (path)
+            JOIN centre c USING (path)
+            GROUP BY p.path, p.k
+        ),
+        measured AS (
+            SELECT
+                f.path, f.t_start, f.levitation, f.conv_per_v, f.modal_mass, f.q,
+                ce.floor_v2_hz AS floor, ce.f_hz AS f_centre, c.chunks, l.stretches, l.wings, l.wing_bins,
+                coalesce(l.df_hz, low.df_hz) AS df_hz,
+                coalesce((l.k + {between_bins("l.top", "l.below", "l.above")}) * l.df_hz, c.f_hz) AS f_line,
+                coalesce(l.sum5, c.power_v2 / low.df_hz) - 5 * ce.floor_v2_hz AS excess,
+                {significance("l.top / nullif(ce.floor_v2_hz, 0)", f"least(l.stretches, {STRETCHES_COUNTED})",
+                              "l.searched")} AS z
+            FROM f
+            JOIN centre ce USING (path)
+            LEFT JOIN chunk c USING (path)
+            LEFT JOIN line l USING (path)
+            LEFT JOIN spectra_low low USING (path)
+        ),
+        power AS (
+            SELECT m.*,
+                   CASE WHEN m.f_line IS NOT NULL THEN greatest(m.excess, 0) * m.df_hz / s.share END AS v2,
+                   sqrt(({LINE_NOISE_STD ** 2:.6f} + {2 * LINE_CROSS:.6f} * e.e) / m.stretches) * m.floor * m.df_hz
+                       / s.share AS v2_error,
+                   {upper_limit("e.e", "m.stretches")} * m.floor * m.df_hz / s.share AS v2_limit
+            FROM measured m
+            CROSS JOIN LATERAL (SELECT greatest(m.excess / nullif(m.floor, 0), 0) AS e) AS e
+            CROSS JOIN LATERAL (SELECT {line_share("m.df_hz", "m.q", "m.f_line")} AS share) AS s
+        )
+        SELECT
+            {local_time("p.t_start")} AS "start",
+            p.path AS file,
+            p.levitation,
+            CASE
+                WHEN p.stretches > 1 THEN p.stretches || ' x ' || round(1 / p.df_hz) || ' s'
+                WHEN p.stretches = 1 THEN round(1 / p.df_hz) || ' s'
+                WHEN p.chunks > 0 THEN p.chunks || ' chunks of ' || round(1 / p.df_hz) || ' s'
+            END AS spectrum,
+            CASE WHEN p.z < {SIGNIFICANCE_MIN} THEN NULL ELSE p.f_line END AS "f (Hz)",
+            CASE WHEN p.z < {SIGNIFICANCE_MIN} THEN NULL ELSE sqrt(p.v2) END AS "rms (V)",
+            CASE WHEN {counted} THEN p.v2_error / nullif(2 * sqrt(p.v2), 0) END AS "± (V)",
+            sqrt(p.v2_limit) AS "{UPPER_LIMIT} (V)",
+            sqrt(p.floor) AS "floor (V/√Hz)",
+            p.z AS significance,
+            p.wings AS "N",
+            round(({by_chance})::numeric, 1) || ' ± ' || round(({N_SPREAD} * sqrt({by_chance}))::numeric, 1)
+                AS "N by chance",
+            (SELECT sum(k.n_jumps) FROM chunks k WHERE k.path = p.path) AS jumps,
+            coalesce(
+                CASE WHEN p.z < {SIGNIFICANCE_MIN} THEN '< ' || {kelvin("p.v2_limit", "p.f_centre")}
+                     WHEN {counted} THEN {kelvin("p.v2")} || ' ± ' || {kelvin("p.v2_error", digits=2)}
+                     ELSE {kelvin("p.v2")} END,
+                CASE WHEN p.conv_per_v IS NULL OR p.modal_mass IS NULL THEN '{NEEDS_CALIBRATION}' END) AS "T (K)"
+        FROM power p
+        ORDER BY p.t_start DESC
+    """)
+    link = (f"/d/{DASHBOARDS['mode'][0]}?${{__url_time_range}}&${{run:queryparam}}&${{focus:queryparam}}"
+            "&${line:queryparam}&${span:queryparam}&var-clicked=&var-file=${__value.raw}")
+    calibration = DASHBOARDS["calibration"][1].split(" - ")[-1]
+    return table(
+        "The mode in each file",
+        query,
+        w=w,
+        no_value="-",
+        description=(
+            "Per file of the chosen runs with data in the time range, newest first, at most "
+            f"{MODE_TABLE_FILES}: the line of the chosen mode in the file's fine spectrum. Click a file to "
+            "show it in the panels above; the rows next to it are the files before and after. "
+            "'spectrum': what the numbers come from: the whole stretches of the fine spectrum, or the chunks "
+            "(table modes) for a file processed before the fine spectrum existed, until it is processed "
+            "again, and for a file shorter than one stretch. "
+            "'f (Hz)': the strongest bin of the mode's window (its half width around where the chunks put "
+            "the line, as for the span of the plots above), and where between the bins the line lies (from "
+            "the bin's neighbours, as for the Hann window); from chunks, the median of those in which the "
+            "line stands out. 'rms (V)': the root of the line's mean square P: the PSD of its 5 bins times "
+            "the bin width, with the floor's part of those bins taken off, over the share of the line in "
+            f"them. That share is that of a Lorentzian of the mode's Q (column q, dashboard {calibration}); "
+            "without a Q the 5 bins are taken to hold the whole line, which is right for a line much "
+            "narrower than a bin: a ring-down of the amplitude longer than a stretch (96 % for one as long, "
+            "84 % for a quarter). '± (V)': its standard deviation from the detection noise in the 5 bins, "
+            f"with which a steady line beats. '{UPPER_LIMIT} (V)', for every file: the rms of a line that "
+            "would read more than this file's 5 bins in 95 % of the files. "
+            f"'floor (V/√Hz)': {FLOOR_WORDS}. 'significance': how unlikely noise alone is to put the strongest "
+            "bin of the window so far above the floor, as the standard deviations a normal distribution "
+            "goes up with the same chance (a bin of noise alone is the mean of as many exponential draws as "
+            "there are stretches). Every bin of the window is a chance, counted as independent: in the "
+            "default window, ±0.5 Hz in bins of 1/600 Hz, a line must stand about 2 dB higher than in one "
+            f"of 5 bins. Noise alone reaches {SIGNIFICANCE_MIN} in {NOISE_PASSES}. Below "
+            f"{SIGNIFICANCE_MIN} (grey) no line stands out: 'f', 'rms' and '±' are '-', and 'T' is its "
+            f"{UPPER_LIMIT} ('<'). From chunks there is no significance, error or limit, and '-' where the "
+            f"chunks see no line. 'N': the bins of the window, more than {LINE_NEAR_BINS} bins from the line, "
+            f"that stand {WING_FLOOR_FACTOR} times above the floor (the wings of a mode driven by force "
+            "noise); 'N by chance': how many of them noise alone gives on average, ± how much that scatters "
+            f"(about {N_SPREAD:g} times its root: neighbouring bins share their fluctuations; "
+            f"{N_BY_CHANCE_WORDS}). 'jumps': the jumps of the readout in the file (chunks.n_jumps; orange "
+            "from one): a jump spreads over the whole spectrum of the file and lifts its floor and wings. "
+            "'T (K)': the energy in the line as a temperature, M (2πf)^2 (m/V)^2 P / k_B, with its error "
+            f"as for 'rms'; it needs m/V and the mass (dashboard {calibration}). The energy of a mode "
+            "changes over its ring-down time, so beyond that error one file scatters by about 100 % for a "
+            "ring-down longer than the file. The force-noise temperature from the wings, and the errors "
+            "that go with it, wait for a trial on real files. Times in Central European time."
+        ),
+        overrides=[
+            override("start", {"custom.width": 250}),
+            override("file", {
+                "mappings": [{"type": "regex", "options": {
+                    "pattern": r"/^.*\/([^/]*)$/", "result": {"text": "$1", "index": 0}}}],
+                "links": [{"title": f"Show this file on {MODE_SHORT}", "url": link, "targetBlank": False}]}),
+            override("levitation", {"custom.width": 100}),
+            override("spectrum", {"custom.width": 150}),
+            override("f (Hz)", {"decimals": 5, "custom.width": 100}),
+            override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 100}),
+            override("± (V)", {"unit": "sci", "decimals": 1, "custom.width": 80}),
+            override(f"{UPPER_LIMIT} (V)", {"unit": "sci", "decimals": 2, "custom.width": 160}),
+            override("floor (V/√Hz)", {"unit": "sci", "decimals": 2, "custom.width": 100}),
+            override("significance", {
+                "decimals": 1, "custom.width": 105, "color": {"mode": "thresholds"},
+                "thresholds": thresholds((VERDICT_COLORS["unknown"], None), (NEUTRAL, SIGNIFICANCE_MIN)),
+                "custom.cellOptions": {"type": "color-text"}}),
+            override("N", {"decimals": 0, "custom.width": 60}),
+            override("N by chance", {"custom.width": 110}),
+            override("jumps", {
+                "decimals": 0, "custom.width": 70, "color": {"mode": "thresholds"},
+                "thresholds": thresholds((NEUTRAL, None), (VERDICT_COLORS["warn"], 1)),
+                "custom.cellOptions": {"type": "color-text"}}),
+            override("T (K)", {"custom.width": 170}),
+        ],
+    )
+
+
+def mode() -> Dashboard:
+    # Refreshed as the walls are, whose points lead here.
+    d = Dashboard("mode", time_from="now-24h", refresh="1m",
+                  variables=[var_run(), var_focus(), var_span(), var_file(), var_clicked(), var_line()])
+    annotate_gaps(d)
+    d.row(11, mode_spectrum(w=15), force_noise(w=9))
+    d.row(10, mode_spectrogram(w=GRID_COLUMNS))
+    d.row(10, mode_files(w=GRID_COLUMNS))
     return d
 
 
@@ -4710,7 +5620,7 @@ def alert_rules() -> dict:
 def outputs() -> dict[Path, bytes]:
     """Every generated file: path -> exact bytes."""
     documents = {DASHBOARD_DIR / f"{d.key}.json": d.json()
-                 for d in (overview(), signal(), timeline(), storage(), modes(), precalibration(),
+                 for d in (overview(), signal(), mode(), timeline(), storage(), modes(), precalibration(),
                            calibration())}
     documents[ALERTING_DIR / "rules.json"] = alert_rules()
     documents[SETTINGS_DIR / "settings.json"] = settings().json()

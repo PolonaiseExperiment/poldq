@@ -170,6 +170,30 @@
   "links": [
     {
       "type": "link",
+      "title": "Pre-calibration (wall)",
+      "url": "/d/poldq-precalibration",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes (wall)",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
       "title": "Overview",
       "url": "/d/poldq-overview",
       "icon": "dashboard",
@@ -194,6 +218,18 @@
     },
     {
       "type": "link",
+      "title": "Mode",
+      "url": "/d/poldq-mode",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Mode",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
       "title": "Timeline",
       "url": "/d/poldq-timeline",
       "icon": "dashboard",
@@ -210,30 +246,6 @@
       "url": "/d/poldq-storage",
       "icon": "dashboard",
       "tooltip": "POLONAISE DQ - Storage",
-      "tags": [],
-      "asDropdown": false,
-      "targetBlank": false,
-      "includeVars": true,
-      "keepTime": true
-    },
-    {
-      "type": "link",
-      "title": "Modes",
-      "url": "/d/poldq-modes",
-      "icon": "dashboard",
-      "tooltip": "POLONAISE DQ - Modes",
-      "tags": [],
-      "asDropdown": false,
-      "targetBlank": false,
-      "includeVars": true,
-      "keepTime": true
-    },
-    {
-      "type": "link",
-      "title": "Pre-calibration",
-      "url": "/d/poldq-precalibration",
-      "icon": "dashboard",
-      "tooltip": "POLONAISE DQ - Pre-calibration",
       "tags": [],
       "asDropdown": false,
       "targetBlank": false,
@@ -643,7 +655,7 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "The mode settings and the levitations are changed on page\n[Settings](/d/poldq-settings?orgId=2), with 'Edit mode settings' and\n'Begin a levitation'. Grafana opens it after a login with an account\nthat its admin has made a member of organisation Settings,\nand without a login from a network this machine trusts (a VPN, for\nexample). Everyone else sees the tables of this page, which hold the\nsame rows.\n\nPer mode, with P the line power (V^2), f its measured frequency, D the\npower the force feeds into it per second (V^2/s), c = conv_per_v,\nM = modal_mass, k_B the Boltzmann constant:\n\n- temperature: T = M (2 pi f)^2 c^2 P / k_B\n- force noise: S_F = 4 M (M (2 pi f)^2 c^2) D\n- temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)\n- quality factor: Q = pi f tau, tau the ring-down time of the amplitude\n\nconv_per_v is the motion per **recorded** volt: it holds for the gain of\nthe readout at which it was found. Nothing records the gain yet, so enter\na change of gain as a new levitation, from the time of the change; give\nit the conv_per_v of the new gain, and check the f0 that the worker then\nfills in."
+        "content": "The mode settings and the levitations are changed on page\n[Settings](/d/poldq-settings?orgId=2), with 'Edit mode settings' and\n'Begin a levitation'. Grafana opens it after a login with an account\nthat its admin has made a member of organisation Settings,\nand without a login from a network this machine trusts (a VPN, for\nexample) and, if it trusts itself, from this machine. Everyone else\nsees the tables of this page, which hold the same rows.\n\nPer mode, with P the line power (V^2), f its measured frequency, D the\npower the force feeds into it per second (V^2/s), c = conv_per_v,\nM = modal_mass, k_B the Boltzmann constant:\n\n- temperature: T = M (2 pi f)^2 c^2 P / k_B\n- force noise: S_F = 4 M (M (2 pi f)^2 c^2) D\n- temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)\n- quality factor: Q = pi f tau, tau the ring-down time of the amplitude\n\nconv_per_v is the motion per **recorded** volt: it holds for the gain of\nthe readout at which it was found. Nothing records the gain yet, so enter\na change of gain as a new levitation, from the time of the change; give\nit the conv_per_v of the new gain, and check the f0 that the worker then\nfills in."
       }
     }
   ]

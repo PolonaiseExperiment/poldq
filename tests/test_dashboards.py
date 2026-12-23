@@ -25,6 +25,7 @@ With POLDQ_TEST_DSN set, the queries are also executed against that database.
 from __future__ import annotations
 
 import ast as python_ast
+import decimal
 import hashlib
 import importlib.util
 import json
@@ -58,7 +59,7 @@ DASHBOARD_DIR = PROJECT / "grafana" / "dashboards"
 RULES_FILE = PROJECT / "grafana" / "alerting" / "rules.json"
 # The page of the forms, in Grafana's organisation Settings.
 SETTINGS_FILE = PROJECT / "grafana" / "settings" / "settings.json"
-DASHBOARD_NAMES = ["overview", "signal", "timeline", "storage", "modes", "precalibration", "calibration"]
+DASHBOARD_NAMES = ["overview", "signal", "mode", "timeline", "storage", "modes", "precalibration", "calibration"]
 # The wall displays: modes, and precalibration for a run without calibration.
 WALLS = ["modes", "precalibration"]
 CORE_PANELS = {"stat", "timeseries", "table", "state-timeline", "heatmap", "xychart", "barchart"}
@@ -85,14 +86,17 @@ NOT_RUN_FILTERED = {("overview", "Worker"), ("overview", "Worker status"),
                     ("overview", "Newest data"), ("calibration", "Mode settings"), ("calibration", "Levitations"),
                     *((wall, title) for wall in WALLS for title in ("Worker", "Newest data"))}
 # Template variables: name -> multi-value.
-VARIABLES_WANTED = {"run": True, "mode": True, "file": False}
+VARIABLES_WANTED = {"run": True, "mode": True, "file": False, "focus": False, "span": False}
 # The boxes of the frequency window (text-box variables) and the dashboards
 # that have them.
 WINDOW_BOXES = ["fmin", "fmax"]
 WINDOWED = {"signal", "precalibration"}
-# The hidden text-box variable of dashboard signal, which the URL alone
-# sets: the time of the point a link came from (build.FILE_LINK).
+# The hidden text-box variables, which the URL alone sets: the time of the
+# point a link came from (build.FILE_LINK), and on dashboard mode the name
+# of its series (build.MODE_LINK).
 CLICKED = "clicked"
+LINE = "line"
+HIDDEN = {"signal": [CLICKED], "mode": [CLICKED, LINE]}
 # Grafana reads at most this many rows from one SQL query (row_limit in the
 # [dataproxy] section of its configuration; 1,000,000 unless someone changed it).
 GRAFANA_ROW_LIMIT = 1_000_000
@@ -354,7 +358,7 @@ def test_variables():
         boxes = [v["name"] for v in variables.values() if v["type"] == "textbox" and v["hide"] == 0]
         hidden = [v["name"] for v in variables.values() if v["type"] == "textbox" and v["hide"] != 0]
         assert boxes == (WINDOW_BOXES if name in WINDOWED else []), name
-        assert hidden == ([CLICKED] if name == "signal" else []), name
+        assert hidden == HIDDEN.get(name, []), name
         for var_name, variable in variables.items():
             if var_name in boxes + hidden:
                 continue
@@ -369,11 +373,21 @@ def test_variables():
     assert used == set(multi)
 
 
-def test_dashboards_link_to_each_other():
+def test_dashboards_link_to_each_other_the_walls_first():
+    """The links to the wall displays come first and say so: the way back to
+    the wall after a click on it. The page of the forms links to all."""
     uids = {dash["uid"] for dash in DASHBOARDS.values()}
-    for name, dash in DASHBOARDS.items():
-        linked = {link["url"].removeprefix("/d/") for link in dash["links"]}
-        assert linked == uids - {dash["uid"]}, name
+    walls = [build.DASHBOARDS[key] for key in build.WALL_DISPLAYS]
+    for name, dash in [*DASHBOARDS.items(), ("settings", SETTINGS)]:
+        links = [(link["url"].removeprefix("/d/").split("?")[0], link["title"]) for link in dash["links"]]
+        assert {uid for uid, _title in links} == uids - {dash["uid"]}, name
+        back = [(uid, title.split(" - ")[-1] + " (wall)") for uid, title in walls if uid != dash["uid"]]
+        assert links[:len(back)] == back, name
+        assert not any("(wall)" in title for _uid, title in links[len(back):]), name
+
+
+def test_page_mode_refreshes_as_the_walls_do_whose_points_lead_there():
+    assert {DASHBOARDS[name]["refresh"] for name in [*build.WALL_DISPLAYS, "mode"]} == {"1m"}
 
 
 # Grafana's own quick ranges of the time picker (from, to, display), in its
@@ -1050,7 +1064,7 @@ def as_grafana_sends_it(raw: str, time_from: str, time_to: str, **variables: lis
     def quoted(value: str) -> str:
         return "'" + value.replace("'", "''").replace('"', '\\"') + "'"
 
-    variables = {box: [""] for box in [*WINDOW_BOXES, CLICKED]} | variables
+    variables = {box: [""] for box in [*WINDOW_BOXES, CLICKED, LINE]} | variables
     sql = re.sub(r"\$\{(\w+):sqlstring\}", lambda m: ",".join(map(quoted, variables[m.group(1)])), raw)
     sql = re.sub(r"\$__timeFilter\(([^)]*)\)", rf"\1 BETWEEN '{time_from}' AND '{time_to}'", sql)
     sql = re.sub(r"\$__timeGroup\(([\w.]+), '(\w+)'(?:, [\w.-]+)?\)", time_group, sql)
@@ -1191,10 +1205,12 @@ def test_variable_query_returns_a_row_from_an_empty_database(dashboard, variable
     throws 'at least one field expected for variable'
     (packages/grafana-sql/src/SQLVariableUtils.ts, 13.0.13 and 13.3.1). That
     would be every variable on a new database, and `file` whenever the time
-    range holds no file. So each query adds a placeholder row.
+    range holds no file. So each query adds a placeholder row. The spans of
+    dashboard mode are a fixed list, read from no table.
     """
     values = {name: ["x"] for _d, name, _m, _s in VARIABLES}
-    assert len(rows(stand_in(), as_grafana_sends_it(raw, *DAY, **values))) == 1
+    fixed = {("mode", "span"): len(build.span_choices())}
+    assert len(rows(stand_in(), as_grafana_sends_it(raw, *DAY, **values))) == fixed.get((dashboard, variable), 1)
 
 
 def test_an_empty_multi_value_variable_does_not_break_the_panels():
@@ -1850,7 +1866,7 @@ def test_the_wall_fits_its_screen(wall, plots, fifth):
     assert all(sum(widths) == 24 for widths in rows_.values())
     strip = sorted((p for p in panels if p["gridPos"]["y"] == 0), key=lambda p: p["gridPos"]["x"])
     assert [(p["title"], p["gridPos"]["w"]) for p in strip] == [
-        ("Runs shown", 3), ("SQUID readout (inferred)", 5), ("Newest data", 2), ("Worker", 4), (fifth, 3),
+        ("Runs shown", 3), ("SQUID readout (inferred)", 4), ("Newest data", 3), ("Worker", 4), (fifth, 3),
         ("Mode lines", 3), ("Alerts", 4)]
     # The plots it is for keep their titles (the VM test reads them on the screen).
     assert plots <= {panel["title"] for panel in panels}
@@ -2587,8 +2603,8 @@ def test_the_forms_are_only_on_their_page_in_organisation_settings():
     assert build.DATASOURCE["uid"] not in json.dumps(SETTINGS)
     assert SETTINGS["templating"]["list"] == [] and SETTINGS["refresh"] == ""
     assert [panel["type"] for panel in SETTINGS["panels"]] == ["table", build.FORM_PANEL, build.FORM_PANEL]
-    assert [link["url"] for link in SETTINGS["links"]] == [
-        f"/d/{uid}?orgId={build.MAIN_ORG_ID}" for uid, _title in build.DASHBOARDS.values()]
+    assert sorted(link["url"] for link in SETTINGS["links"]) == sorted(
+        f"/d/{uid}?orgId={build.MAIN_ORG_ID}" for uid, _title in build.DASHBOARDS.values())
     assert not any(link["includeVars"] or link["keepTime"] for link in SETTINGS["links"])
     assert {build.MAIN_ORG_ID, build.SETTINGS_ORG_ID} == {1, 2}
     assert RULES["groups"][0]["orgId"] == build.MAIN_ORG_ID
@@ -3163,8 +3179,8 @@ def test_the_mode_lines_tile_says_when_the_lines_have_moved(pg):
 def test_gaps_between_files_are_marked_on_the_time_axes(pg):
     """A grey region from the end of a file to the start of the next of its
     run, where that gap is longer than GAP_TOLERANCE_S (view file_timeline),
-    for the chosen runs, when the region reaches into the time range; on
-    every dashboard with a time axis."""
+    for the chosen runs, when the region reaches into the time range, the
+    newest GAP_MARKS; on every dashboard with a time axis."""
     def file(path: str, start: datetime, seconds: float) -> datetime:
         pg.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, worker_version)"
                    " VALUES (%s, %s, %s, 1, now(), %s, %s, 5000.0, 'test')",
@@ -3184,9 +3200,10 @@ def test_gaps_between_files_are_marked_on_the_time_axes(pg):
     (gaps,) = [a for a in DASHBOARDS["modes"]["annotations"]["list"] if a["name"] == "Gaps"]
     got = pg.execute(as_grafana_sends_it(gaps["target"]["rawSql"], *DAY, run=["R"])).fetchall()
     assert got == [
-        (NOW - timedelta(hours=25, minutes=50), NOW - timedelta(hours=23), "no data for 2.8 h"),
+        (d_end, d_end + timedelta(minutes=30), "no data for 30 min"),
         (c_end, c_end + timedelta(seconds=90), "no data for 90 s"),
-        (d_end, d_end + timedelta(minutes=30), "no data for 30 min")]
+        (NOW - timedelta(hours=25, minutes=50), NOW - timedelta(hours=23), "no data for 2.8 h")]
+    assert gaps["target"]["rawSql"].rstrip().endswith(f"ORDER BY 1 DESC\nLIMIT {build.GAP_MARKS}")
     assert output_columns(parsed(gaps["target"]["rawSql"]), SCHEMA) == ["time", "timeEnd", "text"]
     assert f"gap_before_s > {build.GAP_TOLERANCE_S:g}\n" in gaps["target"]["rawSql"]
     assert gaps["iconColor"] == build.VERDICT_COLORS["unknown"] and gaps["enable"] is True
@@ -3561,12 +3578,15 @@ def test_each_spectrum_of_signal_says_when_to_use_the_other():
 PER_MODE = [(name, panel) for name, panel in PANELS if shows_each_mode(panel)]
 
 
-def test_each_point_of_a_plot_of_the_modes_links_to_its_file_on_signal():
-    """A data link of the field, not one click: a click holds the tooltip,
-    which offers the link. It opens in the same tab and keeps the time range,
-    the runs and the modes; the time of the point goes to the hidden variable
-    `clicked` and to the File variable. Variables the link reads exist where
-    the panel is, those it sets exist on signal."""
+def test_each_point_of_a_plot_of_the_modes_links_to_its_mode_and_to_its_file():
+    """Data links of the field, not one click: a click holds the tooltip,
+    which offers the links. Each opens in the same tab and keeps the time
+    range and the runs; the time of the point goes to the hidden variable
+    `clicked` and to the File variable. The first opens dashboard mode with
+    the name of the point's series in the hidden variable `line` and in the
+    Mode variable `focus`, the second dashboard signal with the page's modes.
+    Variables the links read exist where the panel is, those they set exist
+    where they lead."""
     assert sorted((name, panel["title"]) for name, panel in PER_MODE) == [
         ("modes", "Force noise on each mode (aN/√Hz)"), ("modes", "Mode amplitude (rms of the line, volts)"),
         ("modes", "Mode temperature (equipartition, kelvin)"),
@@ -3574,22 +3594,32 @@ def test_each_point_of_a_plot_of_the_modes_links_to_its_file_on_signal():
         ("precalibration", "Mode frequency, deviation from median"),
         ("signal", "Detection noise beside each mode (pm/√Hz)"),
         ("signal", "Mode SNR"), ("signal", "Mode frequency, deviation from median")]
-    signal = {v["name"]: v for v in DASHBOARDS["signal"]["templating"]["list"]}
+    signal, mode = ({v["name"]: v for v in DASHBOARDS[d]["templating"]["list"]} for d in ("signal", "mode"))
     for name, panel in PANELS:
         links = panel["fieldConfig"]["defaults"].get("links", [])
         if (name, panel) not in PER_MODE:
             assert links == [], f"{name}/{panel['title']}"
             continue
-        (link,) = links
-        assert link["title"] == "Open the file of this point on Signal"
-        assert link["targetBlank"] is False and "oneClick" not in link
-        address, query = link["url"].split("?")
-        assert address == "/d/" + DASHBOARDS["signal"]["uid"]
-        assert query.split("&") == ["${__url_time_range}", "${run:queryparam}", "${mode:queryparam}",
-                                    "var-clicked=${__value.time}", "var-file=${__value.time}"]
+        to_mode, to_signal = links
+        assert [to_mode["title"], to_signal["title"]] == [
+            "Open this mode in the file of this point on Mode", "Open the file of this point on Signal"]
+        for link, target, variables in [
+                (to_mode, "mode", ["${__url_time_range}", "${run:queryparam}", "var-clicked=${__value.time}",
+                                   "var-file=${__value.time}", "var-line=${__field.name}",
+                                   "var-focus=${__field.name}"]),
+                (to_signal, "signal", ["${__url_time_range}", "${run:queryparam}", "${mode:queryparam}",
+                                       "var-clicked=${__value.time}", "var-file=${__value.time}"])]:
+            assert link["targetBlank"] is False and "oneClick" not in link
+            address, query = link["url"].split("?")
+            assert address == "/d/" + DASHBOARDS[target]["uid"] and query.split("&") == variables
         here = {v["name"] for v in DASHBOARDS[name]["templating"]["list"]}
         assert {"run", "mode"} <= here & set(signal) and {CLICKED, "file"} <= set(signal)
-    assert (signal[CLICKED]["type"], signal[CLICKED]["hide"]) == ("textbox", 2)  # no box: set by the URL alone
+        assert "run" in here & set(mode) and {CLICKED, "file", LINE, "focus"} <= set(mode)
+    for page, hidden in [(signal, [CLICKED]), (mode, [CLICKED, LINE])]:
+        for name in hidden:
+            assert (page[name]["type"], page[name]["hide"]) == ("textbox", 2)  # no box: set by the URL alone
+    # Dashboard mode has no variable `mode`: its links back would give one mode to the walls.
+    assert "mode" not in mode
 
 
 # The File variable as it was before the link came.
@@ -3750,6 +3780,666 @@ def test_the_spectra_of_signal_show_the_file_of_the_clicked_time(pg):
                     assert shown(query, runs, ms(clicked)) == wanted, (clicked, panel["title"], i)
                     assert wanted or i > 0 or not chosen  # the markers: no modes here
                     assert shown(query, runs, "R/b.tdms", ms(clicked)) == shown(query, runs, "R/b.tdms")
+
+
+# --- dashboard mode: one mode at full resolution ----------------------------------------
+# Three files of run R in levitation L1, ten minutes each: A, the newest,
+# and B with fine spectra of one stretch (bins 1/64 Hz apart), C stored
+# before the fine spectrum, with its Welch spectrum only. The chunks of each
+# put mode1 at 41 Hz (its f0 is 41.02 Hz, its window +-0.5 Hz), with a floor
+# of FLOOR. A has a line on bin 41 Hz and a stronger right neighbour, wings
+# 10 times FLOOR on bins 9 to 12 away and FLOOR elsewhere; B its line one
+# bin higher and 10 times FLOOR elsewhere. So the ring of the floor of the
+# fine spectrum, 1 to 3 Hz from the line, is flat. All values are invented.
+
+FINE_DF = 1 / 64
+FLOOR = 1e-6
+MODE_FILES = {"R/A.tdms": ago(hours=2), "R/B.tdms": ago(hours=5), "R/C.tdms": ago(hours=8)}
+LINE_BIN = 41 * 64
+
+
+def fine_db(path: str, k: int) -> int:
+    """The stored value (1000 log10 PSD) of bin k of A or B."""
+    if path == "R/B.tdms":
+        return -3000 if k == LINE_BIN + 1 else -5000
+    j = k - LINE_BIN
+    return {0: -2000, -1: -3000, 1: -2500}.get(j, -5000 if 9 <= abs(j) <= 12 else -6000)
+
+
+def fine_floor(level: float, stretches: int = 1) -> float:
+    """The floor of a fine spectrum whose ring is flat at `level`: that over
+    the median of the mean of `stretches` exponential draws of mean 1."""
+    from scipy import stats
+    return level / (stats.gamma.median(stretches) / stretches)
+
+
+def significance_of(x: float, stretches: int, searched: int) -> float:
+    """The significance of a strongest bin x times the floor: the chance
+    that noise alone puts one of the bins searched that high, as standard
+    deviations of a normal distribution; 0 from a chance of a half."""
+    from scipy import special
+    terms = [j * math.log(stretches * x) - math.lgamma(j + 1) for j in range(stretches)]
+    top = max(terms)
+    chance = top - stretches * x + math.log(sum(math.exp(t - top) for t in terms))
+    ln_p = min(0.0, math.log(searched) + chance)
+    return -float(special.ndtri_exp(ln_p)) if ln_p < math.log(0.5) else 0.0
+
+
+def upper_limit_of(excess: float, stretches: int) -> float:
+    """The upper limit on a line's part of its 5 bins, in floors: the U for
+    which a line of U reads its excess over 5 floors, `excess`, or less in 5 %
+    of the files, U = excess + z sigma(U), the noise of the 5 bins growing
+    with the line."""
+    excess, a = max(excess, 0.0), build.UPPER_LIMIT_Z ** 2 / stretches
+    c, s0 = build.LINE_CROSS, build.LINE_NOISE_STD
+    return excess + c * a + math.sqrt(a * (s0 ** 2 + 2 * c * excess + c * c * a))
+
+
+# The window of mode1 in the files below, in bins of FINE_DF: 41 Hz +- 0.5 Hz.
+WINDOW_BINS = 65
+
+
+def add_mode_file(conn, path: str, started: str, *, clear: bool = True, db=None, stretches: int = 1) -> None:
+    """A file of levitation L1 with ten chunks of mode1, nine of them at
+    41 Hz with the line standing out if `clear`, and with db(k) at bin k of
+    a fine spectrum from 30 to 50 Hz if `db` is given."""
+    conn.execute("INSERT INTO files (path, run, name, size_bytes, mtime, t_start, t_end, fs_hz, levitation,"
+                 " worker_version) VALUES (%s, 'R', %s, 1, now(), %s, %s::timestamptz + interval '10 minutes',"
+                 " 1000.0, 'L1', 'test')", (path, path.split("/")[1], started, started))
+    conn.cursor().executemany(
+        "INSERT INTO modes (path, t, mode, freq_hz, snr_db, line_power_v2, noise_v2_hz)"
+        " VALUES (%s, %s::timestamptz + %s * interval '1 minute', 'mode1', %s, %s, %s, %s)",
+        [(path, started, i, 41.0 if i < 9 else 45.0, 20.0 if clear and i < 9 else 5.0, 0.01, FLOOR)
+         for i in range(10)])
+    conn.execute("INSERT INTO spectra_low (path, df_hz, psd) VALUES (%s, 0.1, %s)", (path, [1.0] * 3))
+    if db:
+        conn.cursor().executemany(
+            "INSERT INTO spectra_fine (path, hz, f_hz, df_hz, stretches, db) VALUES (%s, %s, %s, %s, %s, %s)",
+            [(path, hz, float(hz), FINE_DF, stretches, [db(hz * 64 + i) for i in range(64)]) for hz in range(30, 50)])
+
+
+def add_mode_files(conn, *, calibrated: bool = False) -> None:
+    conn.execute("INSERT INTO levitations (name, since) VALUES ('L1', %s)", (ago(days=3),))
+    conn.execute("INSERT INTO mode_settings (levitation, name, f0_hz, half_width_hz, conv_per_v, modal_mass)"
+                 " VALUES ('L1', 'mode1', 41.02, 0.5, %s, %s), ('L1', 'mode2', 41.5, 0.5, NULL, NULL),"
+                 " ('L1', 'mode3', NULL, 0.5, NULL, NULL)", (1e-6, 1e-3) if calibrated else (None, None))
+    for path, started in MODE_FILES.items():
+        add_mode_file(conn, path, started,
+                      db=None if path == "R/C.tdms" else lambda k, path=path: fine_db(path, k))
+    conn.execute("INSERT INTO spectra (path, freq_hz, psd) VALUES ('R/C.tdms', %s, %s)",
+                 ([39.0, 40.0, 40.5, 41.0, 41.5, 42.0, 43.0, 44.0], [8.0, 1.0, 2.0, 30.0, 4.0, 5.0, 6.0, 7.0]))
+
+
+def mode_panel(conn, title: str, ref: int = 0, *, interval_ms: int = 3600 * 1000, **variables) -> list[dict]:
+    """The rows of a query of dashboard mode over the last 24 hours, as {column: value}."""
+    variables = {"run": ["R"], "focus": ["mode1"], "span": ["1Hz"], "file": ["R/A.tdms"]} | variables
+    raw = find_panel("mode", title)["targets"][ref]["rawSql"].replace("$__interval_ms", str(interval_ms))
+    cursor = conn.execute(as_grafana_sends_it(raw, *DAY, **variables))
+    return [dict(zip([c.name for c in cursor.description], row)) for row in cursor.fetchall()]
+
+
+def mode_options(conn, line: str) -> list[tuple]:
+    return conn.execute(as_grafana_sends_it(variable_sql("mode", "focus"), *DAY, line=[line])).fetchall()
+
+
+SPECTRUM = "Spectrum around the mode in this file"
+FORCE_NOISE = "Force noise: spectrum x offset^2"
+RING = build.FLOOR_RING_WORDS
+LIMIT = f"{build.UPPER_LIMIT} (V)"
+
+
+def test_the_mode_variable_offers_the_mode_of_a_click_first_under_the_name_of_its_series(pg):
+    """The link gives the Mode variable the name of the clicked series, the
+    mode's name on Signal, its frequency and name on the walls; the mode is
+    offered under that name, so the variable keeps it. Anything else, an
+    unknown mode or nothing, leaves the modes as they are."""
+    assert mode_options(pg, "") == [("(no modes)", "(no modes)")]
+    add_mode_files(pg)
+    plain = [("mode1", "mode1"), ("mode2", "mode2"), ("mode3", "mode3")]
+    assert mode_options(pg, "") == plain
+    for line in ("mode2", "  41.50 Hz (mode2)", "f0 not known (mode2)"):
+        assert mode_options(pg, line) == [("mode2", line), ("mode1", "mode1"), ("mode3", "mode3")]
+    for line in ("mode9", "  41.50 Hz (mode9)", "(mode2) x", "mode2'", "(mode2') "):
+        assert mode_options(pg, line) == plain
+    # Each panel reads the mode out of the name of its series.
+    for name in ("mode1", " 41.02 Hz (mode1)"):
+        assert mode_panel(pg, SPECTRUM, focus=[name]) == mode_panel(pg, SPECTRUM)
+
+
+def test_the_spectrum_around_the_mode_shows_each_bin_of_the_span_around_the_line(pg):
+    """Around where the chunks put the line, not f0: each fine bin, the
+    median of the files of the time range per bin, the floor and five times
+    the floor, and the bins of the ring of the floor; a dashed line at the
+    f0 of each numbered mode in the span. A file without a fine spectrum
+    shows its Welch points that reach into the span, and the median of
+    those. A file shorter than one stretch is left out of the median."""
+    add_mode_files(pg)
+    rows = mode_panel(pg, SPECTRUM)
+    assert [r["freq_hz"] for r in rows] == pytest.approx([40 + k * FINE_DF for k in range(129)])
+    psd = {path: [10 ** (fine_db(path, 40 * 64 + k) / 1000) for k in range(129)] for path in ("R/A.tdms", "R/B.tdms")}
+    assert [r["this file"] for r in rows] == pytest.approx([math.sqrt(p) for p in psd["R/A.tdms"]])
+    assert [r["median of the time range"] for r in rows] == pytest.approx(
+        [math.sqrt((a + b) / 2) for a, b in zip(psd["R/A.tdms"], psd["R/B.tdms"])])
+    floor = fine_floor(FLOOR)
+    assert [(r["floor"], r["5 x floor"]) for r in rows] == [
+        (pytest.approx(math.sqrt(floor)), pytest.approx(math.sqrt(5 * floor)))] * 129
+    # The ring, 1 Hz to 1 Hz + 170 bins from the line on each side, reaches into this span at its ends.
+    assert [(r[RING], r[RING + " above"]) for r in rows] == [(pytest.approx(math.sqrt(floor)), None)] + [
+        (None, None)] * 127 + [(None, pytest.approx(math.sqrt(floor)))]
+    wide = mode_panel(pg, SPECTRUM, span=["10%"])
+    for column, side in [(RING, -1), (RING + " above", 1)]:
+        assert [round((r["freq_hz"] - 41) * 64) for r in wide if r[column] is not None] == [
+            side * j for j in sorted(range(64, 64 + build.FLOOR_RING_MIN_BINS + 1), key=lambda j: side * j)]
+    # The other spans.
+    assert len(mode_panel(pg, SPECTRUM, span=["0.1Hz"])) == 2 * 6 + 1  # 0.1 Hz holds 6.4 bins
+    assert [r["freq_hz"] for r in wide][::64] == pytest.approx(
+        [math.ceil(36.9 * 64) * FINE_DF + i for i in range(9)])  # 41 Hz +- 4.1 Hz
+    markers = mode_panel(pg, SPECTRUM, 1)
+    assert [(m["freq_hz"], m["f0 of mode 1"], m["f0 of mode 2"]) for m in markers] == [
+        (41.02, pytest.approx(1e-3), None), (41.02, pytest.approx(0.1), None),
+        (41.5, None, pytest.approx(1e-3)), (41.5, None, pytest.approx(0.1))]
+    # C: the points of 39 to 43 Hz, from the nearest one below 40 Hz to the nearest above 42 Hz.
+    welch = mode_panel(pg, SPECTRUM, file=["R/C.tdms"])
+    assert [(r["freq_hz"], r["this file"], r["median of the time range"]) for r in welch] == [
+        (f, pytest.approx(math.sqrt(p)), pytest.approx(math.sqrt(p)))
+        for f, p in [(39.0, 8.0), (40.0, 1.0), (40.5, 2.0), (41.0, 30.0), (41.5, 4.0), (42.0, 5.0), (43.0, 6.0)]]
+    # Its floor is that of its chunks, whose ring is elsewhere.
+    assert [(r["floor"], r[RING], r[RING + " above"]) for r in welch] == [(pytest.approx(math.sqrt(FLOOR)), None, None)] * 7
+    # A mode without a frequency and without a line has nothing to show.
+    assert mode_panel(pg, SPECTRUM, focus=["mode3"]) == [] and mode_panel(pg, SPECTRUM, 1, focus=["mode3"]) == []
+    pg.execute("UPDATE spectra_fine SET stretches = 0 WHERE path = 'R/B.tdms'")
+    assert [r["median of the time range"] for r in mode_panel(pg, SPECTRUM)] == pytest.approx(
+        [math.sqrt(a) for a in psd["R/A.tdms"]])
+
+
+def test_the_force_noise_panel_multiplies_by_the_offset_from_each_files_own_line(pg):
+    """PSD x offset^2, the offset from the line of each file: its strongest
+    bin in the mode's window, and where between the bins it lies; for the
+    file, and for the mean of the files with a whole stretch, at their mean
+    offset. The bins next to the line are drawn again in grey."""
+    add_mode_files(pg)
+    r = math.sqrt(10 ** -2.5 / 1e-2)
+    between = (2 * r - 1) / (r + 1)                      # A; B has no neighbour above half its line
+    rows = mode_panel(pg, FORCE_NOISE)
+    offsets = [j for j in range(-64, 65) if j]
+    assert [r["offset_hz"] for r in rows] == pytest.approx([(j - between) * FINE_DF for j in offsets])
+    own = [10 ** (fine_db("R/A.tdms", LINE_BIN + j) / 1000) * ((j - between) * FINE_DF) ** 2 for j in offsets]
+    other = [10 ** (fine_db("R/B.tdms", LINE_BIN + 1 + j) / 1000) * (j * FINE_DF) ** 2 for j in offsets]
+    for j, row, a in zip(offsets, rows, own):
+        assert row["this file"] == pytest.approx(a)
+        assert row["next to the line"] == (pytest.approx(a) if abs(j) <= build.LINE_NEAR_BINS else None)
+        assert row["floor x offset^2"] == pytest.approx(fine_floor(FLOOR) * row["offset_hz"] ** 2)
+    mean = mode_panel(pg, FORCE_NOISE, 1)
+    assert [m["offset_hz"] for m in mean] == pytest.approx([(j - between / 2) * FINE_DF for j in offsets])
+    assert [m["mean of the time range"] for m in mean] == pytest.approx([(a + b) / 2 for a, b in zip(own, other)])
+    assert mode_panel(pg, FORCE_NOISE, file=["R/C.tdms"]) == []
+    # A file shorter than one stretch is left out of the mean.
+    pg.execute("UPDATE spectra_fine SET stretches = 0 WHERE path = 'R/B.tdms'")
+    assert [m["mean of the time range"] for m in mode_panel(pg, FORCE_NOISE, 1)] == pytest.approx(own)
+def test_the_spectrogram_around_the_mode_has_a_column_per_bucket_and_a_row_per_bin(pg):
+    """Every bucket of the time range and every row of the span, NULL where
+    no file has data; a bucket shows the newest file in it, a file without
+    a fine spectrum its Welch points, each up to the next."""
+    add_mode_files(pg)
+    rows = mode_panel(pg, "Spectrogram around the mode")
+    assert [r["time"] for r in rows] == sorted(r["time"] for r in rows)
+    by_end = {}
+    for r in sorted(rows, key=lambda r: (r["time"], float(r["metric"]))):
+        by_end.setdefault(r["time"], []).append((r["metric"], r["psd_db"]))
+    assert len(by_end) == 24 and len(rows) == 24 * 128
+    # The lower edge of each row, rounded as PostgreSQL rounds a numeric.
+    edges = [str(decimal.Decimal(40 + g * FINE_DF).quantize(decimal.Decimal("0.0001"), decimal.ROUND_HALF_UP))
+             for g in range(128)]
+    for cells in by_end.values():
+        assert [metric for metric, _db in cells] == edges
+    by_end = {end: [db for _metric, db in cells] for end, cells in by_end.items()}
+    hours_ago = {path: (NOW - datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc))
+                 for path, t in MODE_FILES.items()}
+    for end, values in by_end.items():
+        holds = [path for path, before in hours_ago.items() if NOW - before < end <= NOW - before + timedelta(hours=1)]
+        if not holds:
+            assert values == [None] * 128
+        elif holds == ["R/C.tdms"]:
+            assert values == pytest.approx([10 * math.log10(p) for p in [1.0] * 32 + [2.0] * 32 + [30.0] * 32
+                                            + [4.0] * 32])
+        else:
+            assert values == pytest.approx([fine_db(holds[0], 40 * 64 + g) / 100 for g in range(128)])
+    # A span wider than the rows: each row the strongest bin of its group, here
+    # of two bins, so the line of A hides its right neighbour (-25 dB). The
+    # Welch points of C are above 0 dB.
+    wide = mode_panel(pg, "Spectrogram around the mode", span=["10%"])
+    assert len({r["metric"] for r in wide}) <= build.MODE_SPECTROGRAM_ROWS
+    fine = {r["psd_db"] for r in wide if r["psd_db"] is not None and r["psd_db"] < 0}
+    assert max(fine) == -20.0 and -25.0 not in fine
+
+
+def table_rows(conn, **variables) -> dict[str, dict]:
+    return {r["file"]: r for r in mode_panel(conn, "The mode in each file", **variables)}
+
+
+def test_the_table_of_the_mode_measures_the_line_in_each_file(pg):
+    """The line from its strongest bin in the window and the two beside it,
+    its power with the floor's part of its 5 bins taken off, its error and
+    upper limit, the floor from the ring of the fine spectrum, how unlikely
+    noise alone gives such a strongest bin among the bins of the window, the
+    bins of the wings above 5 times the floor, the jumps of the readout; a
+    file without a fine spectrum from its chunks. With a Q, the power is
+    over the share of a Lorentzian line in its 5 bins."""
+    add_mode_files(pg)
+    pg.cursor().executemany(
+        "INSERT INTO chunks (path, t, n_jumps) VALUES ('R/A.tdms', %s::timestamptz + %s * interval '1 minute', %s)",
+        [(MODE_FILES["R/A.tdms"], 0, 2), (MODE_FILES["R/A.tdms"], 1, 1)])
+    rows = table_rows(pg)
+    assert list(rows) == ["R/A.tdms", "R/B.tdms", "R/C.tdms"]
+    a = rows["R/A.tdms"]
+    top, below, above = 1e-2, 1e-3, 10 ** -2.5
+    r = math.sqrt(above / top)
+    floor = fine_floor(FLOOR)
+    excess = (top + below + above + 2 * FLOOR) / floor - 5          # in floors
+    rms = math.sqrt(excess * floor * FINE_DF)
+    assert a["spectrum"] == "64 s"
+    assert a["f (Hz)"] == pytest.approx((LINE_BIN + (2 * r - 1) / (r + 1)) * FINE_DF)
+    assert a["rms (V)"] == pytest.approx(rms)
+    error = math.sqrt(build.LINE_NOISE_STD ** 2 + 2 * build.LINE_CROSS * excess) * floor * FINE_DF / (2 * rms)
+    assert a["± (V)"] == pytest.approx(error, rel=1e-5)
+    assert a[LIMIT] == pytest.approx(math.sqrt(upper_limit_of(excess, 1) * floor * FINE_DF), rel=1e-5)
+    assert a["floor (V/√Hz)"] == pytest.approx(math.sqrt(floor))
+    assert a["significance"] == pytest.approx(significance_of(top / floor, 1, WINDOW_BINS), abs=1e-3)
+    chance = 48 * math.exp(-5)
+    assert (a["N"], a["N by chance"]) == (8, f"{chance:.1f} ± {build.N_SPREAD * math.sqrt(chance):.1f}")
+    assert (a["T (K)"], a["jumps"], rows["R/B.tdms"]["jumps"]) == (build.NEEDS_CALIBRATION, 3, None)
+    # B: its line one bin higher, no neighbour above half the line: on its bin.
+    assert rows["R/B.tdms"]["f (Hz)"] == pytest.approx((LINE_BIN + 1) * FINE_DF)
+    assert rows["R/B.tdms"]["floor (V/√Hz)"] == pytest.approx(math.sqrt(fine_floor(10 * FLOOR)))
+    # C: from its ten chunks of 10 s (spectra_low), 9 with the line, and their floor; no error, no limit.
+    c = rows["R/C.tdms"]
+    assert (c["spectrum"], c["f (Hz)"], c["significance"], c["N"]) == ("10 chunks of 10 s", 41.0, None, None)
+    assert (c["rms (V)"], c["± (V)"], c[LIMIT]) == (pytest.approx(math.sqrt(0.01 - 5 * 0.1 * FLOOR)), None, None)
+    assert c["floor (V/√Hz)"] == pytest.approx(math.sqrt(FLOOR))
+    # A Q of 2000 at about 41 Hz: a Lorentzian of half width 10 mHz, of which 5 bins of 1/64 Hz hold 84 %.
+    pg.execute("UPDATE mode_settings SET q = 2000 WHERE name = 'mode1'")
+    share = 2 / math.pi * math.atan(5 * 2000 * FINE_DF / a["f (Hz)"])
+    assert share == pytest.approx(0.84, abs=0.005)
+    with_q = table_rows(pg)
+    for column in ("rms (V)", "± (V)", LIMIT):
+        assert with_q["R/A.tdms"][column] == pytest.approx(a[column] / math.sqrt(share)), column
+    share_c = 2 / math.pi * math.atan(5 * 2000 * 0.1 / 41.0)
+    assert with_q["R/C.tdms"]["rms (V)"] == pytest.approx(c["rms (V)"] / math.sqrt(share_c))
+
+
+@pytest.mark.parametrize("off", [5, 10, -10])
+def test_a_line_off_where_the_chunks_put_it_is_found_and_a_line_in_the_ring_leaves_the_floor(pg, off):
+    """The whole window is searched: with the chunks of A 5 or 10 bins away
+    from its line, the line is found as before, among as many bins. A line
+    in the ring of the floor does not lift it (the median, not the mean)."""
+    add_mode_files(pg)
+    before = table_rows(pg)["R/A.tdms"]
+    pg.execute("UPDATE modes SET freq_hz = freq_hz + %s WHERE path = 'R/A.tdms'", (off * FINE_DF,))
+    pg.execute("UPDATE spectra_fine SET db[33] = -1000 WHERE path = 'R/A.tdms' AND hz = 39")  # 39.5 Hz
+    assert table_rows(pg)["R/A.tdms"] == before
+
+
+def test_with_three_stretches_the_chances_are_those_of_the_mean_of_three(pg):
+    """Each bin of noise alone is then the mean of three exponential draws:
+    the floor is the median of the ring over the median of such a mean, and
+    the significance and 'N by chance' take its tail; the noise of the 5
+    bins, and with it the error and the limit, falls as 1/sqrt(3)."""
+    add_mode_files(pg)
+    pg.execute("UPDATE spectra_fine SET stretches = 3 WHERE path = 'R/A.tdms'")
+    a = table_rows(pg)["R/A.tdms"]
+    floor = a["floor (V/√Hz)"] ** 2
+    assert floor == pytest.approx(fine_floor(FLOOR, 3), rel=5e-3)
+    assert a["spectrum"] == "3 x 64 s"
+    assert a["significance"] == pytest.approx(significance_of(1e-2 / floor, 3, WINDOW_BINS), abs=1e-3)
+    chance = 48 * sum(math.exp(-15) * 15 ** j / math.factorial(j) for j in range(3))
+    assert (a["N"], a["N by chance"]) == (8, f"{chance:.1f} ± {build.N_SPREAD * math.sqrt(chance):.1f}")
+    excess = (1e-2 + 1e-3 + 10 ** -2.5 + 2 * FLOOR) / floor - 5
+    error = math.sqrt((build.LINE_NOISE_STD ** 2 + 2 * build.LINE_CROSS * excess) / 3) * floor * FINE_DF
+    assert a["± (V)"] == pytest.approx(error / (2 * a["rms (V)"]), rel=1e-5)
+    assert a[LIMIT] == pytest.approx(math.sqrt(upper_limit_of(excess, 3) * floor * FINE_DF), rel=1e-5)
+
+
+def test_a_file_shorter_than_one_stretch_is_measured_from_its_chunks(pg):
+    """Its fine spectrum is padded, so its line spreads over more bins than
+    the 5 summed: its numbers and floor come from its chunks, while the
+    plots still show its fine spectrum."""
+    add_mode_files(pg)
+    pg.execute("UPDATE spectra_fine SET stretches = 0 WHERE path = 'R/A.tdms'")
+    a = table_rows(pg)["R/A.tdms"]
+    assert (a["spectrum"], a["f (Hz)"], a["significance"], a["N"], a[LIMIT]) == (
+        "10 chunks of 10 s", 41.0, None, None, None)
+    assert a["rms (V)"] == pytest.approx(math.sqrt(0.01 - 5 * 0.1 * FLOOR))
+    assert a["floor (V/√Hz)"] == pytest.approx(math.sqrt(FLOOR))
+    rows = mode_panel(pg, SPECTRUM)
+    assert len(rows) == 129 and rows[0]["floor"] == pytest.approx(math.sqrt(FLOOR))
+
+
+def test_a_file_whose_chunks_see_no_line_is_searched_where_an_earlier_file_saw_it(pg):
+    """D, between A and B, has no chunk in which its line stands out, and
+    its line lies 39 bins below the bin of f0, outside the window around f0.
+    Searched where the chunks of B, the newest earlier file in which they
+    see it, put it, D's line is found. With no such file within
+    LINE_CENTRE_HOURS the search is at f0, where D has no line: no f, no
+    rms, and the upper limit of no excess."""
+    add_mode_files(pg)
+    line = round(40.4 * 64)
+    assert round(41.02 / FINE_DF) - line == 39 > (WINDOW_BINS - 1) // 2
+    pg.execute("UPDATE modes SET freq_hz = %s WHERE path = 'R/B.tdms' AND snr_db > 15", (line * FINE_DF,))
+    add_mode_file(pg, "R/D.tdms", ago(hours=3), clear=False, db=lambda k: -2000 if k == line else -6000)
+    d = table_rows(pg)["R/D.tdms"]
+    assert d["f (Hz)"] == pytest.approx(line * FINE_DF) and d["significance"] > 50
+    pg.execute("UPDATE files SET t_start = t_start - interval '1 day', t_end = t_end - interval '1 day'"
+               " WHERE path IN ('R/B.tdms', 'R/C.tdms')")
+    d = table_rows(pg)["R/D.tdms"]
+    assert (d["f (Hz)"], d["rms (V)"], d["± (V)"], d["significance"]) == (None, None, None, 0)
+    assert d[LIMIT] == pytest.approx(math.sqrt(upper_limit_of(0, 1) * fine_floor(FLOOR) * FINE_DF), rel=1e-5)
+
+
+def test_a_line_that_does_not_stand_out_gives_an_upper_limit_and_a_calibration_a_temperature(pg):
+    """Below SIGNIFICANCE_MIN no frequency, no rms, and the temperature as
+    its 95 % upper limit, marked '<'; above, the temperature with its error."""
+    add_mode_files(pg, calibrated=True)
+    pg.execute("UPDATE spectra_fine SET db = array_fill(-6000::smallint, ARRAY[64]) WHERE path = 'R/A.tdms'")
+    a = table_rows(pg)["R/A.tdms"]
+    limit = upper_limit_of(0, 1) * fine_floor(FLOOR) * FINE_DF            # V^2
+    assert upper_limit_of(0, 1) == pytest.approx(12.42, abs=0.01)
+    assert (a["significance"], a["f (Hz)"], a["rms (V)"], a["± (V)"]) == (0, None, None, None)
+    assert a[LIMIT] == pytest.approx(math.sqrt(limit), rel=1e-5)
+    assert a["T (K)"].startswith("< ")
+    per_v2 = 1e-3 * 1e-12 / 1.380649e-23 * 4 * math.pi ** 2
+    assert float(a["T (K)"].removeprefix("< ")) == pytest.approx(per_v2 * 41.0 ** 2 * limit, rel=5e-3)
+    b = table_rows(pg)["R/B.tdms"]
+    floor = fine_floor(10 * FLOOR)
+    excess = (1e-3 + 4 * 1e-5) / floor - 5
+    t, error = b["T (K)"].split(" ± ")
+    assert float(t) == pytest.approx(per_v2 * b["f (Hz)"] ** 2 * excess * floor * FINE_DF, rel=5e-3)
+    assert float(error) == pytest.approx(per_v2 * b["f (Hz)"] ** 2 * floor * FINE_DF * math.sqrt(
+        build.LINE_NOISE_STD ** 2 + 2 * build.LINE_CROSS * excess), rel=5e-2)
+    # A mode without a frequency and without chunks: no numbers, and no zero.
+    assert {(r["f (Hz)"], r["rms (V)"], r["T (K)"]) for r in table_rows(pg, focus=["mode3"]).values()} == {
+        (None, None, build.NEEDS_CALIBRATION)}
+
+
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_where_the_chunks_see_no_line_there_is_no_rms_and_the_table_says_why_there_is_no_temperature(pg, calibrated):
+    """A file without a fine spectrum whose chunks see no line: no
+    frequency, no rms (the 5 bins around the strongest bin of noise are no
+    line); 'needs m/V and mass' only where the mode lacks them."""
+    add_mode_files(pg, calibrated=calibrated)
+    pg.execute("UPDATE modes SET snr_db = 5 WHERE path = 'R/C.tdms'")
+    c = table_rows(pg)["R/C.tdms"]
+    assert (c["spectrum"], c["f (Hz)"], c["rms (V)"], c["significance"]) == ("10 chunks of 10 s", None, None, None)
+    assert c["T (K)"] == (None if calibrated else build.NEEDS_CALIBRATION)
+
+
+def test_the_mode_page_says_what_is_missing_instead_of_an_empty_cell():
+    """An empty cell of the table shows '-' (why T is missing, the query
+    says). A plot without rows says why, in place of "No data"."""
+    panel = find_panel("mode", "The mode in each file")
+    assert panel["fieldConfig"]["defaults"]["noValue"] == "-"
+    assert find_panel("mode", "Force noise: spectrum x offset^2")["fieldConfig"]["defaults"]["noValue"].startswith(
+        "No fine spectrum of the chosen file")
+    for title in ["Spectrum around the mode in this file", "Spectrogram around the mode"]:
+        assert find_panel("mode", title)["fieldConfig"]["defaults"]["noValue"] == build.NO_MODE_IN_FILE
+
+
+def test_a_file_of_the_table_shows_that_file_and_keeps_the_rest():
+    """The cell shows the name of the file and links to dashboard mode with
+    its path, the time range, the runs, the mode and the span; it empties
+    `clicked`, so that File keeps the path."""
+    panel = find_panel("mode", "The mode in each file")
+    (mapping,) = override_value("mode", panel["title"], "file", "mappings")
+    pattern = mapping["options"]["pattern"]
+    assert re.sub(pattern[1:-1].replace("\\/", "/"), mapping["options"]["result"]["text"].replace("$1", r"\1"),
+                  "Run01_2026_April/TDMS_20260401_100000.tdms") == "TDMS_20260401_100000.tdms"
+    (link,) = override_value("mode", panel["title"], "file", "links")
+    address, query = link["url"].split("?")
+    assert address == "/d/poldq-mode" and link["targetBlank"] is False
+    assert query.split("&") == ["${__url_time_range}", "${run:queryparam}", "${focus:queryparam}",
+                                "${line:queryparam}", "${span:queryparam}", "var-clicked=",
+                                "var-file=${__value.raw}"]
+
+
+def test_the_noise_of_the_5_bins_of_a_line_is_line_noise_std_times_the_floor():
+    """The sum of 5 neighbouring bins of the periodogram of white noise
+    through the worker's Hann window scatters by LINE_NOISE_STD times the
+    mean of one bin."""
+    import numpy as np
+    from scipy.signal import get_window
+    from poldq import metrics
+    n = 1 << 20
+    psd = metrics.periodogram(np.random.default_rng(5).normal(size=n), 1000.0, get_window("hann", n))[8:-8]
+    sums = psd[:psd.size // 5 * 5].reshape(-1, 5).sum(axis=1)
+    assert sums.std() / psd.mean() == pytest.approx(build.LINE_NOISE_STD, rel=0.02)
+
+
+
+
+def test_the_significance_is_the_chance_of_noise_alone_in_standard_deviations(pg):
+    """build.significance() against the exact sum of the tail, on both sides
+    of where it takes the last term alone (kx = 700), for windows of 5 to
+    601 bins; nothing without x."""
+    cases = [(x, k, n) for k in (1, 2, 3, 10, 100) for x in (0.01, 0.5, 1, 2, 3, 5, 8, 10, 15, 30, 100, 1e4)
+             for n in (5, 65, 601)]
+    cases += [(699.9, 1, 5), (700.0, 1, 5), (6.99, 100, 601), (7.0, 100, 601)]
+    xs, ks, ns = zip(*cases)
+    got = pg.execute(f"SELECT t.x, t.k, t.n, {build.significance('t.x', 't.k', 't.n')} AS z"
+                     " FROM unnest(%s::float8[], %s::int[], %s::int[]) AS t (x, k, n)",
+                     (list(map(float, xs)), list(ks), list(ns))).fetchall()
+    for x, k, n, z in got:
+        assert z == pytest.approx(significance_of(x, k, n), abs=1e-3), (x, k, n)
+    assert pg.execute(f"SELECT {build.significance('NULL::float8', '1', '5')}").fetchone() == (None,)
+
+
+# --- many simulated files, measured as the table measures them -----------------------------
+# Bin by bin, the fine spectrum of white noise through the worker's Hann
+# window is X_k/2 - (X_k-1 + X_k+1)/4 for complex normal X (scaled here to a
+# mean of 1, the floor), and a steady line of mean square q floors x bin
+# width at v bins from a bin adds sqrt(2q/3) sinc(v) / (1 - v^2) there, its
+# sign alternating from bin to bin. as_the_table_measures() does what the
+# table's SQL does with such a spectrum; a test below checks it against the
+# SQL on stored files.
+
+def simulated_files(rng, files: int, stretches: int, half: int, power: float = 0.0, at: float = 0.0):
+    """Fine spectra of `files` files, the mean of `stretches` stretches, in
+    floors, bins -half .. half: white noise and, with `power`, a line at
+    `at` bins plus a random place in its bin, of a random phase."""
+    import numpy as np
+    j = np.arange(-half, half + 1)
+    v = j - at - rng.uniform(-0.5, 0.5, size=(files, 1))
+    line = np.sqrt(2 * power / 3) * (-1.0) ** j * np.sinc(v) / (1 - v * v) * np.exp(
+        2j * np.pi * rng.uniform(size=(files, 1)))
+    psd = np.zeros((files, j.size))
+    for _ in range(stretches):
+        x = rng.normal(size=(files, j.size + 2)) + 1j * rng.normal(size=(files, j.size + 2))
+        psd += np.abs(line + (x[:, 1:-1] / 2 - (x[:, :-2] + x[:, 2:]) / 4) / math.sqrt(0.75)) ** 2 / stretches
+    return psd
+
+
+def ring_reach(half_width: int) -> int:
+    """How far the ring of the floor reaches, in bins, for a window of
+    `half_width` bins a side (build.ring_far())."""
+    near, far = build.FLOOR_RING
+    return max(far * half_width, near * half_width + build.FLOOR_RING_MIN_BINS)
+
+
+def as_the_table_measures(psd, j, stretches: int, half_width: int) -> dict:
+    """Per file (row of `psd`, its bins at `j` bins from where the chunks put
+    the line): the floor, the strongest bin of the window, its PSD and those
+    of its neighbours over the floor, the excess of its 5 bins over 5 floors
+    in floors, and how many bins the window holds."""
+    import numpy as np
+    near = build.FLOOR_RING[0] * half_width
+    ring = (np.abs(j) >= near) & (np.abs(j) <= ring_reach(half_width))
+    median = math.log(2.0) if stretches == 1 else (1 - 1 / (9.0 * stretches)) ** 3
+    floor = np.median(psd[:, ring], axis=1) / median
+    window = np.abs(j) <= half_width
+    peak = np.flatnonzero(window)[0] + psd[:, window].argmax(axis=1)
+    rows = np.arange(len(psd))
+    over = {d: psd[rows, peak + d] / floor for d in range(-2, 3)}
+    return {"floor": floor, "peak": j[peak], "x": over[0], "below": over[-1], "above": over[1],
+            "excess": sum(over.values()) - 5, "searched": int(window.sum())}
+
+
+def sql_of_each(conn, expression: str, **columns) -> list:
+    """`expression` of build.py for each row of the arrays `columns`, through PostgreSQL."""
+    names = ", ".join(columns)
+    arrays = ", ".join("%s::float8[]" for _ in columns)
+    (values,) = conn.execute(f"SELECT array_agg({expression} ORDER BY t.i) FROM unnest({arrays})"
+                             f" WITH ORDINALITY AS t ({names}, i)", [list(map(float, c)) for c in columns.values()]
+                             ).fetchone()
+    return values
+
+
+@pytest.mark.parametrize(("stretches", "half_width"), [(1, 6), (1, 42), (3, 42)])
+def test_noise_alone_passes_the_significance_of_a_line_as_often_as_a_normal_distribution(pg, stretches, half_width):
+    """Files of white noise alone, the floor from the ring, the strongest bin
+    of the whole window: through the table's SQL they pass SIGNIFICANCE_MIN
+    about as often as a normal distribution goes 3 standard deviations up
+    (0.135 %), a little more as the floor scatters. In a window of 6 bins a
+    side a ring of 4 half widths, 24 bins, would let 0.6 % pass: it holds
+    FLOOR_RING_MIN_BINS."""
+    import numpy as np
+    rng = np.random.default_rng(stretches * half_width)
+    half = ring_reach(half_width)
+    j = np.arange(-half, half + 1)
+    x = np.concatenate([as_the_table_measures(simulated_files(rng, 5000, stretches, half), j, stretches,
+                                              half_width)["x"] for _ in range(40)])
+    z = sql_of_each(pg, build.significance("t.x", str(stretches), str(2 * half_width + 1)), x=x)
+    passed = np.mean(np.array(z) >= build.SIGNIFICANCE_MIN)
+    assert 0.0014 < passed < 0.0024
+
+
+def test_n_is_about_n_by_chance_in_a_file_with_a_line_and_scatters_by_n_spread_times_its_root(pg):
+    """One stretch, a window of 42 bins a side, a strong line in its middle:
+    the bins of the wings above WING_FLOOR_FACTOR floors, N, number 'N by
+    chance' and up to 12 % more (the floor scatters), and scatter by about
+    N_SPREAD times its root (neighbouring bins share their fluctuations)."""
+    import numpy as np
+    rng = np.random.default_rng(42)
+    half_width, half = 42, ring_reach(42)
+    j = np.arange(-half, half + 1)
+    window = np.abs(j) <= half_width
+    counts = []
+    for _ in range(20):
+        psd = simulated_files(rng, 5000, 1, half, power=1000.0)
+        m = as_the_table_measures(psd, j, 1, half_width)
+        wing = window & (np.abs(j[None, :] - m["peak"][:, None]) > build.LINE_NEAR_BINS)
+        counts.extend((wing & (psd > build.WING_FLOOR_FACTOR * m["floor"][:, None])).sum(axis=1))
+        assert set(wing.sum(axis=1)) == {2 * half_width + 1 - (2 * build.LINE_NEAR_BINS + 1)}
+    (chance,) = pg.execute(f"SELECT 68 * exp({build.gamma_tail_ln('1', f'{build.WING_FLOOR_FACTOR}::float8')})"
+                           ).fetchone()
+    assert 1.0 < np.mean(counts) / chance < 1.12
+    assert np.std(counts) / math.sqrt(chance) == pytest.approx(build.N_SPREAD, rel=0.1)
+
+
+@pytest.mark.parametrize("stretches", [1, 3])
+def test_the_upper_limit_lies_below_a_line_in_at_most_5_percent_of_the_files(pg, stretches):
+    """Files of white noise and a steady line of q floors x bin width, in a
+    window of 12 bins a side, the upper limit through the table's SQL for
+    every file: for every q at most 5 % of the files have a limit below the
+    line, and for a strong line nearly 5 % (it is not far too high). The
+    excess of a strong line scatters by the table's error,
+    sqrt((LINE_NOISE_STD^2 + 2 LINE_CROSS q) / k) floors."""
+    import numpy as np
+    rng = np.random.default_rng(10 + stretches)
+    half_width, half = 12, ring_reach(12)
+    j = np.arange(-half, half + 1)
+    below = {}
+    for q in (5, 10, 15, 20, 30, 60, 200):
+        m = as_the_table_measures(simulated_files(rng, 10_000, stretches, half, power=q), j, stretches, half_width)
+        limit = np.array(sql_of_each(pg, build.upper_limit("greatest(t.e, 0)", str(stretches)), e=m["excess"]))
+        below[q] = np.mean(limit * m["floor"] < q)
+    assert all(share < 0.055 for share in below.values()) and below[200] > 0.035
+    assert np.std(m["excess"] * m["floor"]) == pytest.approx(
+        math.sqrt((build.LINE_NOISE_STD ** 2 + 2 * build.LINE_CROSS * 200) / stretches), rel=0.05)
+
+
+def test_the_table_measures_simulated_files_as_the_tests_above_do(pg):
+    """Simulated fine spectra of 1/64 Hz from 30 to 50 Hz, the chunks' line
+    at 41 Hz, stored as the worker stores them: noise alone, lines of 10 to
+    300 floors x bin width, in the middle of the window or 5 or 10 bins
+    away, one stretch or three. The table's numbers are those of
+    as_the_table_measures() and of the formulas of these tests, so that what
+    the simulations above find holds for the table."""
+    import numpy as np
+    add_mode_files(pg)
+    rng = np.random.default_rng(64)
+    half = LINE_BIN - 30 * 64
+    j = np.arange(-half, 50 * 64 - LINE_BIN)
+    files = {"R/E1.tdms": (1, 0, 0), "R/E2.tdms": (1, 30, 0), "R/E3.tdms": (1, 300, 10), "R/E4.tdms": (3, 30, 0),
+             "R/E5.tdms": (1, 10, -5)}
+    want = {}
+    for n, (path, (stretches, power, at)) in enumerate(files.items()):
+        psd = simulated_files(rng, 1, stretches, half, power=power, at=at)[:, :j.size]
+        db = np.round(1000 * np.log10(psd[0] * FLOOR)).astype(int)
+        add_mode_file(pg, path, ago(hours=10, minutes=10 * n), stretches=stretches,
+                      db=lambda k, db=db: int(db[k - 30 * 64]))
+        stored = 10 ** (db / 1000) / FLOOR
+        m = {key: value[0] if np.ndim(value) else value
+             for key, value in as_the_table_measures(stored[None, :], j, stretches, 32).items()}
+        assert m["searched"] == WINDOW_BINS
+        window = stored[np.abs(j) <= 32]
+        assert np.sum(window == window.max()) == 1                              # one strongest bin
+        r = math.sqrt(max(m["below"], m["above"]) / m["x"])
+        between = min(0.5, max(0.0, (2 * r - 1) / (r + 1))) * (1 if m["above"] >= m["below"] else -1)
+        floor = m["floor"] * FLOOR
+        power = max(m["excess"], 0) * floor * FINE_DF
+        noise = math.sqrt((build.LINE_NOISE_STD ** 2 + 2 * build.LINE_CROSS * max(m["excess"], 0)) / stretches)
+        want[path] = {
+            "floor": math.sqrt(floor), "significance": significance_of(m["x"], stretches, WINDOW_BINS),
+            "f": (LINE_BIN + m["peak"] + between) * FINE_DF, "rms": math.sqrt(power),
+            "error": noise * floor * FINE_DF / (2 * math.sqrt(power)) if power else None,
+            "limit": math.sqrt(upper_limit_of(m["excess"], stretches) * floor * FINE_DF)}
+    rows = table_rows(pg)
+    for path, w in want.items():
+        got = rows[path]
+        counted = w["significance"] >= build.SIGNIFICANCE_MIN
+        assert got["floor (V/√Hz)"] == pytest.approx(w["floor"], rel=1e-9), path
+        assert got["significance"] == pytest.approx(w["significance"], abs=1e-3), path
+        assert got[LIMIT] == pytest.approx(w["limit"], rel=1e-5), path
+        assert (got["f (Hz)"], got["rms (V)"], got["± (V)"]) == ((
+            pytest.approx(w["f"]), pytest.approx(w["rms"]), pytest.approx(w["error"], rel=1e-5))
+            if counted else (None, None, None)), path
+    # Noise alone does not count; the lines of 30 floors and more do, wherever they are in the window.
+    assert [rows[path]["significance"] >= build.SIGNIFICANCE_MIN for path in files] == [False, True, True, True, False]
+
+
+def test_with_a_q_the_5_bins_of_a_thermal_line_give_its_mean_square(pg):
+    """A mode of quality factor Q at f under white force noise: a complex
+    Ornstein-Uhlenbeck envelope whose amplitude rings down in tau = Q / (pi f),
+    a Lorentzian line of half width at half maximum f / 2Q. Through the
+    worker's fine spectrum, its 5 bins over the share that build.line_share()
+    gives them, (2/pi) atan(5 Q df / f), hold its mean square over many files
+    within 6 %; without that share they hold 44 and 73 % of it, and with the
+    full width taken for the half width 85 and 25 % more."""
+    import numpy as np
+    from scipy.signal import lfilter
+    from poldq import metrics
+    from poldq.config import Metrics
+    fs, seconds, f = 16.0, 600.0, 4.0 + 0.3 / 600
+    n = int(fs * seconds)
+    cfg = Metrics(fine_top_hz=fs / 2, fine_stretch_s=seconds)
+    rng = np.random.default_rng(8)
+    t = np.arange(n) / fs
+    for tau, without in [(30.0, 0.44), (100.0, 0.73)]:
+        q = math.pi * f * tau
+        rho = math.exp(-1 / (fs * tau))
+        sums, squares = [], []
+        for _ in range(300):
+            kicks = (rng.normal(size=n) + 1j * rng.normal(size=n)) * math.sqrt((1 - rho ** 2) / 2)
+            kicks[0] = (rng.normal() + 1j * rng.normal()) / math.sqrt(2)
+            x = np.real(lfilter([1.0], [1.0, -rho], kicks) * np.exp(2j * np.pi * f * t))
+            psd = 10 ** (np.array([v for row in metrics.fine_spectrum(x, fs, cfg) for v in row["db"]]) / 1000)
+            peak = int(np.argmax(psd))
+            sums.append(psd[peak - 2:peak + 3].sum() / seconds)
+            squares.append(np.mean(x ** 2))
+        (share,) = pg.execute(f"SELECT {build.line_share('%s::float8', '%s::float8', '%s::float8')}",
+                              (q, 1 / seconds, f)).fetchone()
+        assert np.mean(sums) / share / np.mean(squares) == pytest.approx(1, abs=0.06), tau
+        assert np.mean(sums) / np.mean(squares) == pytest.approx(without, abs=0.03), tau
+        full_width = 2 / math.pi * math.atan(2.5 * q / seconds / f)
+        assert np.mean(sums) / full_width / np.mean(squares) > 1.2, tau
 
 
 # --- Q per mode, from the volts alone --------------------------------------------------

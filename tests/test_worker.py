@@ -87,7 +87,7 @@ def test_good_file_end_to_end(make_cfg, synth_archive, schema, codec, tmp_path):
     assert records[0][0] == "files"                         # the files row comes first
     assert {k: len(v) for k, v in t.items()} == {
         "files": 1, "checks": 9, "chunks": 2, "modes": 6, "band_power": 10, "spectra": 1, "spectra_low": 1,
-        "spectrogram": 2,
+        "spectra_fine": 250, "spectrogram": 2,
         "compression": 1, "detected_lines": 3}
     (f,) = t["files"]
     assert f["path"] == "Run99_synthetic/TDMS_20260401_100000.tdms"

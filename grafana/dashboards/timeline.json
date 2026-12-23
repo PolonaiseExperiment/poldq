@@ -170,6 +170,30 @@
   "links": [
     {
       "type": "link",
+      "title": "Pre-calibration (wall)",
+      "url": "/d/poldq-precalibration",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes (wall)",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
       "title": "Overview",
       "url": "/d/poldq-overview",
       "icon": "dashboard",
@@ -194,34 +218,22 @@
     },
     {
       "type": "link",
+      "title": "Mode",
+      "url": "/d/poldq-mode",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Mode",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
       "title": "Storage",
       "url": "/d/poldq-storage",
       "icon": "dashboard",
       "tooltip": "POLONAISE DQ - Storage",
-      "tags": [],
-      "asDropdown": false,
-      "targetBlank": false,
-      "includeVars": true,
-      "keepTime": true
-    },
-    {
-      "type": "link",
-      "title": "Modes",
-      "url": "/d/poldq-modes",
-      "icon": "dashboard",
-      "tooltip": "POLONAISE DQ - Modes",
-      "tags": [],
-      "asDropdown": false,
-      "targetBlank": false,
-      "includeVars": true,
-      "keepTime": true
-    },
-    {
-      "type": "link",
-      "title": "Pre-calibration",
-      "url": "/d/poldq-precalibration",
-      "icon": "dashboard",
-      "tooltip": "POLONAISE DQ - Pre-calibration",
       "tags": [],
       "asDropdown": false,
       "targetBlank": false,
@@ -298,7 +310,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1"
+          "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1 DESC\nLIMIT 500"
         }
       }
     ]

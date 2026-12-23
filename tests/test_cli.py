@@ -100,7 +100,7 @@ def test_file_to_stdout(one_file, tmp_path):
     assert rows[0]["table"] == "files" and rows[0]["row"]["quality"] == "good"
     assert rows[0]["row"]["path"] == f"Run99_synthetic/{path.name}"
     assert {r["table"] for r in rows} == {"files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low",
-                                          "spectrogram", "compression", "detected_lines"}
+                                          "spectra_fine", "spectrogram", "compression", "detected_lines"}
     compression = rows[-1]["row"]
     assert compression["status"] == "done" and compression["exact"] is True and compression["verified"] is True
     assert (tmp_path / "compressed" / compression["flac_path"]).is_file()

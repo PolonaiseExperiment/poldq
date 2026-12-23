@@ -598,7 +598,7 @@ def _analyse(cfg: Config, base: dict, samples: np.ndarray, props: dict,
              read_problem: str | None = None, read_note: str | None = None) -> list[Record]:
     """The records of a file whose samples are at hand, `files` row first:
     files, checks, chunks, modes, band_power, spectra, spectra_low,
-    spectrogram and detected_lines.
+    spectra_fine, spectrogram and detected_lines.
 
     process_file passes the samples decoded from the file's FLAC copy and
     the channel properties of its sidecar, and adds the compression row
@@ -647,6 +647,7 @@ def _analyse(cfg: Config, base: dict, samples: np.ndarray, props: dict,
         records.append(("spectra", {"path": path, "freq_hz": m.spectrum_freq_hz, "psd": m.spectrum_psd}))
     if m.spectrum_low_psd:
         records.append(("spectra_low", {"path": path, "df_hz": m.spectrum_low_df_hz, "psd": m.spectrum_low_psd}))
+    records += [("spectra_fine", {"path": path, **row}) for row in m.fine]
     records += [("spectrogram", {"path": path, **row}) for row in m.spectrogram]
     records += [("detected_lines", {"path": path, **row}) for row in m.lines]
     return records

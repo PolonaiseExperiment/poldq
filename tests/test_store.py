@@ -405,10 +405,9 @@ def acceptable_types(column) -> set[int]:
     def oid(name):
         return types[name].oid
 
-    if column.is_array:                                  # our only arrays are real[]
-        return {types["float8"].array_oid, 0}
-    return {
+    scalar = {
         "text": {0, oid("text")},
+        "int2": {oid("int2")},                           # in smallint[], which the statement casts
         "int4": {oid("int2"), oid("int4")},
         "int8": {oid("int2"), oid("int4"), oid("int8")},
         "float8": {oid("float8")},
@@ -417,6 +416,9 @@ def acceptable_types(column) -> set[int]:
         "bool": {oid("bool")},
         "jsonb": {oid("jsonb")},
     }[column.type]
+    if column.is_array:                                  # 0: a list of None only
+        return {0, *(types.get(element).array_oid for element in scalar)}
+    return scalar
 
 
 def assert_sendable(schema, table: str, row: dict) -> None:

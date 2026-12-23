@@ -108,6 +108,112 @@ def test_periodogram_of_a_constant_is_exactly_zero():
     assert psd.shape == (501,) and not psd.any()
 
 
+# -- the spectrum at full resolution -------------------------------------------------
+
+FINE = Metrics(fine_top_hz=50.0, fine_stretch_s=10.0)     # bins 0.1 Hz apart at any rate
+
+
+def fine_psd(rows: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    """The bins of the rows of fine_spectrum(), back in V^2/Hz."""
+    f = np.concatenate([row["f_hz"] + row["df_hz"] * np.arange(len(row["db"])) for row in rows])
+    db = np.array([np.nan if v is None else v for row in rows for v in row["db"]], dtype=float)
+    return f, 10.0 ** (db / 1000.0)
+
+
+def padded_periodogram(x: np.ndarray, fs: float, n: int) -> np.ndarray:
+    """The one-sided PSD of x through a Hann window of its length, zero-padded to n samples."""
+    padded = np.zeros(n)
+    padded[:x.size] = (x - x.mean()) * hann(x.size)
+    psd = np.abs(np.fft.rfft(padded)) ** 2 / (fs * (hann(x.size) ** 2).sum())
+    psd[1:(n + 1) // 2] *= 2.0
+    return psd
+
+
+def test_the_fine_spectrum_is_the_periodogram_of_a_stretch_in_rows_of_one_hertz():
+    fs = 1000.0
+    x = np.random.default_rng(40).normal(0.2, 0.01, 10_000)
+    rows = metrics.fine_spectrum(x, fs, FINE)
+    assert [row["hz"] for row in rows] == list(range(50))
+    assert {(len(row["db"]), row["df_hz"], row["stretches"]) for row in rows} == {(10, 0.1, 1)}
+    assert [row["f_hz"] for row in rows] == pytest.approx(list(range(50)))
+    assert all(isinstance(v, int) and abs(v) <= 32767 for row in rows for v in row["db"])
+    f, psd = fine_psd(rows)
+    # Hundredths of a decibel: within 0.005 dB of the periodogram, bin by bin.
+    np.testing.assert_allclose(psd, metrics.periodogram(x, fs, hann(10_000))[:500], rtol=1.2e-3)
+    np.testing.assert_allclose(f, np.arange(500) * 0.1, atol=1e-9)
+
+
+def test_a_sine_keeps_its_power_in_the_fine_spectrum():
+    fs, amplitude = 1000.0, 0.3
+    f0 = 23.4                                        # on bin 234
+    x = amplitude * np.sin(2 * np.pi * f0 * np.arange(30_000) / fs) + 1e-6 * np.random.default_rng(41).normal(
+        size=30_000)
+    rows = metrics.fine_spectrum(x, fs, FINE)
+    f, psd = fine_psd(rows)
+    k = int(np.argmax(psd))
+    assert f[k] == pytest.approx(f0) and rows[23]["db"][4] == max(rows[23]["db"])
+    assert psd[k - 2:k + 3].sum() * 0.1 == pytest.approx(amplitude ** 2 / 2, rel=2e-3)
+    assert rows[0]["stretches"] == 3
+
+
+def test_a_long_file_gives_the_mean_of_its_whole_stretches_and_a_short_one_is_padded():
+    fs = 200.0
+    rng = np.random.default_rng(42)
+    x = rng.normal(0.0, 1.0, 5_500)                  # two stretches of 2000 and 1500 left over
+    rows = metrics.fine_spectrum(x, fs, FINE)
+    window = hann(2000)
+    mean = (metrics.periodogram(x[:2000], fs, window) + metrics.periodogram(x[2000:4000], fs, window)) / 2
+    np.testing.assert_allclose(fine_psd(rows)[1], mean[:500], rtol=1.2e-3)
+    assert {row["stretches"] for row in rows} == {2}
+    # Shorter than one stretch: the same bins, zero-padded, stretches 0.
+    short = metrics.fine_spectrum(x[:700], fs, FINE)
+    f, psd = fine_psd(short)
+    np.testing.assert_allclose(f, np.arange(500) * 0.1, atol=1e-9)
+    assert {row["stretches"] for row in short} == {0}
+    np.testing.assert_allclose(psd, padded_periodogram(x[:700], fs, 2000)[:500], rtol=1.2e-3)
+    # Up to half the sample rate, Parseval holds for the padded stretch too.
+    whole = fine_psd(metrics.fine_spectrum(x[:700], fs, replace(FINE, fine_top_hz=fs / 2)))[1]
+    assert whole.size == 1000 and whole.sum() * 0.1 == pytest.approx(x[:700].var(), rel=0.1)
+
+
+def test_the_fine_spectrum_ends_at_half_the_sample_rate_and_leaves_out_what_is_not_finite_or_constant():
+    fs = 60.0                                        # Nyquist 30 Hz, below fine_top_hz
+    x = np.random.default_rng(43).normal(0.0, 1.0, 1_800)
+    rows = metrics.fine_spectrum(x, fs, FINE)
+    assert [row["hz"] for row in rows] == list(range(30)) and len(rows[-1]["db"]) == 10
+    # The second of three stretches is left out when it holds NaN, and when it is constant.
+    expected = (metrics.periodogram(x[:600], fs, hann(600)) + metrics.periodogram(x[1200:], fs, hann(600)))[:300] / 2
+    x[700] = np.nan
+    np.testing.assert_allclose(fine_psd(metrics.fine_spectrum(x, fs, FINE))[1], expected, rtol=1.2e-3)
+    x[600:1200] = 0.1
+    rows = metrics.fine_spectrum(x, fs, FINE)
+    np.testing.assert_allclose(fine_psd(rows)[1], expected, rtol=1.2e-3)
+    assert {row["stretches"] for row in rows} == {2}
+    assert metrics.fine_spectrum(np.full(1_800, np.inf), fs, FINE) == []
+    assert metrics.fine_spectrum(np.full(1_800, 0.1), fs, FINE) == []
+    assert metrics.fine_spectrum(np.zeros(0), fs, FINE) == []
+    # Below -327.67 dB a PSD does not fit 16 bits.
+    assert {v for row in metrics.fine_spectrum(1e-20 * x[:600], fs, FINE) for v in row["db"]} == {None}
+
+
+@pytest.mark.parametrize("m", [6000, 4321, 17])     # a whole stretch, a shorter file, fewer samples than parts
+def test_the_fine_spectrum_of_few_bins_is_computed_in_parts(m):
+    # A stretch of 6000 samples, in 25 parts of 240 whose transforms give
+    # bins 0 to 120: enough for the 120 bins below 20 Hz.
+    fs = 1000.0
+    x = np.random.default_rng(45).normal(0.3, 1.0, m)
+    rows = metrics.fine_spectrum(x, fs, Metrics(fine_top_hz=20.0, fine_stretch_s=6.0))
+    np.testing.assert_allclose(fine_psd(rows)[1], padded_periodogram(x, fs, 6000)[:120], rtol=1.2e-3)
+
+
+def test_compute_gives_the_fine_spectrum():
+    x = np.random.default_rng(44).normal(0.0, 1.0, 12_000)
+    m = metrics.compute(x, 1000.0, T0, replace(CFG, fine_top_hz=20.0, fine_stretch_s=10.0))
+    assert m.fine == metrics.fine_spectrum(x, 1000.0, replace(CFG, fine_top_hz=20.0, fine_stretch_s=10.0))
+    assert len(m.fine) == 20
+    assert metrics.compute(x, None, None, CFG).fine == []
+
+
 # -- reduction helpers --------------------------------------------------------------
 
 def test_band_means():

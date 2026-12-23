@@ -71,6 +71,9 @@
       # else logs in, with an account that Grafana's admin made a member of
       # organisation Settings.
       trustedNetworks = [ "10.100.0.0/24" ];
+      # The wall display too, and with it every account on this machine:
+      # for a monitor whose keyboard and mouse people use.
+      # trustThisMachine = true;
       # One line, readable by root only, made BEFORE the first switch: the
       # admin's first password, and the one poldq-grafana-settings logs in
       # with. Whoever changes it in Grafana changes this file too.

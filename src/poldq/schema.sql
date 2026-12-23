@@ -217,6 +217,25 @@ CREATE TABLE IF NOT EXISTS spectra_low (
     psd      real[] NOT NULL                 -- V^2/Hz
 );
 
+-- The spectrum at full resolution, in rows of 1 Hz ---------------------------
+-- From 0 Hz to metrics.fine_top_hz: the mean PSD of the file's whole
+-- stretches of metrics.fine_stretch_s, each through a Hann window, so the
+-- bins are 1/600 Hz apart with the default 600 s; what the dashboard of one
+-- mode zooms into. A file shorter than one stretch is padded with zeros to
+-- its length: the same bins, wider lines. One-sided, as everywhere; db[i] is
+-- round(1000 log10 PSD), PSD in V^2/Hz (hundredths of a decibel), at
+-- f_hz + (i - 1) * df_hz, NULL where the PSD is 0. A file stored before this
+-- table existed has no rows until it is processed again.
+CREATE TABLE IF NOT EXISTS spectra_fine (
+    path      text NOT NULL REFERENCES files (path) ON DELETE CASCADE,
+    hz        integer NOT NULL,                -- the row holds hz <= f < hz + 1
+    f_hz      double precision NOT NULL,       -- the frequency of db[1]
+    df_hz     double precision NOT NULL,
+    stretches integer NOT NULL,                -- averaged; 0 = shorter than one, padded
+    db        smallint[] NOT NULL,
+    PRIMARY KEY (path, hz)
+);
+
 -- Spectrogram: per chunk, PSD in dB on a fixed band grid ---------------------
 -- Band edges live in `spectrogram_bands`; psd_db[i] belongs to band i (1-based).
 CREATE TABLE IF NOT EXISTS spectrogram (

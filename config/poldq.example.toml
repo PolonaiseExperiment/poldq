@@ -82,6 +82,17 @@ pulse_tube_hz = 0.0
 # 30 times the usual spread of such changes and at least this many volts.
 # One flux quantum is typically a few tenths of a volt at the output.
 jump_min_v = 0.1
+# The spectrum at full resolution (table spectra_fine), which the dashboard
+# Mode zooms into: the mean PSD of the file's whole stretches of
+# fine_stretch_s seconds, each through a Hann window, so its bins are
+# 1 / fine_stretch_s apart; from 0 Hz to fine_top_hz. Keep fine_top_hz above
+# the highest mode. It costs about 2 bytes per bin and file in the database
+# (300 kB a file with these values), and worker memory for a few arrays of
+# twice as many samples as bins when the samples in a stretch are a round
+# number (but some 20 copies of the stretch when that number is prime). A
+# change applies to files processed afterwards.
+fine_top_hz = 250.0
+fine_stretch_s = 600.0
 
 # Spectral lines to track: the modes of the levitated mass. Without a list
 # there are six, mode1 to mode6, whose frequencies the worker looks for. Set

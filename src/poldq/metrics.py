@@ -62,6 +62,8 @@ class FileMetrics:
     # the mean chunk periodogram from 0 Hz to LOW_SPECTRUM_HZ, at every bin
     spectrum_low_df_hz: float | None = None
     spectrum_low_psd: list[float | None] = field(default_factory=list)
+    # the spectrum at full resolution, one entry per hertz (fine_spectrum())
+    fine: list[dict] = field(default_factory=list)    # hz, f_hz, df_hz, stretches, db
 
 
 def _num(value) -> float | None:
@@ -570,8 +572,8 @@ def tracked(cfg: Metrics) -> list[Mode]:
     return [m for m in cfg.modes if m.f0_hz is not None]
 
 
-# How far up the spectrum at full resolution goes (table spectra_low): past
-# the springs of a vibration isolation and the first lines of a cooler.
+# How far up the spectrum at the resolution of a chunk goes (table spectra_low):
+# past the springs of a vibration isolation and the first lines of a cooler.
 LOW_SPECTRUM_HZ = 20.0
 
 
@@ -708,6 +710,98 @@ def detect_lines(freqs: np.ndarray, psd: np.ndarray, cfg: Metrics) -> list[dict]
             for rank, (snr, f_hz) in enumerate(found, start=1)]
 
 
+# -- the spectrum at full resolution (table spectra_fine) ---------------------------
+
+# Stored as hundredths of a decibel in 16-bit integers: 10 log10 of a PSD in
+# V^2/Hz lies far inside +-327.67 dB, and a step of 0.01 dB is 0.23 % in power.
+FINE_STEPS_PER_DB = 100
+_INT16_MAX = 32767
+# The Hann window is applied this many samples at a time: a window of the
+# whole stretch would cost as much memory as the samples.
+_WINDOW_BLOCK = 1 << 20
+
+
+def _fine_psd(segment: np.ndarray, fs: float, n: int, bins: int) -> np.ndarray:
+    """The one-sided PSD (V^2/Hz) of one stretch through a Hann window, as
+    periodogram() gives it, zero-padded to n samples: bins 0 .. bins - 1 of
+    the n-point transform.
+
+    Only these first bins are wanted, so one step of Cooley-Tukey takes the
+    transform in parts: with n = parts x size, bin k < size / 2 + 1 is the
+    sum over p < parts of exp(-2 pi i k p / n) times bin k of the size-point
+    transform of samples p, p + parts, p + 2 parts, ... parts is the largest
+    divisor of n that keeps bins within size / 2 + 1 and is no larger than
+    size (a short loop). Memory: a few arrays of size samples, so of the
+    stretch when parts is 1; up to five times more when size has a large
+    prime factor (numpy then pads its transform)."""
+    m = segment.size
+    parts = max(d for d in range(1, math.isqrt(n) + 1) if n % d == 0 and n // d >= 2 * (bins - 1))
+    size = n // parts
+    mean = segment.mean()
+    spectrum = 0.0
+    sum_w2 = 0.0
+    for p in range(min(parts, m)):
+        x = segment[p::parts] - mean
+        for start in range(0, x.size, _WINDOW_BLOCK):
+            i = p + parts * np.arange(start, min(x.size, start + _WINDOW_BLOCK))
+            w = 0.5 - 0.5 * np.cos(2.0 * np.pi * i / m)
+            x[start:start + w.size] *= w
+            sum_w2 += float(np.dot(w, w))
+        part = np.fft.rfft(x, size)[:bins]
+        if p:
+            part *= np.exp(-2j * np.pi * p / n * np.arange(bins))
+        spectrum = spectrum + part
+    psd = (spectrum.real ** 2 + spectrum.imag ** 2) / (fs * sum_w2)
+    # One-sided, as in _periodogram(): DC and the Nyquist bin of an even n have no partner.
+    psd[1:min(bins, (n + 1) // 2)] *= 2.0
+    return psd
+
+
+def fine_spectrum(samples: np.ndarray, fs: float, cfg: Metrics) -> list[dict]:
+    """The power spectrum of a file at full resolution: the rows of table
+    spectra_fine (without path), from 0 Hz to metrics.fine_top_hz (at most
+    half the sample rate), one row per hertz.
+
+    The file is cut into whole stretches of metrics.fine_stretch_s, and each
+    gives the PSD of periodogram() through a Hann window; the rows hold
+    their mean, so the bins are 1 / fine_stretch_s apart. What follows the
+    last whole stretch is not used. A file shorter than one stretch is
+    padded with zeros to its length: the same bins, wider lines (stretches
+    0). A stretch that holds NaN or infinity, or is constant, is left out;
+    without any stretch, no rows.
+
+    A value is round(100 x 10 log10(PSD)), hundredths of a decibel of
+    V^2/Hz, and None where that does not fit a 16-bit integer (a PSD of 0).
+    """
+    n = max(2, round(cfg.fine_stretch_s * fs))
+    df = fs / n
+    rows_hz = math.ceil(min(cfg.fine_top_hz, fs / 2.0) - 1e-9)
+    bins = min(_first_bin(rows_hz, df), n // 2 + 1)
+    whole = samples.size // n
+    stretches = [samples[i * n:(i + 1) * n] for i in range(whole)] or [samples]
+    total = np.zeros(bins)
+    used = 0
+    for stretch in stretches:
+        if stretch.size and math.isfinite(float(stretch.sum())) and stretch.min() < stretch.max():
+            total += _fine_psd(stretch, fs, n, bins)
+            used += 1
+    if not used or bins < 1:
+        return []
+    with np.errstate(divide="ignore", invalid="ignore"):
+        centi = np.round(FINE_STEPS_PER_DB * 10.0 * np.log10(total / used))
+    fits = np.abs(centi) <= _INT16_MAX       # False for NaN and infinity
+    values = np.where(fits, centi, 0).astype(np.int16).tolist()
+    for i in np.flatnonzero(~fits):
+        values[i] = None
+    rows = []
+    for hz in range(rows_hz):
+        lo, hi = _first_bin(hz, df), min(bins, _first_bin(hz + 1, df))
+        if lo < hi:
+            rows.append({"hz": hz, "f_hz": lo * df, "df_hz": df, "stretches": used if whole else 0,
+                         "db": values[lo:hi]})
+    return rows
+
+
 def compute(samples: np.ndarray, fs: float | None, t_start: datetime | None, cfg: Metrics) -> FileMetrics:
     """All metrics of one file.
 
@@ -725,6 +819,7 @@ def compute(samples: np.ndarray, fs: float | None, t_start: datetime | None, cfg
     lines: list[dict] = []
     low_df: float | None = None
     low_psd: list[float | None] = []
+    fine: list[dict] = []
 
     if fs is not None and t_start is not None and samples.size:
         edges = band_edges(cfg)
@@ -754,10 +849,12 @@ def compute(samples: np.ndarray, fs: float | None, t_start: datetime | None, cfg
         spectrum_f, spectrum_psd = reduce_spectrum(freqs, psd, cfg.spectrum_points)
         if segments >= MIN_LINE_SEGMENTS:
             lines = detect_lines(freqs, psd, cfg)
+        del freqs, psd
+        fine = fine_spectrum(samples, fs, cfg)
 
     return FileMetrics(
         **stats,
         chunks=chunks, modes=modes, spectrogram=spectrogram,
         spectrum_freq_hz=spectrum_f, spectrum_psd=spectrum_psd, lines=lines, bands=power,
-        spectrum_low_df_hz=low_df, spectrum_low_psd=low_psd,
+        spectrum_low_df_hz=low_df, spectrum_low_psd=low_psd, fine=fine,
     )

@@ -44,6 +44,7 @@ TABLES: dict[str, tuple[str, ...]] = {
     "band_power": ("path", "t", "f_lo", "f_hi", "power_v2"),
     "spectra": ("path", "freq_hz", "psd"),
     "spectra_low": ("path", "df_hz", "psd"),
+    "spectra_fine": ("path", "hz", "f_hz", "df_hz", "stretches", "db"),
     "spectrogram": ("path", "t", "psd_db"),
     "compression": (
         "path", "status", "reason", "encoding", "bits_per_sample",
@@ -64,8 +65,8 @@ TABLES: dict[str, tuple[str, ...]] = {
 # The tables holding the rows of one file. `files` comes first; every other
 # one references files(path) ON DELETE CASCADE, so deleting the files row
 # removes all rows of that file.
-FILE_TABLES = ("files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low", "spectrogram",
-               "compression", "detected_lines")
+FILE_TABLES = ("files", "checks", "chunks", "modes", "band_power", "spectra", "spectra_low", "spectra_fine",
+               "spectrogram", "compression", "detected_lines")
 
 # Columns that are single precision in schema.sql, with their SQL type.
 # PostgreSQL REJECTS a double that is too small or too large for a `real`
@@ -80,6 +81,8 @@ REAL_COLUMNS = {
     ("spectrogram_bands", "f_lo"): "real",
     ("spectrogram_bands", "f_hi"): "real",
 }
+# The SQL type of each column that needs a cast in an INSERT.
+CASTS = {**REAL_COLUMNS, ("spectra_fine", "db"): "smallint[]"}
 
 
 def clean(value):
@@ -393,9 +396,7 @@ def insert_sql(table: str) -> str:
     columns = TABLES[table]
     # The explicit cast spares PostgreSQL from guessing the type of a list
     # that is empty or all NULL.
-    values = ", ".join(
-        f"%s::{REAL_COLUMNS[table, c]}" if (table, c) in REAL_COLUMNS else "%s"
-        for c in columns)
+    values = ", ".join(f"%s::{CASTS[table, c]}" if (table, c) in CASTS else "%s" for c in columns)
     return f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({values})"
 
 
