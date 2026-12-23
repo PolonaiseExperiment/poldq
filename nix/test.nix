@@ -11,24 +11,26 @@
 # passed over, the views, the FLAC copies, the sandbox, the database roles,
 # every dashboard query, the unit that processes everything again (from the
 # FLAC copies, while the raw files cannot be read), and Grafana itself: data
-# sources, plugins, dashboards, and the alert rules actually being
-# evaluated. At the end it switches the machine to mock mode
-# (a specialisation) and checks that the mock timer writes files that the
-# worker processes, while the worker still cannot write there, and that old
-# synthetic files and their copies are deleted. Before the machine boots it
-# checks the module's warning about anonymous viewers.
+# sources, plugins, dashboards, the organisation of the forms, and the alert
+# rules actually being evaluated. At the end it switches the machine to mock
+# mode (a specialisation) and checks that the mock timer writes files that
+# the worker processes, while the worker still cannot write there, and that
+# old synthetic files and their copies are deleted. Before the machine boots
+# it checks the module's warning about anonymous viewers.
 #
 # A second server, "wall", is a computer beside an experiment: first
 # installed with NixOS 26.05 (so PostgreSQL 17, where "machine" has 18),
-# Grafana for anonymous viewers and reachable only through a WireGuard VPN,
-# and the wall display on its monitor (services.poldq.kiosk). Two small
-# machines look at it: "hub", the VPN's hub, and "lab", a neighbour on the
-# local network. The test checks
-# the worker's resource limits there, that only the VPN reaches Grafana, that
-# a viewer without login may read the alert rules the wall display lists, and
-# that the wall display shows the dashboard and writes its picture of the
-# screen; it keeps that picture (kiosk-screen.png) and one taken by the test
-# driver (wall.png) in its output, for a person to look at.
+# Grafana for anonymous viewers on every network, on port 3000 and 80, a
+# WireGuard VPN that it trusts, and the wall display on its monitor
+# (services.poldq.kiosk). Two small machines look at it: "hub", the VPN's
+# hub, and "lab", a neighbour on the local network. The test checks the
+# worker's resource limits there; that everyone may read, the alert rules
+# the wall display lists among it; that only the VPN, or a login of a member
+# of organisation Settings, may change the mode settings, whatever headers,
+# ports or host names a request tries; and that the wall display shows the
+# dashboard and writes its picture of the screen. It keeps that picture
+# (kiosk-screen.png) and one taken by the test driver (wall.png) in its
+# output, for a person to look at.
 #
 # This is the first place where the three parts of the project (worker,
 # Grafana files, NixOS module) run together. Read a failure here as "one of
@@ -126,6 +128,10 @@ let
     path = ../grafana/alerting/rules.json;
     name = "poldq-alert-rules.json";
   };
+  settingsPage = builtins.path {
+    path = ../grafana/settings/settings.json;
+    name = "poldq-settings-page.json";
+  };
 
   # The module's warnings on a machine with anonymous viewers. Only
   # evaluated, never built or booted.
@@ -217,9 +223,11 @@ pkgs.testers.runNixOSTest {
           start = "2026-01-01T08:00:00Z";
         };
         grafana = {
-          # Every address; the firewall below lets only the VPN in.
+          # Every address, also port 80, open on every network (below).
           addr = "0.0.0.0";
+          extraPorts = [ 80 ];
           anonymousViewer = true;
+          trustedNetworks = [ "10.100.0.0/24" ];
         };
         kiosk.enable = true;
         kiosk.dashboard = "poldq-modes";
@@ -229,7 +237,10 @@ pkgs.testers.runNixOSTest {
       specialisation.precalibration.configuration.services.poldq.kiosk.dashboard =
         lib.mkForce "poldq-precalibration";
 
-      networking.firewall.interfaces.wg0.allowedTCPPorts = [ 3000 ];
+      networking.firewall.allowedTCPPorts = [
+        80
+        3000
+      ];
       networking.wireguard.interfaces.wg0 = {
         ips = [ "${wallVpn}/24" ];
         inherit (wgKeys.peer1) privateKey;
@@ -290,6 +301,7 @@ pkgs.testers.runNixOSTest {
     DSN = "${dsn}"
     DASHBOARDS = "${dashboards}"
     ALERT_RULES = "${alertRules}"
+    SETTINGS_PAGE = "${settingsPage}"
     VERSION = "${nodes.machine.services.poldq.package.version}"
     MOCK_SYSTEM = "${nodes.machine.system.build.toplevel}/specialisation/mock"
     MOCK_ARCHIVE = "${mockArchive}"
@@ -306,6 +318,8 @@ pkgs.testers.runNixOSTest {
     PLUGIN_VERSIONS = ${builtins.toJSON pluginVersions}
     GRAFANA = "http://127.0.0.1:3000"
     WALL_GRAFANA = "http://${wallVpn}:3000"
+    # Grafana's organisation of the forms (SETTINGS_ORG_ID of grafana/build.py).
+    IN_SETTINGS = "--header 'X-Grafana-Org-Id: 2'"
     KIOSK_PICTURE = "/var/lib/poldq-kiosk/screen.png"
     PRECALIBRATION_WALL = "${nodes.wall.system.build.toplevel}/specialisation/precalibration"
     CURL = "curl --silent --show-error --fail-with-body --user admin:${adminPassword}"
@@ -316,7 +330,8 @@ pkgs.testers.runNixOSTest {
     # Files 2 to 6 of the archive, in this order; the other five are good.
     BAD = ["constant", "trailing_zeros", "short", "pause", "spiky"]
     DASHBOARD_UIDS = [
-        "poldq-overview", "poldq-signal", "poldq-timeline", "poldq-storage", "poldq-modes", "poldq-precalibration"]
+        "poldq-overview", "poldq-signal", "poldq-timeline", "poldq-storage", "poldq-modes", "poldq-precalibration",
+        "poldq-calibration"]
     RULE_UIDS = ["poldq-bad-file", "poldq-heartbeat", "poldq-no-new-file", "poldq-readout"]
 
 
@@ -349,12 +364,14 @@ pkgs.testers.runNixOSTest {
     TEST_MODE = "mode99"
 
 
+    ADD_TEST_MODE = (
+        "INSERT INTO mode_settings (name, f0_hz, source, updated_by)"
+        f" VALUES ('{TEST_MODE}', 10.0, 'manual', 'vm-test')"
+    )
+
+
     def add_test_mode() -> None:
-        sql(
-            "INSERT INTO mode_settings (name, f0_hz, source, updated_by)"
-            f" VALUES ('{TEST_MODE}', 10.0, 'manual', 'vm-test')",
-            "poldq",
-        )
+        sql(ADD_TEST_MODE, "poldq")
 
 
     def remove_test_mode() -> None:
@@ -414,11 +431,11 @@ pkgs.testers.runNixOSTest {
         print(machine.execute(f"journalctl --no-pager --lines 100 --unit {unit}")[1])
 
 
-    with subtest("the module warns that anonymous viewers can change the mode settings"):
-        # Every Grafana user may query every data source, the form's too.
+    with subtest("the module warns that anonymous viewers can read every table"):
+        # Every Grafana user may query every data source of its organisation.
         about_anonymous = [warning for warning in ANONYMOUS_WARNINGS if "anonymousViewer" in warning]
         t.assertEqual(len(about_anonymous), 1, ANONYMOUS_WARNINGS)
-        t.assertIn("mode_settings", about_anonymous[0])
+        t.assertIn("read every table", about_anonymous[0])
         t.assertEqual([warning for warning in WARNINGS if "anonymousViewer" in warning], [], "anonymousViewer is off here")
 
     start_all()
@@ -472,6 +489,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("Grafana is up"):
         machine.wait_for_unit("grafana.service")
+        machine.wait_for_unit("nginx.service")
         machine.wait_for_open_port(3000, "127.0.0.1")
         machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/health", timeout=300)
         t.assertEqual(api("/api/health")["database"], "ok")
@@ -686,7 +704,7 @@ pkgs.testers.runNixOSTest {
         )
         print(machine.succeed(
             f"cd /tmp && sudo -u grafana poldq check-sql --dsn {shlex.quote(DSN)} {variables}"
-            f" {DASHBOARDS} {ALERT_RULES}"
+            f" {DASHBOARDS} {ALERT_RULES} {SETTINGS_PAGE}"
         ))
 
     with subtest("the worker's sandbox cannot write to the archive"):
@@ -807,10 +825,10 @@ pkgs.testers.runNixOSTest {
             print(plugin_id, found.get("info", {}).get("version"), found.get("signature"))
             t.assertEqual(found["id"], plugin_id)
             t.assertEqual(found["info"]["version"], version, plugin_id)
-        # The form's options in the dashboards are written for one version of
-        # Business Forms (FORM_PANEL_VERSION in grafana/build.py).
-        signal = json.loads(machine.succeed(f"cat {DASHBOARDS}/signal.json"))
-        form_versions = {panel["pluginVersion"] for panel in signal["panels"] if panel["type"] == "volkovlabs-form-panel"}
+        # The form's options in the page of the forms are written for one
+        # version of Business Forms (FORM_PANEL_VERSION in grafana/build.py).
+        page = json.loads(machine.succeed(f"cat {SETTINGS_PAGE}"))
+        form_versions = {panel["pluginVersion"] for panel in page["panels"] if panel["type"] == "volkovlabs-form-panel"}
         t.assertEqual(form_versions, {PLUGIN_VERSIONS["volkovlabs-form-panel"]})
         # With key download off (no internet), the signatures are checked
         # against Grafana's built-in key: both plugins must still be valid.
@@ -840,9 +858,22 @@ pkgs.testers.runNixOSTest {
         for (section, key), value in expected.items():
             t.assertEqual(settings.get(section, {}).get(key), value, f"[{section}] {key}")
 
+    with subtest("Grafana: the forms and their data source are in organisation Settings, and only there"):
+        machine.wait_for_unit("poldq-grafana-settings.service")
+        t.assertEqual(api("/api/orgs/2")["name"], "Settings")
+        page = json.loads(machine.succeed(f"{CURL} {IN_SETTINGS} {GRAFANA}/api/dashboards/uid/poldq-settings"))
+        t.assertEqual(page["dashboard"]["title"], json.loads(machine.succeed(f"cat {SETTINGS_PAGE}"))["title"])
+        # Not in the main organisation, the one of anonymous visitors.
+        machine.fail(f"{CURL} {GRAFANA}/api/dashboards/uid/poldq-settings")
+        machine.fail(f"{CURL} {GRAFANA}/api/datasources/uid/poldq-settings")
+        # No trusted networks here, so no user of theirs.
+        members = json.loads(machine.succeed(f"{CURL} {GRAFANA}/api/orgs/2/users"))
+        t.assertEqual([member["login"] for member in members], ["admin"])
+
     with subtest("Grafana: data source poldq-settings can change mode_settings and nothing else"):
-        machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/datasources/uid/poldq-settings/health", timeout=120)
-        t.assertEqual(api("/api/datasources/uid/poldq-settings/health")["status"], "OK")
+        health = f"{CURL} {IN_SETTINGS} {GRAFANA}/api/datasources/uid/poldq-settings/health"
+        machine.wait_until_succeeds(health, timeout=120)
+        t.assertEqual(json.loads(machine.succeed(health))["status"], "OK")
 
         def query_settings(raw_sql: str) -> dict:
             """One query through data source poldq-settings, the way the
@@ -863,7 +894,7 @@ pkgs.testers.runNixOSTest {
             # error inside the JSON, possibly with an HTTP error status.
             reply = machine.succeed(
                 f"curl --silent --show-error --user admin:${adminPassword} --header 'Content-Type: application/json'"
-                f" --data {shlex.quote(json.dumps(request))} {GRAFANA}/api/ds/query"
+                f" {IN_SETTINGS} --data {shlex.quote(json.dumps(request))} {GRAFANA}/api/ds/query"
             )
             print(reply)
             return json.loads(reply)["results"]["A"]
@@ -879,7 +910,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("permission denied", result.get("error", ""))
         remove_test_mode()
 
-    with subtest("Grafana: the six dashboards are in folder POLONAISE"):
+    with subtest("Grafana: the seven dashboards are in folder POLONAISE"):
         folder_uids = set()
         for uid in DASHBOARD_UIDS:
             machine.wait_until_succeeds(f"{CURL} {GRAFANA}/api/dashboards/uid/{uid}", timeout=120)
@@ -1089,20 +1120,71 @@ pkgs.testers.runNixOSTest {
         t.assertNotEqual(rows[0], "0")
         t.assertEqual(rows[0], rows[1])
 
-    with subtest("wall: Grafana answers on the VPN, without a login, and not on the lab network"):
+    def query_request(uid: str, raw_sql: str) -> dict:
+        """One query as a panel or a form sends it to Grafana's /api/ds/query."""
+        return {
+            "from": "now-1h",
+            "to": "now",
+            "queries": [
+                {
+                    "refId": "A",
+                    "datasource": {"type": "grafana-postgresql-datasource", "uid": uid},
+                    "format": "table",
+                    "rawSql": raw_sql,
+                }
+            ],
+        }
+
+
+    def wall_sql(query: str, user: str = "grafana") -> str:
+        return wall.succeed(psql_command(query, user)).strip()
+
+
+    def f0_after(client, url: str, f0: float, *options: str) -> float:
+        """Ask Grafana at url (its /api/ds/query) to set the f0 of the test
+        mode on wall through data source poldq-settings, as the forms do,
+        with more curl options; then the f0 that the database holds."""
+        request = query_request(
+            "poldq-settings", f"UPDATE mode_settings SET f0_hz = {f0} WHERE name = '{TEST_MODE}' RETURNING name"
+        )
+        print(client.execute(
+            "curl --silent --show-error --max-time 30 --header 'Content-Type: application/json' "
+            + " ".join(shlex.quote(option) for option in options)
+            + f" --data {shlex.quote(json.dumps(request))} {shlex.quote(url)}"
+        )[1])
+        return float(wall_sql(f"SELECT f0_hz FROM mode_settings WHERE name = '{TEST_MODE}'"))
+
+
+    # The organisation of the forms, as the browser names it in every request.
+    ORG = ["--header", "X-Grafana-Org-Id: 2"]
+    VPN_QUERY = f"{WALL_GRAFANA}/api/ds/query"
+    LAB_QUERY = "http://wall:3000/api/ds/query"
+
+    with subtest("wall: everyone may read Grafana, on port 3000 and 80"):
         wall.wait_for_unit("grafana.service")
+        wall.wait_for_unit("nginx.service")
         wall.wait_for_open_port(3000)
+        wall.wait_for_open_port(80)
         hub.wait_for_unit("wireguard-wg0.service")
         wall.wait_for_unit("wireguard-wg0.service")
         hub.wait_until_succeeds("ping -c 1 -W 2 ${wallVpn}", timeout=120)
         hub.wait_until_succeeds(f"curl --silent --fail {WALL_GRAFANA}/api/health", timeout=300)
-        # Anonymous viewers see the dashboards ...
-        overview = json.loads(hub.succeed(f"curl --silent --fail {WALL_GRAFANA}/api/dashboards/uid/poldq-overview"))
-        t.assertEqual(overview["dashboard"]["uid"], "poldq-overview")
+        # The dashboards, on the VPN and, for anonymous visitors, on the lab
+        # network, on either port ...
+        for client, base in [(hub, WALL_GRAFANA), (lab, "http://wall:3000"), (lab, "http://wall")]:
+            overview = json.loads(client.succeed(f"curl --silent --fail {base}/api/dashboards/uid/poldq-overview"))
+            t.assertEqual(overview["dashboard"]["uid"], "poldq-overview")
+        # ... read through the read-only data source, as a panel does ...
+        count = query_request("poldq-pg", "SELECT count(*)::float8 AS n FROM files")
+        reply = json.loads(lab.succeed(
+            "curl --silent --fail --header 'Content-Type: application/json'"
+            f" --data {shlex.quote(json.dumps(count))} {LAB_QUERY}"
+        ))
+        t.assertGreater(reply["results"]["A"]["frames"][0]["data"]["values"][0][0], 0)
         # ... and the alert rules with their states, which the wall display's
         # list of alerts reads. Grafana provisions them after it answers.
         def anonymous_rules(_last_try: bool) -> bool:
-            status, out = hub.execute(f"curl --silent --fail {WALL_GRAFANA}/api/prometheus/grafana/api/v1/rules")
+            status, out = lab.execute("curl --silent --fail http://wall:3000/api/prometheus/grafana/api/v1/rules")
             if status != 0:
                 return False
             found = json.loads(out)
@@ -1111,14 +1193,131 @@ pkgs.testers.runNixOSTest {
         retry(anonymous_rules, 120)
         # ... but not Grafana's administration.
         hub.fail(f"curl --silent --fail {WALL_GRAFANA}/api/admin/settings")
-        # The lab network reaches wall, but not Grafana: the firewall
-        # opens port 3000 on wg0 only. The same holds for hub outside the
-        # tunnel.
-        lab.succeed("ping -c 1 -W 2 wall")
-        lab.fail("curl --silent --fail --max-time 10 http://wall:3000/api/health")
-        hub.fail("curl --silent --fail --max-time 10 http://wall:3000/api/health")
+        lab.fail("curl --silent --fail http://wall:3000/api/admin/settings")
+        # The mode settings and the levitations are on page Calibration, for
+        # everyone to read; only the forms are kept from anonymous visitors.
+        page = json.loads(lab.succeed("curl --silent --fail http://wall:3000/api/dashboards/uid/poldq-calibration"))
+        t.assertIn("Mode settings", [panel["title"] for panel in page["dashboard"]["panels"]])
         # The machine itself (the wall display) uses 127.0.0.1.
         wall.succeed("curl --silent --fail http://127.0.0.1:3000/api/health")
+        # Grafana Live is off: browsers open no websocket.
+        frontend = json.loads(lab.succeed("curl --silent --fail http://wall:3000/api/frontend/settings"))
+        t.assertFalse(frontend["liveEnabled"])
+
+    with subtest("wall: only the VPN, or a login of a member of organisation Settings, changes the mode settings"):
+        wall.wait_for_unit("poldq-grafana-settings.service")
+        wall_sql(ADD_TEST_MODE, "poldq")
+        clients = {"lab": lab, "hub": hub, "wall": wall}
+        refused = [
+            # Anonymous, from the lab network: in the main organisation, which
+            # has no data source poldq-settings, whatever organisation the
+            # request names, on either port.
+            ("lab", LAB_QUERY, []),
+            ("lab", LAB_QUERY + "?orgId=2", ORG),
+            ("lab", "http://wall/api/ds/query", ORG),
+            # Headers that would make it the user of the VPN, or a visitor from it.
+            ("lab", LAB_QUERY, [*ORG, "--header", "X-Poldq-User: trusted-network",
+                                "--header", "X-Forwarded-For: ${hubVpn}", "--header", "X-Real-IP: ${hubVpn}"]),
+            ("lab", LAB_QUERY, [*ORG, "--header", "X-Poldq-User: admin"]),
+            # hub, but not through the VPN.
+            ("hub", LAB_QUERY, ORG),
+            # Through the VPN, but under a name that is not this machine's: what
+            # a page of another site in a browser on the VPN sends (DNS rebinding) ...
+            ("hub", VPN_QUERY, [*ORG, "--header", "Host: grafana.example.org"]),
+            # ... from a page of another site (Grafana's check of Origin) ...
+            ("hub", VPN_QUERY, [*ORG, "--header", "Origin: http://grafana.example.org"]),
+            # ... or with a login cookie that is not valid: a login counts, not the VPN.
+            ("hub", VPN_QUERY, [*ORG, "--cookie", "grafana_session=0123456789abcdef"]),
+            # The machine itself: the wall display, and any user of it, also
+            # to its own address on the VPN, or from that address.
+            ("wall", "http://127.0.0.1:3000/api/ds/query", ORG),
+            ("wall", VPN_QUERY, ORG),
+            ("wall", "http://127.0.0.1:3000/api/ds/query", [*ORG, "--interface", "${wallVpn}"]),
+        ]
+        for n, (name, url, options) in enumerate(refused):
+            t.assertEqual(f0_after(clients[name], url, 20.0 + n, *options), 10.0, f"{name} {url} {options}")
+        # The last two do reach Grafana, which takes them for an anonymous visitor.
+        for url, source in [
+            (f"{WALL_GRAFANA}/api/user", ""),
+            ("http://127.0.0.1:3000/api/user", "--interface ${wallVpn}"),
+        ]:
+            code = wall.succeed(f"curl --silent --output /dev/null --write-out '%{{http_code}}' {source} {url}")
+            t.assertEqual(code, "401", f"{url} {source}")
+
+        # Through the VPN, without a login, as Grafana's user trusted-network;
+        # on port 80 too.
+        user = json.loads(hub.succeed(f"curl --silent --fail {WALL_GRAFANA}/api/user"))
+        t.assertEqual(user["login"], "trusted-network")
+        t.assertEqual(f0_after(hub, VPN_QUERY, 11.0, *ORG), 11.0)
+        t.assertEqual(f0_after(hub, "http://${wallVpn}/api/ds/query", 12.0, *ORG), 12.0)
+        # trusted-network is one user for every visitor from the VPN. Grafana
+        # keeps the organisation a user switches to, which a link on any web
+        # page can do; but for this user a request that names no organisation
+        # stays in the main one, where the others find the dashboards.
+        hub.succeed(f"curl --silent --output /dev/null {WALL_GRAFANA}/profile/switch-org/2")
+        switched = json.loads(wall.succeed(f"{CURL} '{GRAFANA}/api/users/lookup?loginOrEmail=trusted-network'"))
+        t.assertEqual(switched["orgId"], 2)
+        hub.succeed(f"curl --silent --fail {WALL_GRAFANA}/api/dashboards/uid/poldq-overview")
+        # The page of the forms: there on the VPN; for an anonymous visitor
+        # Grafana asks for a login first.
+        hub.succeed(f"curl --silent --fail {IN_SETTINGS} {WALL_GRAFANA}/api/dashboards/uid/poldq-settings")
+        lab.fail(f"curl --silent --fail {IN_SETTINGS} http://wall:3000/api/dashboards/uid/poldq-settings")
+        to_login = lab.succeed(
+            "curl --silent --output /dev/null --write-out '%{http_code} %{redirect_url}'"
+            " 'http://wall:3000/d/poldq-settings?orgId=2'"
+        )
+        t.assertRegex(to_login, r"^302 http://wall:3000/login")
+
+        # People with an account, which the admin makes: a member of
+        # organisation Settings changes the settings from anywhere, on either
+        # port (a login cookie belongs to the host name, not the port); a
+        # login alone changes nothing.
+        def log_in(login: str) -> None:
+            """Log in on lab as a browser does; the cookie goes to /tmp/<login>."""
+            form = {"user": login, "password": login + "-password"}
+            lab.succeed(
+                f"curl --silent --fail --cookie-jar /tmp/{login} --header 'Content-Type: application/json'"
+                f" --data {shlex.quote(json.dumps(form))} http://wall:3000/login"
+            )
+
+        for login in ["member", "outsider"]:
+            account = {"name": login, "login": login, "password": login + "-password"}
+            wall.succeed(
+                f"{CURL} --header 'Content-Type: application/json'"
+                f" --data {shlex.quote(json.dumps(account))} {GRAFANA}/api/admin/users"
+            )
+            log_in(login)
+        membership = {"loginOrEmail": "member", "role": "Viewer"}
+        wall.succeed(
+            f"{CURL} --header 'Content-Type: application/json'"
+            f" --data {shlex.quote(json.dumps(membership))} {GRAFANA}/api/orgs/2/users"
+        )
+        t.assertEqual(f0_after(lab, LAB_QUERY, 13.0, *ORG, "--cookie", "/tmp/member"), 13.0)
+        t.assertEqual(f0_after(lab, "http://wall/api/ds/query", 14.0, *ORG, "--cookie", "/tmp/member"), 14.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 30.0, *ORG, "--cookie", "/tmp/outsider"), 14.0)
+        members = json.loads(wall.succeed(f"{CURL} {GRAFANA}/api/orgs/2/users"))
+        t.assertEqual(sorted(member["login"] for member in members), ["admin", "member", "trusted-network"])
+
+        # Grafana starts again, and poldq-grafana-settings with it, over what
+        # it made before: the same rules.
+        def settings_run() -> str:
+            return wall.succeed("systemctl show --property InvocationID --value poldq-grafana-settings.service").strip()
+
+        before = settings_run()
+        wall.succeed("systemctl restart grafana.service")
+        wall.wait_until_succeeds(
+            "systemctl is-active poldq-grafana-settings.service"
+            " && systemctl show --property InvocationID --value poldq-grafana-settings.service"
+            f" | grep -vqx {before}",
+            timeout=300,
+        )
+        t.assertNotEqual(settings_run(), before)
+        hub.wait_until_succeeds(f"curl --silent --fail {WALL_GRAFANA}/api/health", timeout=300)
+        t.assertEqual(f0_after(hub, VPN_QUERY, 15.0, *ORG), 15.0)
+        log_in("member")
+        t.assertEqual(f0_after(lab, LAB_QUERY, 16.0, *ORG, "--cookie", "/tmp/member"), 16.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 31.0, *ORG), 16.0)
+        wall_sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
 
     with subtest("wall: the wall display shows the dashboard and writes a picture of the screen"):
         wall.wait_for_unit("cage-tty1.service")
@@ -1184,5 +1383,11 @@ pkgs.testers.runNixOSTest {
         # recognition of a whole dashboard takes many minutes.)
         wall.sleep(30)
         wall.screenshot("wall-after-switch")
+
+    with subtest("wall: after the switch, changes still need the VPN or a login"):
+        wall_sql(ADD_TEST_MODE, "poldq")
+        t.assertEqual(f0_after(hub, VPN_QUERY, 17.0, *ORG), 17.0)
+        t.assertEqual(f0_after(lab, LAB_QUERY, 32.0, *ORG), 17.0)
+        wall_sql(f"DELETE FROM mode_settings WHERE name = '{TEST_MODE}'", "poldq")
   '';
 }

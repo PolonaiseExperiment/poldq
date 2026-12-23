@@ -1,0 +1,813 @@
+{
+  "uid": "poldq-settings",
+  "title": "POLONAISE DQ - Settings",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timepicker": {
+    "quick_ranges": [
+      {
+        "display": "Last 5 minutes",
+        "from": "now-5m",
+        "to": "now"
+      },
+      {
+        "display": "Last 15 minutes",
+        "from": "now-15m",
+        "to": "now"
+      },
+      {
+        "display": "Last 30 minutes",
+        "from": "now-30m",
+        "to": "now"
+      },
+      {
+        "display": "Last 1 hour",
+        "from": "now-1h",
+        "to": "now"
+      },
+      {
+        "display": "Last 3 hours",
+        "from": "now-3h",
+        "to": "now"
+      },
+      {
+        "display": "Last 6 hours",
+        "from": "now-6h",
+        "to": "now"
+      },
+      {
+        "display": "Last 12 hours",
+        "from": "now-12h",
+        "to": "now"
+      },
+      {
+        "display": "Last 24 hours",
+        "from": "now-24h",
+        "to": "now"
+      },
+      {
+        "display": "Last 2 days",
+        "from": "now-2d",
+        "to": "now"
+      },
+      {
+        "display": "Last 7 days",
+        "from": "now-7d",
+        "to": "now"
+      },
+      {
+        "display": "Last 30 days",
+        "from": "now-30d",
+        "to": "now"
+      },
+      {
+        "display": "Last 90 days",
+        "from": "now-90d",
+        "to": "now"
+      },
+      {
+        "display": "Last 6 months",
+        "from": "now-6M",
+        "to": "now"
+      },
+      {
+        "display": "Last 1 year",
+        "from": "now-1y",
+        "to": "now"
+      },
+      {
+        "display": "Last 2 years",
+        "from": "now-2y",
+        "to": "now"
+      },
+      {
+        "display": "Last 5 years",
+        "from": "now-5y",
+        "to": "now"
+      },
+      {
+        "display": "Yesterday",
+        "from": "now-1d/d",
+        "to": "now-1d/d"
+      },
+      {
+        "display": "Day before yesterday",
+        "from": "now-2d/d",
+        "to": "now-2d/d"
+      },
+      {
+        "display": "This day last week",
+        "from": "now-7d/d",
+        "to": "now-7d/d"
+      },
+      {
+        "display": "Previous week",
+        "from": "now-1w/w",
+        "to": "now-1w/w"
+      },
+      {
+        "display": "Previous month",
+        "from": "now-1M/M",
+        "to": "now-1M/M"
+      },
+      {
+        "display": "Previous year",
+        "from": "now-1y/y",
+        "to": "now-1y/y"
+      },
+      {
+        "display": "Today",
+        "from": "now/d",
+        "to": "now/d"
+      },
+      {
+        "display": "Today so far",
+        "from": "now/d",
+        "to": "now"
+      },
+      {
+        "display": "This week",
+        "from": "now/w",
+        "to": "now/w"
+      },
+      {
+        "display": "This week so far",
+        "from": "now/w",
+        "to": "now"
+      },
+      {
+        "display": "This month",
+        "from": "now/M",
+        "to": "now/M"
+      },
+      {
+        "display": "This month so far",
+        "from": "now/M",
+        "to": "now"
+      },
+      {
+        "display": "This year",
+        "from": "now/y",
+        "to": "now/y"
+      },
+      {
+        "display": "This year so far",
+        "from": "now/y",
+        "to": "now"
+      }
+    ]
+  },
+  "refresh": "",
+  "links": [
+    {
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/poldq-overview?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Overview",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Signal",
+      "url": "/d/poldq-signal?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Signal",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Timeline",
+      "url": "/d/poldq-timeline?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Timeline",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Storage",
+      "url": "/d/poldq-storage?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Storage",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Modes",
+      "url": "/d/poldq-modes?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Pre-calibration",
+      "url": "/d/poldq-precalibration?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    },
+    {
+      "type": "link",
+      "title": "Calibration",
+      "url": "/d/poldq-calibration?orgId=1",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": false,
+      "keepTime": false
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 11,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "type": "table",
+      "title": "Mode settings",
+      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the quality factor q are the calibration. 'missing': what the mode still lacks for its temperature (f0, conv_per_v, modal_mass) and for the temperature its force noise stands for (q as well). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. updated_at: when the row last changed. Current state: not affected by the time range or the run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    s.levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null",
+                      "result": {
+                        "text": "not known yet",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "half_width_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "conv_per_v"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "modal_mass"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "q"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 11,
+        "w": 7,
+        "x": 12,
+        "y": 0
+      },
+      "type": "volkovlabs-form-panel",
+      "title": "Edit mode settings",
+      "description": "Choose a mode, change its values and press Save. From then on the row is yours: neither the worker nor its configuration changes it again. New files use the values from the worker's next pass; files already stored keep their results until they are processed again (poldq-reprocess), except that the calibration applies to every file of the levitation at once. To let the worker detect f0 again, empty the f0 field and save. updated_by holds the login the browser sends with the change ('trusted-network' from a trusted network without a login); Grafana does not check it.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "6.3.6",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT s.levitation || '/' || s.name AS key FROM mode_settings s JOIN levitations l ON l.name = s.levitation ORDER BY l.since DESC, s.name"
+        }
+      ],
+      "options": {
+        "sync": false,
+        "initial": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst key = /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));\nconst levitation = key ? \"'\" + key[1] + \"'\" : 'NULL';\nconst name = key ? \"'\" + key[2] + \"'\" : 'NULL';\nreturn { levitation, name };",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "SELECT levitation || '/' || name AS key, f0_hz, half_width_hz, check_snr, conv_per_v, modal_mass, q\nFROM mode_settings\nWHERE levitation = ${payload.levitation} AND name = ${payload.name}"
+          },
+          "code": "",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "updateEnabled": "auto",
+        "update": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst key = /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)$/.exec(String(value.key ?? ''));\nconst levitation = key ? \"'\" + key[1] + \"'\" : 'NULL';\nconst name = key ? \"'\" + key[2] + \"'\" : 'NULL';\nconst optional = (raw, what) => {\n  const text = String(raw ?? '').trim();\n  const number = Number(text);\n  return text === '' ? 'NULL'\n    : (Number.isFinite(number) && number > 0 ? String(number) : \"'\" + what + \" must be empty or a positive number'\");\n};\nconst halfWidth = Number(value.half_width_hz);\nreturn {\n  levitation,\n  name,\n  f0_hz: optional(value.f0_hz, 'f0'),\n  half_width_hz: Number.isFinite(halfWidth) && halfWidth > 0 ? String(halfWidth)\n    : \"'half width must be a positive number of Hz'\",\n  check_snr: value.check_snr === true ? 'true' : 'false',\n  conv_per_v: optional(value.conv_per_v, 'calibration'),\n  modal_mass: optional(value.modal_mass, 'mass'),\n  q: optional(value.q, 'Q'),\n};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "UPDATE mode_settings\nSET f0_hz = ${payload.f0_hz},\n    half_width_hz = ${payload.half_width_hz},\n    check_snr = ${payload.check_snr},\n    conv_per_v = ${payload.conv_per_v},\n    modal_mass = ${payload.modal_mass},\n    q = ${payload.q},\n    source = CASE WHEN ${payload.f0_hz} IS NULL THEN 'auto' ELSE 'manual' END,\n    updated_at = now(),\n    updated_by = ${__user.login:sqlstring}\nWHERE levitation = ${payload.levitation} AND name = ${payload.name}\nRETURNING name"
+          },
+          "code": "const frames = (context.panel.response && context.panel.response.data) || [];\nif (!context.panel.response) {\n  return;\n}\nif (frames.some((frame) => frame.length > 0)) {\n  context.grafana.notifySuccess(['Mode settings', 'Saved. The worker uses it from its next pass.']);\n  context.grafana.refresh();\n} else {\n  context.grafana.notifyError(['Mode settings', 'Nothing saved: choose a mode first.']);\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": true
+        },
+        "resetAction": {
+          "mode": "initial",
+          "code": "",
+          "datasource": "",
+          "getPayload": "",
+          "payload": {},
+          "confirm": false
+        },
+        "buttonGroup": {
+          "orientation": "left",
+          "size": "md"
+        },
+        "submit": {
+          "variant": "primary",
+          "text": "Save",
+          "icon": "save",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "reset": {
+          "variant": "hidden",
+          "text": "Reset",
+          "icon": "process",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "saveDefault": {
+          "variant": "hidden",
+          "text": "Save Default",
+          "icon": "save"
+        },
+        "elements": [
+          {
+            "uid": "mode-settings-key",
+            "id": "key",
+            "title": "Levitation/mode",
+            "type": "select",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "The mode to change.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "optionsSource": "Query",
+            "options": [],
+            "allowCustomValue": false,
+            "queryOptions": {
+              "source": "A",
+              "value": "key",
+              "label": "key"
+            }
+          },
+          {
+            "uid": "mode-settings-f0_hz",
+            "id": "f0_hz",
+            "title": "f0 (Hz)",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Centre frequency. Empty: not known, the worker detects it.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "f0_hz"
+          },
+          {
+            "uid": "mode-settings-half_width_hz",
+            "id": "half_width_hz",
+            "title": "Half width (Hz)",
+            "type": "number",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "The peak is searched within f0 +- this.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": 0.5,
+            "min": 0.001,
+            "fieldName": "half_width_hz"
+          },
+          {
+            "uid": "mode-settings-check_snr",
+            "id": "check_snr",
+            "title": "Check SNR",
+            "type": "boolean",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Whether a weak line makes a file warn.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": false,
+            "fieldName": "check_snr"
+          },
+          {
+            "uid": "mode-settings-conv_per_v",
+            "id": "conv_per_v",
+            "title": "Calibration (m/V)",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Motion per volt, e.g. 2e-7 (rad/V with a moment of inertia as mass). Empty: not known, no temperature.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "conv_per_v"
+          },
+          {
+            "uid": "mode-settings-modal_mass",
+            "id": "modal_mass",
+            "title": "Mass (kg)",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Modal mass, e.g. 1e-6. Empty: not known, no temperature.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "modal_mass"
+          },
+          {
+            "uid": "mode-settings-q",
+            "id": "q",
+            "title": "Quality factor Q",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Frequency over the width of the resonance, e.g. 1e6; empty: not known, no temperature from the force noise.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": "",
+            "fieldName": "q"
+          }
+        ],
+        "layout": {
+          "variant": "single",
+          "sections": [],
+          "padding": 10,
+          "orientation": "horizontal",
+          "sectionVariant": "default"
+        },
+        "confirmModal": {
+          "title": "Save mode settings",
+          "body": "New files use these values from the worker's next pass; the calibration applies to every file of the levitation at once.",
+          "columns": {
+            "include": [
+              "name",
+              "oldValue",
+              "newValue"
+            ],
+            "name": "Field",
+            "oldValue": "Old value",
+            "newValue": "New value"
+          },
+          "confirm": "Save",
+          "cancel": "Cancel",
+          "elementDisplayMode": "all"
+        },
+        "elementValueChanged": "if (context.element.id === 'key' && context.panel.initialRequest) {\n  context.panel.initialRequest();\n}"
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 11,
+        "w": 5,
+        "x": 19,
+        "y": 0
+      },
+      "type": "volkovlabs-form-panel",
+      "title": "Begin a levitation",
+      "description": "The frequencies of the modes change every time the magnet is cooled down. Give the new levitation a name and the time it began; the worker then processes the files from that time on again, takes the strongest lines as the modes, the lowest as mode1, and measures those files once more with them. Then check the frequencies and set the calibration in 'Edit mode settings'. A name that exists moves the start of that levitation; a levitation entered by mistake is put out of use by a start far in the future. 'default' holds the data before the first levitation and cannot move, and every levitation begins after 1970.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-settings"
+      },
+      "pluginVersion": "6.3.6",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-settings"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT name FROM levitations ORDER BY since DESC"
+        }
+      ],
+      "options": {
+        "sync": false,
+        "initial": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "return {};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "SELECT name FROM levitations WHERE name IS NULL"
+          },
+          "code": "",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": false
+        },
+        "updateEnabled": "auto",
+        "update": {
+          "method": "datasource",
+          "datasource": "poldq-settings",
+          "url": "",
+          "header": [],
+          "contentType": "application/json",
+          "payloadMode": "custom",
+          "getPayload": "const value = {};\ncontext.panel.elements.forEach((element) => { value[element.id] = element.value; });\nconst name = String(value.name ?? '').trim();\nconst since = String(value.since ?? '').trim();\nreturn {\n  name: /^[A-Za-z0-9_.-]+$/.test(name) && name !== 'default' ? \"'\" + name + \"'\" : \"''\",\n  since: /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}$/.test(since) ? \"'\" + since + \" Europe/Berlin'\"\n    : \"'the time must look like 2030-03-10 14:00'\",\n};",
+          "payload": {
+            "refId": "A",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "poldq-settings"
+            },
+            "editorMode": "code",
+            "rawQuery": true,
+            "format": "table",
+            "rawSql": "INSERT INTO levitations (name, since, updated_by)\nVALUES (${payload.name}, ${payload.since}, ${__user.login:sqlstring})\nON CONFLICT (name) DO UPDATE SET since = EXCLUDED.since, updated_by = EXCLUDED.updated_by\nRETURNING name"
+          },
+          "code": "const frames = (context.panel.response && context.panel.response.data) || [];\nif (!context.panel.response) {\n  return;\n}\nif (frames.some((frame) => frame.length > 0)) {\n  context.grafana.notifySuccess(['Levitation', 'Saved. The worker processes the files after its start again.']);\n  context.grafana.refresh();\n} else {\n  context.grafana.notifyError(['Levitation', 'Nothing saved.']);\n}",
+          "highlight": false,
+          "highlightColor": "red",
+          "confirm": true
+        },
+        "resetAction": {
+          "mode": "initial",
+          "code": "",
+          "datasource": "",
+          "getPayload": "",
+          "payload": {},
+          "confirm": false
+        },
+        "buttonGroup": {
+          "orientation": "left",
+          "size": "md"
+        },
+        "submit": {
+          "variant": "primary",
+          "text": "Save",
+          "icon": "save",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "reset": {
+          "variant": "hidden",
+          "text": "Reset",
+          "icon": "process",
+          "foregroundColor": "",
+          "backgroundColor": ""
+        },
+        "saveDefault": {
+          "variant": "hidden",
+          "text": "Save Default",
+          "icon": "save"
+        },
+        "elements": [
+          {
+            "uid": "mode-settings-name",
+            "id": "name",
+            "title": "Name",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "Letters, digits, '_', '.' and '-'. A name that exists moves the start of that levitation; 'default' cannot move.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          },
+          {
+            "uid": "mode-settings-since",
+            "id": "since",
+            "title": "Since",
+            "type": "string",
+            "labelWidth": 14,
+            "width": null,
+            "tooltip": "When it began, Central European time, like 2030-03-10 14:00.",
+            "section": "",
+            "unit": "",
+            "hidden": false,
+            "value": ""
+          }
+        ],
+        "layout": {
+          "variant": "single",
+          "sections": [],
+          "padding": 10,
+          "orientation": "horizontal",
+          "sectionVariant": "default"
+        },
+        "confirmModal": {
+          "title": "Begin a levitation",
+          "body": "Every file from this time on is processed again, with new modes.",
+          "columns": {
+            "include": [
+              "name",
+              "oldValue",
+              "newValue"
+            ],
+            "name": "Field",
+            "oldValue": "Old value",
+            "newValue": "New value"
+          },
+          "confirm": "Save",
+          "cancel": "Cancel",
+          "elementDisplayMode": "all"
+        },
+        "elementValueChanged": ""
+      }
+    }
+  ]
+}

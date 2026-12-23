@@ -227,6 +227,18 @@
       "targetBlank": false,
       "includeVars": true,
       "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Calibration",
+      "url": "/d/poldq-calibration",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
     }
   ],
   "templating": {
@@ -343,6 +355,27 @@
           "format": "table",
           "rawSql": "WITH x AS (\n    SELECT m.t, coalesce(to_char(s.f0_hz, 'FM9990.0') || ' Hz', m.mode) AS mode, m.drive_v2_per_s AS drive,\n           m.step_noise_v2_per_s AS noise, s.f0_hz, f.levitation, m.mode AS name\n    FROM modes m\n    JOIN files f USING (path)\n    JOIN mode_settings s ON s.levitation = f.levitation AND s.name = m.mode\n        WHERE $__timeFilter(m.t)\n          AND f.run IN (${run:sqlstring})\n          AND m.mode IN (${mode:sqlstring})\n      AND m.drive_v2_per_s IS NOT NULL\n),\nusual AS (\n    SELECT levitation, name,\n           percentile_cont(0.5) WITHIN GROUP (ORDER BY drive + noise) / ln(2.0::float8)\n           - avg(noise) AS drive\n    FROM x\n    GROUP BY levitation, name\n),\ntimes AS (\n    SELECT x.t, x.mode, x.f0_hz, x.drive / usual.drive AS times\n    FROM x\n    JOIN usual USING (levitation, name)\n    WHERE usual.drive > 0\n)\nSELECT t AS \"time\",\n       'kick: ' || string_agg(mode || ' ' || round(times)::text || 'x', ', ' ORDER BY f0_hz) AS text\nFROM times\nWHERE times >= 5\nGROUP BY t\nHAVING max(times) > 20\nORDER BY t DESC\nLIMIT 100"
         }
+      },
+      {
+        "name": "Gaps",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "#808080",
+        "target": {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    t_start - gap_before_s * interval '1 second' AS \"time\",\n    t_start AS \"timeEnd\",\n    'no data for ' || CASE\n        WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'\n        WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'\n        ELSE round(gap_before_s::numeric / 3600, 1) || ' h'\n    END AS text\nFROM file_timeline\nWHERE gap_before_s > 5\n  AND run IN (${run:sqlstring})\n  AND t_start >= $__timeFrom()::timestamptz\n  AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz\nORDER BY 1"
+        }
       }
     ]
   },
@@ -406,7 +439,7 @@
       "id": 2,
       "gridPos": {
         "h": 3,
-        "w": 6,
+        "w": 5,
         "x": 3,
         "y": 0
       },
@@ -499,8 +532,8 @@
       "id": 3,
       "gridPos": {
         "h": 3,
-        "w": 3,
-        "x": 9,
+        "w": 2,
+        "x": 8,
         "y": 0
       },
       "type": "stat",
@@ -597,8 +630,8 @@
       "id": 4,
       "gridPos": {
         "h": 3,
-        "w": 5,
-        "x": 12,
+        "w": 4,
+        "x": 10,
         "y": 0
       },
       "type": "stat",
@@ -748,12 +781,12 @@
       "gridPos": {
         "h": 3,
         "w": 3,
-        "x": 17,
+        "x": 14,
         "y": 0
       },
       "type": "stat",
       "title": "Calibration",
-      "description": "The modes of the levitation of the newest file that starts in the time range, among the chosen runs (table mode_settings): 'modes', how many it has, and 'calibrated', how many of them have a calibration. A mode temperature needs two numbers per mode: conv_per_v, the motion per volt (metres, or radians for a rotational mode), and modal_mass, the modal mass in kg (for a rotational mode the moment of inertia); the temperature that the force noise stands for needs the quality factor Q as well. Type them in 'Edit mode settings' on dashboard POLONAISE DQ - Signal; dashboard POLONAISE DQ - Modes then shows the temperature and the force noise of each calibrated mode. Everything on this page is in volts and hertz and needs no calibration.",
+      "description": "The modes of the levitation of the newest file that starts in the time range, among the chosen runs (table mode_settings): 'modes', how many it has, and 'calibrated', how many of them have a calibration. A mode temperature needs two numbers per mode: conv_per_v, the motion per volt (metres, or radians for a rotational mode), and modal_mass, the modal mass in kg (for a rotational mode the moment of inertia); the temperature that the force noise stands for needs the quality factor Q as well. Type them in 'Edit mode settings' on page Settings (linked from dashboard Calibration); dashboard POLONAISE DQ - Modes then shows the temperature and the force noise of each calibrated mode. Everything on dashboard POLONAISE DQ - Pre-calibration is in volts and hertz and needs no calibration.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -827,6 +860,85 @@
       "id": 6,
       "gridPos": {
         "h": 3,
+        "w": 3,
+        "x": 17,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Mode lines",
+      "description": "Whether the lines of the modes are where their frequency settings say, in the newest file that starts in the time range, among the chosen runs (the file of 'Amplitude spectrum of the newest file' on dashboard POLONAISE DQ - Pre-calibration), for the modes of its levitation that have an f0. A mode is in place when its line stands 15 dB or more above the median of its search window (the median SNR of its chunks in that file). 'N of M in place': N of those M modes are. When at least half of them are not, and the worker found lines in that file within 2 Hz of their f0 and outside every search window of the levitation (table 'Detected lines' on dashboard POLONAISE DQ - Signal: the strongest lines of each file), the tile turns red and reads 'moved:' with the frequencies of those lines, in the order of the modes' f0: the magnet was probably levitated anew. Then enter the new levitation from the time the lines moved with 'Begin a levitation' on page Settings (linked from dashboard Calibration), and compare the frequencies the worker then takes with these in 'Edit mode settings'. A single weak mode beside some other line is common and is not reported. 'no tracked mode': no mode of the levitation has an f0 yet; the worker fills them in from the detected lines.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH newest AS (\n    SELECT path, levitation\n    FROM files\n    WHERE path IN (\n        SELECT n.path\n        FROM files n\n        JOIN spectra USING (path)\n        WHERE $__timeFilter(n.t_start)\n          AND n.run IN (${run:sqlstring})\n        ORDER BY n.t_start DESC\n        LIMIT 1\n    )\n),\ntracked AS (\n    SELECT\n        s.f0_hz,\n        coalesce((\n            SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db)\n            FROM modes m\n            WHERE m.path = newest.path\n              AND m.mode = s.name\n        ) >= 15, false) AS found,\n        (\n            SELECT d.f_hz\n            FROM detected_lines d\n            WHERE d.path = newest.path\n              AND abs(d.f_hz - s.f0_hz) <= 2\n              AND NOT EXISTS (\n                  SELECT 1\n                  FROM mode_settings w\n                  WHERE w.levitation = newest.levitation\n                    AND abs(d.f_hz - w.f0_hz) <= w.half_width_hz\n              )\n            ORDER BY d.rank\n            LIMIT 1\n        ) AS now_hz\n    FROM newest\n    JOIN mode_settings s ON s.levitation = newest.levitation\n    WHERE s.f0_hz IS NOT NULL\n)\nSELECT\n    CASE\n        WHEN count(tracked.f0_hz) = 0 THEN 'no tracked mode'\n        WHEN 2 * count(*) FILTER (WHERE NOT found) >= count(*)\n             AND count(now_hz) FILTER (WHERE NOT found) > 0\n        THEN 'moved: ' || string_agg(to_char(now_hz, 'FM9990.00'), ', ' ORDER BY f0_hz)\n                              FILTER (WHERE NOT found) || ' Hz'\n        ELSE count(*) FILTER (WHERE found) || ' of ' || count(*) || ' in place'\n    END AS lines\nFROM newest\nLEFT JOIN tracked ON true\nGROUP BY newest.path"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no file in range"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lines"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "/^moved/",
+                      "result": {
+                        "color": "red",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^lines$/",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": false
+      }
+    },
+    {
+      "id": 7,
+      "gridPos": {
+        "h": 3,
         "w": 4,
         "x": 20,
         "y": 0
@@ -856,7 +968,7 @@
       }
     },
     {
-      "id": 7,
+      "id": 8,
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -865,7 +977,7 @@
       },
       "type": "timeseries",
       "title": "Mode amplitude (rms of the line, volts)",
-      "description": "For each tracked mode, the rms of its line in the SQUID signal: the square root of the line power, which is the PSD of a 60 s Hann chunk summed over the strongest bin in the mode's window and two bins on each side (column line_power_v2). Each point is the rms over one time bucket (square root of the mean power). The noise in those 5 bins is included, so a mode that is not there reads as the noise level. The line stops where a bucket has no data. Filtered by the Mode variable. If every mode rises at the same moment, look at 'SQUID readout (inferred)': a jump in the readout makes the line powers of its chunk read high. If one mode falls to the noise level, its line may have left the search window: compare 'Detected lines' with 'Mode settings' on dashboard POLONAISE DQ - Signal.",
+      "description": "For each tracked mode, the rms of its line in the SQUID signal: the square root of the line power, which is the PSD of a 60 s Hann chunk summed over the strongest bin in the mode's window and two bins on each side (column line_power_v2). Each point is the rms over one time bucket (square root of the mean power). The noise in those 5 bins is included, so a mode that is not there reads as the noise level. The line stops where a bucket has no data. Filtered by the Mode variable. If every mode rises at the same moment, look at 'SQUID readout (inferred)': a jump in the readout makes the line powers of its chunk read high. If one mode falls to the noise level, its line may have left the search window: compare 'Detected lines' on dashboard POLONAISE DQ - Signal with 'Mode settings' on dashboard POLONAISE DQ - Calibration. The tile 'Mode lines' says when most lines have moved.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1019,7 +1131,7 @@
       "interval": "2m"
     },
     {
-      "id": 8,
+      "id": 9,
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -1028,7 +1140,7 @@
       },
       "type": "xychart",
       "title": "Amplitude spectrum of the newest file",
-      "description": "The amplitude spectral density (the square root of the Welch PSD) of the newest file that starts in the time range, among the chosen runs, on a log axis against a linear frequency axis from 0 Hz to 1.3 times the highest frequency setting f0 of the file's levitation, rounded up to 50 Hz (500 Hz while no mode has an f0). In a frequency window f min takes the place of 0 Hz and f max that of the upper end; with f max empty, an f min at or above the upper end shows all from there up. 'median of the time range' (grey, behind) is the median, per frequency bin, over the files of the same run and sample rate that start in the time range, the newest 200 of them at most. The dashed vertical lines stand at the f0 of the modes of the file's levitation that lie in the range drawn, each in the colour of its mode in 'Mode amplitude' (the mode whose name ends in the number N, 1 to 6, has the N-th colour; another mode has no line). The stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about half a percent of the frequency apart: near 100 Hz about half a hertz, the default half width of a search window. So a line of the spectrum that stands beside its marker means that the mode has moved by a hertz or so, as after a new levitation, and its frequency setting needs an update: in 'Edit mode settings' on dashboard POLONAISE DQ - Signal, or with a new levitation ('Begin a levitation' there). A smaller move, such as a mode leaving its search window, shows in 'Mode frequency, deviation from median' and in the table 'Modes in the newest hour'. A strong line without a marker is a mode that is not tracked, or another line, such as one of a cooler. The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (a log axis to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
+      "description": "The amplitude spectral density (the square root of the Welch PSD) of the newest file that starts in the time range, among the chosen runs, on a log axis against a linear frequency axis from 0 Hz to 1.3 times the highest frequency setting f0 of the file's levitation, rounded up to 50 Hz (500 Hz while no mode has an f0). In a frequency window f min takes the place of 0 Hz and f max that of the upper end; with f max empty, an f min at or above the upper end shows all from there up. 'median of the time range' (grey, behind) is the median, per frequency bin, over the files of the same run and sample rate that start in the time range, the newest 200 of them at most. The dashed vertical lines stand at the f0 of the modes of the file's levitation that lie in the range drawn, each in the colour of its mode in 'Mode amplitude' (the mode whose name ends in the number N, 1 to 6, has the N-th colour; another mode has no line). The stored spectrum is thinned to log-spaced points (metrics.spectrum_points) about half a percent of the frequency apart: near 100 Hz about half a hertz, the default half width of a search window. So a line of the spectrum that stands beside its marker means that the mode has moved by a hertz or so, as after a new levitation, and its frequency setting needs an update: in 'Edit mode settings' on page Settings (linked from dashboard Calibration), or with a new levitation ('Begin a levitation' there). A smaller move, such as a mode leaving its search window, shows in 'Mode frequency, deviation from median' and in the table 'Modes in the newest hour'. A strong line without a marker is a mode that is not tracked, or another line, such as one of a cooler. The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (the amplitude axis, on a log scale, to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1349,7 +1461,7 @@
       }
     },
     {
-      "id": 9,
+      "id": 10,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1358,7 +1470,7 @@
       },
       "type": "timeseries",
       "title": "Mode frequency, deviation from median",
-      "description": "Peak frequency of each tracked mode minus the median of that mode over the time range, taken per levitation: a new levitation moves every mode by a large step, which would flatten the plot. Only chunks in which the line stands 15 dB or more above the median of its search window count (its SNR), so a mode that is not there does not draw the noise of its window. Each point is the mean over one time bucket; the line stops where a bucket has no data. No legend: the colours are those of 'Mode amplitude', and the tooltip names each line. A mode that drifts by a good part of its half width (the search window is f0 +- the half width) is about to leave the window. A mode whose points stop, or that stays at f0 +- its half width, has left it: look for its line in the spectrum and set its f0 anew in 'Edit mode settings' on dashboard POLONAISE DQ - Signal. Filtered by the Mode variable.",
+      "description": "Peak frequency of each tracked mode minus the median of that mode over the time range, taken per levitation: a new levitation moves every mode by a large step, which would flatten the plot. Only chunks in which the line stands 15 dB or more above the median of its search window count (its SNR), so a mode that is not there does not draw the noise of its window. Each point is the mean over one time bucket; the line stops where a bucket has no data. No legend: the colours are those of 'Mode amplitude', and the tooltip names each line. A mode that drifts by a good part of its half width (the search window is f0 +- the half width) is about to leave the window. A mode whose points stop, or that stays at f0 +- its half width, has left it: look for its line in the spectrum and set its f0 anew in 'Edit mode settings' on page Settings (linked from dashboard Calibration). Filtered by the Mode variable.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1508,7 +1620,7 @@
       "interval": "2m"
     },
     {
-      "id": 10,
+      "id": 11,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1573,7 +1685,7 @@
       "interval": "2m"
     },
     {
-      "id": 11,
+      "id": 12,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1582,7 +1694,7 @@
       },
       "type": "xychart",
       "title": "Low-frequency spectrum of the newest file",
-      "description": "The low end of the spectrum of the newest file that starts in the time range, among the chosen runs, at the resolution of one chunk (1/60 Hz by default): the springs of the vibration isolation and the lines of a pulse-tube cooler (its frequency and every multiple of it) stand side by side. 'run median' is the median over the newest 100 files of the same run and sample rate that start in the time range. A spring line well above the median means that this spring is moving more than usual; its motion can reach the modes above it. The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (a log axis to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
+      "description": "The low end of the spectrum of the newest file that starts in the time range, among the chosen runs (a file shorter than one chunk has no such spectrum and is passed over), at the resolution of one chunk (1/60 Hz by default): the springs of the vibration isolation and the lines of a pulse-tube cooler (its frequency and every multiple of it) stand side by side. 'run median' is the median over the newest 100 files of the same run and sample rate that start in the time range. A spring line well above the median means that this spring is moving more than usual; its motion can reach the modes above it. The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a number of hertz, such as 15 or 12,5. This panel then shows only what lies in the window, and its axes fit that (the amplitude axis, on a log scale, to whole powers of ten). A box that is empty, or holds anything but such a number, leaves its end as it is, and a window with nothing in it is ignored.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1598,7 +1710,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "WITH chosen AS (\n    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    WHERE f.path IN (\n        SELECT n.path\n        FROM files n\n        JOIN spectra USING (path)\n        WHERE $__timeFilter(n.t_start)\n          AND n.run IN (${run:sqlstring})\n        ORDER BY n.t_start DESC\n        LIMIT 1\n    )\n),\nnewest AS (\n    SELECT l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 100\n),\nmed AS (\n    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd\n    FROM newest n\n    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)\n    GROUP BY u.i\n),\nsel AS (\n    SELECT u.i, (u.i - 1) * c.df_hz AS freq_hz, u.psd\n    FROM chosen c\n    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)\n    WHERE (u.i - 1) * c.df_hz >= 0.2\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, 'infinity') AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n)\nSELECT\n    sel.freq_hz,\n    sqrt(nullif(sel.psd, 0)) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nCROSS JOIN shown\nLEFT JOIN med USING (i)\nWHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\nORDER BY sel.i"
+          "rawSql": "WITH chosen AS (\n    SELECT f.run, round(f.fs_hz) AS fs, l.df_hz, l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    WHERE f.path IN (\n        SELECT n.path\n        FROM files n\n        JOIN spectra_low USING (path)\n        WHERE $__timeFilter(n.t_start)\n          AND n.run IN (${run:sqlstring})\n        ORDER BY n.t_start DESC\n        LIMIT 1\n    )\n),\nnewest AS (\n    SELECT l.psd\n    FROM files f\n    JOIN spectra_low l USING (path)\n    JOIN chosen c ON c.run = f.run AND c.fs = round(f.fs_hz) AND c.df_hz = l.df_hz\n    WHERE $__timeFilter(f.t_start)\n    ORDER BY f.t_start DESC\n    LIMIT 100\n),\nmed AS (\n    SELECT u.i, percentile_cont(0.5) WITHIN GROUP (ORDER BY u.psd) AS psd\n    FROM newest n\n    CROSS JOIN LATERAL unnest(n.psd) WITH ORDINALITY AS u (psd, i)\n    GROUP BY u.i\n),\nsel AS (\n    SELECT u.i, (u.i - 1) * c.df_hz AS freq_hz, u.psd\n    FROM chosen c\n    CROSS JOIN LATERAL unnest(c.psd) WITH ORDINALITY AS u (psd, i)\n    WHERE (u.i - 1) * c.df_hz >= 0.2\n),\nasked AS (\n    SELECT\n        fallback,\n        coalesce(CASE WHEN a > b THEN b ELSE a END * 0.999999, 0) AS lo,\n        coalesce(CASE WHEN a > b THEN a ELSE b END * 1.000001, 'infinity') AS hi\n    FROM (\n        SELECT\n            false AS fallback,\n            replace((regexp_match(${fmin:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS a,\n            replace((regexp_match(${fmax:sqlstring}, '^\\s*([0-9]{1,9}(?:[.,][0-9]{0,9})?|[.,][0-9]{1,9})\\s*$'))[1], ',', '.')::float8 AS b\n        UNION ALL\n        SELECT true, NULL, NULL\n    ) AS typed\n),\nshown AS (\n    SELECT lo, hi\n    FROM asked\n    WHERE fallback\n       OR EXISTS (SELECT 1 FROM sel WHERE sel.freq_hz <= asked.hi AND sel.freq_hz >= asked.lo)\n    ORDER BY fallback\n    LIMIT 1\n)\nSELECT\n    sel.freq_hz,\n    sqrt(nullif(sel.psd, 0)) AS \"this file\",\n    sqrt(nullif(med.psd, 0)) AS \"run median\"\nFROM sel\nCROSS JOIN shown\nLEFT JOIN med USING (i)\nWHERE sel.freq_hz <= shown.hi AND sel.freq_hz >= shown.lo\nORDER BY sel.i"
         }
       ],
       "fieldConfig": {
@@ -1694,7 +1806,7 @@
       }
     },
     {
-      "id": 12,
+      "id": 13,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1770,7 +1882,7 @@
       "maxDataPoints": 300
     },
     {
-      "id": 13,
+      "id": 14,
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1779,7 +1891,7 @@
       },
       "type": "table",
       "title": "Modes in the newest hour",
-      "description": "Per mode and levitation, over the newest hour of that levitation in the time range: how the modes are now, and how they were at the end of an earlier levitation. The newest levitation comes first, then the order of the frequency settings; nothing here needs a calibration. 'mode': its frequency setting f0 and its name. 'f': the median measured peak frequency; far from f0, the line is near the edge of its search window or has left it. 'rms (V)': the square root of the mean line power, as in 'Mode amplitude'. 'SNR': the median peak over the median PSD of the search window; about 8 dB means no line, 15 dB or more a clear one. The frequency settings are in 'Mode settings' on dashboard POLONAISE DQ - Signal.",
+      "description": "Per mode and levitation, over the newest hour of that levitation in the time range: how the modes are now, and how they were at the end of an earlier levitation. The newest levitation comes first, then the order of the frequency settings; nothing here needs a calibration. 'mode': its frequency setting f0 and its name. 'f': the median measured peak frequency; far from f0, the line is near the edge of its search window or has left it. 'rms (V)': the square root of the mean line power, as in 'Mode amplitude'. 'SNR': the median peak over the median PSD of the search window; about 8 dB means no line, 15 dB or more a clear one. 'P / quiet', quiet or not: the mean line power of the newest hour over that of the quietest 2 hours of the last day, the 24 hours up to the newest chunk, as far as they lie in the time range; it is also the ratio of the temperatures. The day is cut into windows of 2 hours counted back from the newest chunk, and a window counts when its chunks span 1 hour or more and its line is clear (median SNR of 15 dB or more). About 1: as quiet as the quietest hours of the day; 10: ten times the energy; below 1: the newest hour is quieter still. A dash: no such window. The frequency settings are in 'Mode settings' on dashboard POLONAISE DQ - Calibration.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -1795,7 +1907,7 @@
           "editorMode": "code",
           "rawQuery": true,
           "format": "table",
-          "rawSql": "SELECT\n    coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS mode,\n    m.levitation,\n    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS \"f (Hz)\",\n    sqrt(avg(m.line_power_v2)) AS \"rms (V)\",\n    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS \"SNR (dB)\"\nFROM (\n    SELECT\n        m.mode, m.t, m.freq_hz, m.line_power_v2, m.snr_db, f.levitation,\n        max(m.t) OVER (PARTITION BY f.levitation) AS newest\n    FROM modes m\n    JOIN files f USING (path)\n    WHERE $__timeFilter(m.t)\n      AND f.run IN (${run:sqlstring})\n      AND m.mode IN (${mode:sqlstring})\n) AS m\nJOIN mode_settings s ON s.levitation = m.levitation AND s.name = m.mode\nJOIN levitations l ON l.name = m.levitation\nWHERE m.t > m.newest - interval '1 hour'\nGROUP BY m.levitation, l.since, m.mode, s.f0_hz\nORDER BY l.since DESC, s.f0_hz NULLS LAST, m.mode"
+          "rawSql": "WITH sel AS (\n    SELECT\n        m.mode, m.t, m.freq_hz, m.line_power_v2, m.snr_db, f.levitation,\n        max(m.t) OVER (PARTITION BY f.levitation) AS newest\n    FROM modes m\n    JOIN files f USING (path)\n    WHERE $__timeFilter(m.t)\n      AND f.run IN (${run:sqlstring})\n      AND m.mode IN (${mode:sqlstring})\n),\nquiet AS (\n    SELECT levitation, mode, min(p) AS p\n    FROM (\n        SELECT levitation, mode, avg(line_power_v2) AS p\n        FROM sel\n        WHERE t > newest - interval '1 day'\n        GROUP BY levitation, mode, floor(extract(epoch FROM newest - t) / 7200)\n        HAVING max(t) - min(t) >= interval '60 minutes'\n           AND percentile_cont(0.5) WITHIN GROUP (ORDER BY snr_db) >= 15\n    ) AS windows\n    GROUP BY levitation, mode\n)\nSELECT\n    coalesce(to_char(s.f0_hz, 'FM9990.00') || ' Hz', 'f0 not known') || ' (' || m.mode || ')' AS mode,\n    m.levitation,\n    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS \"f (Hz)\",\n    sqrt(avg(m.line_power_v2)) AS \"rms (V)\",\n    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS \"SNR (dB)\",\n    avg(m.line_power_v2) / nullif(min(q.p), 0) AS \"P / quiet\"\nFROM sel m\nJOIN mode_settings s ON s.levitation = m.levitation AND s.name = m.mode\nJOIN levitations l ON l.name = m.levitation\nLEFT JOIN quiet q ON q.levitation = m.levitation AND q.mode = m.mode\nWHERE m.t > m.newest - interval '1 hour'\nGROUP BY m.levitation, l.since, m.mode, s.f0_hz\nORDER BY l.since DESC, s.f0_hz NULLS LAST, m.mode"
         }
       ],
       "fieldConfig": {
@@ -1811,6 +1923,18 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "levitation"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "f (Hz)"
             },
             "properties": [
@@ -1820,7 +1944,7 @@
               },
               {
                 "id": "custom.width",
-                "value": 95
+                "value": 85
               }
             ]
           },
@@ -1859,6 +1983,30 @@
                 "value": 85
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P / quiet"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
           }
         ]
       },
@@ -1868,7 +2016,7 @@
       }
     },
     {
-      "id": 14,
+      "id": 15,
       "gridPos": {
         "h": 8,
         "w": 8,

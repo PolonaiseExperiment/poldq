@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generate every Grafana file of poldq: six dashboards and the alert rules.
+"""Generate every Grafana file of poldq: seven dashboards, the page of the
+forms and the alert rules.
 
     python grafana/build.py           write the files
     python grafana/build.py --check   exit 1 if the committed files are stale
@@ -13,19 +14,24 @@ Output (committed; never edit by hand, edit this file and re-run):
     grafana/dashboards/modes.json      uid poldq-modes      the wall display: modes, readout
     grafana/dashboards/precalibration.json  uid poldq-precalibration
                                        the wall display before a calibration
+    grafana/dashboards/calibration.json  uid poldq-calibration
+                                       the settings of the modes, what a
+                                       temperature still needs
     grafana/alerting/rules.json        four alert rules, group "poldq"
+    grafana/settings/settings.json     uid poldq-settings   the two forms, in organisation
+                                       Settings (see SETTINGS_ORG_ID)
 
 Standard library only. All table and column names come from
 src/poldq/schema.sql. Check the SQL with:
-    python -m poldq.sqlcheck grafana/dashboards grafana/alerting
+    python -m poldq.sqlcheck grafana/dashboards grafana/alerting grafana/settings
 
 How to read this file: each dashboard is one function near the bottom. It is
 a list of `d.row(height, panel, panel, ...)` calls. Panels are made by seven
 helpers (stat, timeseries, table, state_timeline, heatmap, xychart, barchart)
-plus form() for the two plugin panels and alerts_panel() for Grafana's list of
-alerts, and each panel carries its SQL as a multi-line string right next to
-it. `Dashboard.row` gives out panel ids and grid positions, so two panels can
-never share an id or overlap.
+plus form() for the two plugin panels, alerts_panel() for Grafana's list of
+alerts and calibration_notes() for the one text, and each panel carries its
+SQL as a multi-line string right next to it. `Dashboard.row` gives out panel
+ids and grid positions, so two panels can never share an id or overlap.
 
 Grafana rules the code depends on, read in the sources of Grafana (13.3.1,
 13.0.13) and of the PostgreSQL datasource plugin:
@@ -65,6 +71,9 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 DASHBOARD_DIR = HERE / "dashboards"
 ALERTING_DIR = HERE / "alerting"
+# Not provisioned with the dashboards: the NixOS module puts it into another
+# organisation (SETTINGS_ORG_ID below).
+SETTINGS_DIR = HERE / "settings"
 
 # --- names shared with the NixOS module ----------------------------------------
 # Read-only datasource (PostgreSQL role grafana): every variable and alert,
@@ -72,6 +81,7 @@ ALERTING_DIR = HERE / "alerting"
 DATASOURCE = {"type": "grafana-postgresql-datasource", "uid": "poldq-pg"}
 # Datasource of the two forms, the only panels that write (PostgreSQL role
 # poldq_settings: it may change mode_settings and add or move a levitation).
+# Only the organisation of the forms has it (SETTINGS_ORG_ID below).
 SETTINGS_DATASOURCE = {"type": "grafana-postgresql-datasource", "uid": "poldq-settings"}
 # Business Forms panel plugin; the NixOS module pins this version.
 FORM_PANEL = "volkovlabs-form-panel"
@@ -89,7 +99,27 @@ DASHBOARDS = {
     "storage": ("poldq-storage", "POLONAISE DQ - Storage"),
     "modes": ("poldq-modes", "POLONAISE DQ - Modes"),
     "precalibration": ("poldq-precalibration", "POLONAISE DQ - Pre-calibration"),
+    "calibration": ("poldq-calibration", "POLONAISE DQ - Calibration"),
 }
+# Grafana lets every user of an organisation, an anonymous one too, send any
+# query to any datasource of that organisation (permissions per datasource
+# are Grafana Enterprise's). So the forms and their datasource live in an
+# organisation of their own. Its members reach it: people the admin made
+# members, after logging in, and visitors from a trusted network, as the
+# Grafana user TRUSTED_LOGIN without logging in. Anonymous visitors, the wall
+# display among them, stay in the main organisation, which has the read-only
+# datasource alone. The NixOS module (nix/module.nix) makes that organisation
+# with this id and name, and puts the datasource and the page into it.
+MAIN_ORG_ID = 1
+SETTINGS_ORG_ID = 2
+SETTINGS_ORG_NAME = "Settings"
+TRUSTED_LOGIN = "trusted-network"
+# The page of the forms, the only dashboard of that organisation.
+SETTINGS_PAGE = {"settings": ("poldq-settings", "POLONAISE DQ - Settings")}
+SETTINGS_URL = f"/d/{SETTINGS_PAGE['settings'][0]}?orgId={SETTINGS_ORG_ID}"
+SETTINGS_TITLE = SETTINGS_PAGE["settings"][1].split(" - ")[-1]
+# Where a text sends people to the forms: dashboard Calibration links to them.
+FORMS_AT = f"on page {SETTINGS_TITLE} (linked from dashboard {DASHBOARDS['calibration'][1].split(' - ')[-1]})"
 
 # --- Grafana facts (see the module docstring) --------------------------------
 # The version of the classic dashboard JSON that Grafana 13 writes.
@@ -267,7 +297,7 @@ READOUT_STATES = [
 ]
 # Most time buckets a readout timeline asks for (maxDataPoints). A state much
 # shorter than a pixel does not show: one 60 s chunk out of lock in a day
-# drawn 400 px wide (the wall's strip) is 0.3 px. A bucket of about 1/300 of
+# drawn 320 px wide (the wall's strip) is 0.2 px. A bucket of about 1/300 of
 # the time range (5 minutes in a day) is more than 1 px there.
 READOUT_BUCKETS = 300
 
@@ -290,6 +320,18 @@ KICK_ALSO = 5
 # takes no step of the force there (MIN_STEP_SNR_DB of src/poldq/metrics.py,
 # a test compares them), and the pre-calibration wall draws no frequency.
 LINE_SNR_DB = 15.0
+# "The lines have moved" (lines_tile()): a mode whose line is below
+# LINE_SNR_DB in the newest file has moved to a line that the worker found in
+# that file (table detected_lines) within LINE_MOVE_HZ of its f0, outside every
+# search window of its levitation. The tile says so only when at least half
+# of the modes are gone: one weak mode beside some other line is common.
+LINE_MOVE_HZ = 2.0
+# "Quiet or not": the line power of the newest hour against that of the
+# quietest QUIET_HOURS of the last day, in windows counted back from the
+# newest chunk; a window counts when its chunks span half of it or more and
+# its line is clear (median SNR of LINE_SNR_DB or more): a window without
+# the line holds only the noise of the search window, far below any line.
+QUIET_HOURS = 2
 
 
 # --- Q per mode, from the volts alone (Q_SQL) -----------------------------------------
@@ -1174,7 +1216,7 @@ class Dashboard:
 
     def __init__(self, key: str, *, time_from: str, refresh: str, variables: list[dict]):
         self.key = key
-        self.uid, self.title = DASHBOARDS[key]
+        self.uid, self.title = {**DASHBOARDS, **SETTINGS_PAGE}[key]
         self.time_from = time_from
         self.refresh = refresh
         self.variables = variables
@@ -1183,7 +1225,8 @@ class Dashboard:
         self._y = 0
 
     def annotate(self, name: str, query: str, color: str) -> None:
-        """Vertical marks on every time axis: rows (time, text)."""
+        """Marks on every time axis: rows (time, text), or (time, "timeEnd",
+        text) for a region from time to timeEnd."""
         self.annotations.append({"name": name, "datasource": DATASOURCE, "enable": True, "hide": False,
                                  "iconColor": color, "target": target(query, "table")})
 
@@ -1204,10 +1247,14 @@ class Dashboard:
         self._y += height
 
     def json(self) -> dict:
+        # From the page of the forms back into the main organisation, without
+        # its time range (the dashboards have their own) and variables (it has none).
+        back = self.key in SETTINGS_PAGE
         links = [
-            {"type": "link", "title": title.split(" - ")[-1], "url": f"/d/{uid}",
+            {"type": "link", "title": title.split(" - ")[-1],
+             "url": f"/d/{uid}" + (f"?orgId={MAIN_ORG_ID}" if back else ""),
              "icon": "dashboard", "tooltip": title, "tags": [], "asDropdown": False,
-             "targetBlank": False, "includeVars": True, "keepTime": True}
+             "targetBlank": False, "includeVars": not back, "keepTime": not back}
             for uid, title in DASHBOARDS.values() if uid != self.uid
         ]
         return {
@@ -1228,6 +1275,29 @@ class Dashboard:
             "annotations": {"list": self.annotations},
             "panels": self.panels,
         }
+
+
+def annotate_gaps(d: Dashboard) -> None:
+    # Gaps: a grey region where no file of a chosen run holds data, from the
+    # end of one file to the start of the next of its run, when that is longer
+    # than GAP_TOLERANCE_S (view file_timeline, where such a gap starts a new
+    # segment). The plots have no points there; the region says why.
+    d.annotate("Gaps", color=VERDICT_COLORS["unknown"], query=f"""
+        SELECT
+            t_start - gap_before_s * interval '1 second' AS "time",
+            t_start AS "timeEnd",
+            'no data for ' || CASE
+                WHEN gap_before_s < 120 THEN round(gap_before_s::numeric) || ' s'
+                WHEN gap_before_s < 7200 THEN round(gap_before_s::numeric / 60) || ' min'
+                ELSE round(gap_before_s::numeric / 3600, 1) || ' h'
+            END AS text
+        FROM file_timeline
+        WHERE gap_before_s > {GAP_TOLERANCE_S:g}
+          AND run IN (${{run:sqlstring}})
+          AND t_start >= $__timeFrom()::timestamptz
+          AND t_start - gap_before_s * interval '1 second' <= $__timeTo()::timestamptz
+        ORDER BY 1
+    """)
 
 
 # =============================================================================
@@ -1533,6 +1603,7 @@ def band_sql(aggregate: str, name: str) -> str:
 
 def overview() -> Dashboard:
     d = Dashboard("overview", time_from="now-24h", refresh="1m", variables=[var_run()])
+    annotate_gaps(d)
 
     d.row(
         4,
@@ -1896,7 +1967,8 @@ CHUNK_SQL = """
 # Two boxes at the top of the page, "f min (Hz)" and "f max (Hz)"
 # (var_window()), set a frequency window: the spectrogram and the spectra
 # show only what lies in it, and their axes fit what is left (a log axis
-# to whole powers of ten, see xychart()).
+# to whole powers of ten, see xychart(): the amplitude axis, and on the
+# log-log spectrum the frequency axis too).
 #
 # What is typed is never cast as it is: a regular expression first takes
 # out a plain number, at most 9 digits on each side of one decimal point
@@ -1962,10 +2034,13 @@ def frequency_window(items: str, low: str, high: str | None = None, *, top: str 
                                  inside=in_window(f"{items}.{low}", f"{items}.{high or low}", "asked")))
 
 
-def window_words(*, bands: bool = False) -> str:
-    """What the boxes do, in the description of each panel that follows them."""
+def window_words(*, bands: bool = False, log_x: bool = False) -> str:
+    """What the boxes do, in the description of each panel that follows them;
+    `log_x` for a spectrum whose frequency axis is on a log scale too."""
+    log = "both axes" if log_x else "the amplitude axis"
     shown = ("the bands that reach into the window. The bands are wide, so a narrow window shows few rows"
-             if bands else "what lies in the window, and its axes fit that (a log axis to whole powers of ten)")
+             if bands else f"what lies in the window, and its axes fit that ({log}, on a log scale, to whole "
+                           "powers of ten)")
     return ("The boxes 'f min (Hz)' and 'f max (Hz)' at the top of the page set a frequency window: type a "
             f"number of hertz, such as 15 or 12,5. This panel then shows only {shown}. A box that is empty, "
             "or holds anything but such a number, leaves its end as it is, and a window with nothing in it "
@@ -2093,6 +2168,11 @@ LOW_SPECTRUM_SQL = """
 
 
 def low_frequency_spectrum(*, w: int, file: FileChoice) -> dict:
+    # A file shorter than one chunk has a spectrum but no low-frequency one:
+    # the newest file is the newest that has one, or the panel would be empty
+    # whenever data taking stops in the middle of a file.
+    paths = file.paths.replace("JOIN spectra USING (path)", "JOIN spectra_low USING (path)")
+    short = " (a file shorter than one chunk has no such spectrum and is passed over)" if paths != file.paths else ""
     return xychart(
         f"Low-frequency spectrum of {file.name}",
         w=w,
@@ -2104,7 +2184,7 @@ def low_frequency_spectrum(*, w: int, file: FileChoice) -> dict:
         log_x=False,
         colors={"this file": SERIES_COLOR, "run median": VERDICT_COLORS["unknown"]},
         description=(
-            f"The low end of the spectrum of {file.words}, at "
+            f"The low end of the spectrum of {file.words}{short}, at "
             "the resolution of one chunk (1/60 Hz by default): the springs of the "
             "vibration isolation and the lines of a pulse-tube cooler (its frequency and "
             "every multiple of it) stand side by side. 'run median' is the median over "
@@ -2112,7 +2192,7 @@ def low_frequency_spectrum(*, w: int, file: FileChoice) -> dict:
             "range. A spring line well above the median means that this spring is moving "
             "more than usual; its motion can reach the modes above it. " + window_words()
         ),
-        query=sql(LOW_SPECTRUM_SQL.format(paths=file.paths)) + ",\n" + frequency_window("sel", "freq_hz") + "\n"
+        query=sql(LOW_SPECTRUM_SQL.format(paths=paths)) + ",\n" + frequency_window("sel", "freq_hz") + "\n"
         + sql(f"""
             SELECT
                 sel.freq_hz,
@@ -2296,6 +2376,7 @@ def linear_spectrum(file: FileChoice, line: str, *, w: int, colours_in: str, set
 def signal() -> Dashboard:
     d = Dashboard("signal", time_from="now-24h", refresh="5m",
                   variables=[var_run(), var_mode(), var_file(), var_clicked(), *var_window()])
+    annotate_gaps(d)
 
     d.row(
         7,
@@ -2672,7 +2753,7 @@ def signal() -> Dashboard:
             FILE_VARIABLE, "this file",
             w=14,
             colours_in="the plots of the modes above",
-            settings_in="at the bottom of this page",
+            settings_in=FORMS_AT,
             moves_in="'Mode frequency, deviation from median'",
             use=(
                 "To see the file of a point of a plot with one line per mode, here or on dashboards "
@@ -2699,7 +2780,7 @@ def signal() -> Dashboard:
                 "linear, and it marks the modes. 'run median' is the median, per frequency bin, over "
                 "the files of the same run and sample rate that start in the time range, and over the "
                 f"newest {MEDIAN_SPECTRUM_FILES} of them if there are more ('median of the time range' "
-                "on the left). " + window_words()
+                "on the left). " + window_words(log_x=True)
             ),
             query=file_spectrum(FILE_VARIABLE) + ",\n" + frequency_window("sel", "freq_hz") + "\n" + sql(f"""
                 SELECT
@@ -2763,7 +2844,8 @@ def signal() -> Dashboard:
                 "The strongest narrow lines the worker found in the mean spectrum of each "
                 "file, one point per line at the start of the file; 'rank 01' is the "
                 "strongest. A mode shows as a row of points at one frequency. Use it to "
-                "choose f0 in 'Edit mode settings'. Times in Central European time."
+                f"choose f0 in 'Edit mode settings' {FORMS_AT}. Times in Central "
+                "European time."
             ),
             # Two digits, so that the series sort by rank. lpad cuts a longer
             # text, so a rank of 100 or more keeps all of its digits.
@@ -2780,53 +2862,120 @@ def signal() -> Dashboard:
             """,
         ),
     )
+    return d
 
+
+def mode_settings_table(*, w: int, datasource: dict) -> dict:
+    """The rows the forms change; on the page of the forms through their own
+    datasource, the only one of that organisation."""
+    panel = table(
+        "Mode settings",
+        w=w,
+        description=(
+            "The modes of each levitation (tables mode_settings and levitations), the "
+            "newest levitation first, as the worker uses them from its next pass. A "
+            "levitation lasts from 'since' (Central European time) until the next one "
+            "begins. f0 empty: not known yet; the worker fills it from the detected lines "
+            "(source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the "
+            "quality factor q are the calibration. 'missing': what the mode still lacks for "
+            "its temperature (f0, conv_per_v, modal_mass) and for the temperature its force "
+            "noise stands for (q as well). updated_by: 'config', the row follows the "
+            "worker's configuration; 'poldq', the worker made the row or found the "
+            "frequency, and the configuration still wins where it gives a value; else the "
+            "Grafana login sent with a change on page Settings (not checked; "
+            f"'{TRUSTED_LOGIN}' from a trusted network without a login), and then nothing "
+            "else changes the row. updated_at: when the row last changed. Current state: "
+            "not affected by the time range or the run."
+        ),
+        query=f"""
+            SELECT
+                s.levitation,
+                {local_time("l.since")} AS since,
+                s.name,
+                s.f0_hz,
+                s.half_width_hz,
+                s.check_snr,
+                s.conv_per_v,
+                s.modal_mass,
+                s.q,
+                coalesce(nullif(concat_ws(', ',
+                    CASE WHEN s.f0_hz IS NULL THEN 'f0' END,
+                    CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,
+                    CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,
+                    CASE WHEN s.q IS NULL THEN 'q (for T force)' END
+                ), ''), 'nothing') AS missing,
+                s.source,
+                s.updated_by,
+                {local_time("s.updated_at")} AS updated_at
+            FROM mode_settings s
+            JOIN levitations l ON l.name = s.levitation
+            ORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name
+        """,
+        overrides=[
+            override("f0_hz", {"unit": "suffix:Hz", "decimals": 4, "mappings": [
+                {"type": "special", "options": {
+                    "match": "null",
+                    "result": {"text": "not known yet", "index": 0},
+                }}]}),
+            override("half_width_hz", {"unit": "suffix:Hz"}),
+            override("conv_per_v", {"unit": "sci", "decimals": 2}),
+            override("modal_mass", {"unit": "sci", "decimals": 2}),
+            override("q", {"unit": "sci", "decimals": 2}),
+        ],
+    )
+    panel["datasource"] = datasource
+    for query in panel["targets"]:
+        query["datasource"] = datasource
+    return panel
+
+
+def calibration_notes(*, w: int) -> dict:
+    """Where the forms are, for those who may use them, and the formulas."""
+    return {
+        "w": w,
+        "type": "text",
+        "title": "Changing the settings, and the formulas",
+        "description": "The forms are on a page of their own, in Grafana's organisation "
+                       f"{SETTINGS_ORG_NAME}; anonymous visitors cannot reach it. The formulas "
+                       "are those of view mode_temperature.",
+        "pluginVersion": PLUGIN_VERSION,
+        "options": {
+            "mode": "markdown",
+            "code": {"language": "plaintext", "showLineNumbers": False, "showMiniMap": False},
+            "content": sql(f"""
+                The mode settings and the levitations are changed on page
+                [{SETTINGS_TITLE}]({SETTINGS_URL}), with 'Edit mode settings' and
+                'Begin a levitation'. Grafana opens it after a login with an account
+                that its admin has made a member of organisation {SETTINGS_ORG_NAME},
+                and without a login from a network this machine trusts (a VPN, for
+                example). Everyone else sees the tables of this page, which hold the
+                same rows.
+
+                Per mode, with P the line power (V^2), f its measured frequency, D the
+                power the force feeds into it per second (V^2/s), c = conv_per_v,
+                M = modal_mass, k_B the Boltzmann constant:
+
+                - temperature: T = M (2 pi f)^2 c^2 P / k_B
+                - force noise: S_F = 4 M (M (2 pi f)^2 c^2) D
+                - temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)
+                - quality factor: Q = pi f tau, tau the ring-down time of the amplitude
+
+                conv_per_v is the motion per **recorded** volt: it holds for the gain of
+                the readout at which it was found. Nothing records the gain yet, so enter
+                a change of gain as a new levitation, from the time of the change; give
+                it the conv_per_v of the new gain, and check the f0 that the worker then
+                fills in.
+            """),
+        },
+    }
+
+
+def settings() -> Dashboard:
+    """The page of the forms, in organisation Settings (see SETTINGS_ORG_ID)."""
+    d = Dashboard("settings", time_from="now-24h", refresh="", variables=[])
     d.row(
         11,
-        table(
-            "Mode settings",
-            w=12,
-            description=(
-                "The modes of each levitation (tables mode_settings and levitations), the "
-                "newest levitation first, as the worker uses them from its next pass. A "
-                "levitation lasts from 'since' (Central European time) until the next one "
-                "begins. f0 empty: not known yet; the worker fills it from the detected lines "
-                "(source auto). updated_by: 'config', the row follows the worker's "
-                "configuration; 'poldq', the worker made the row or found the frequency, and "
-                "the configuration still wins where it gives a value; else the Grafana login "
-                "sent with the change (not checked), and then nothing else changes the row. "
-                "conv_per_v (m/V), modal_mass (kg) and the quality factor q are the "
-                "calibration. Current state: not affected by the time range or the run."
-            ),
-            query=f"""
-                SELECT
-                    s.levitation,
-                    {local_time("l.since")} AS since,
-                    s.name,
-                    s.f0_hz,
-                    s.half_width_hz,
-                    s.check_snr,
-                    s.conv_per_v,
-                    s.modal_mass,
-                    s.q,
-                    s.source,
-                    s.updated_by
-                FROM mode_settings s
-                JOIN levitations l ON l.name = s.levitation
-                ORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name
-            """,
-            overrides=[
-                override("f0_hz", {"unit": "suffix:Hz", "decimals": 4, "mappings": [
-                    {"type": "special", "options": {
-                        "match": "null",
-                        "result": {"text": "not known yet", "index": 0},
-                    }}]}),
-                override("half_width_hz", {"unit": "suffix:Hz"}),
-                override("conv_per_v", {"unit": "sci", "decimals": 2}),
-                override("modal_mass", {"unit": "sci", "decimals": 2}),
-                override("q", {"unit": "sci", "decimals": 2}),
-            ],
-        ),
+        mode_settings_table(w=12, datasource=SETTINGS_DATASOURCE),
         mode_settings_form(
             "Edit mode settings",
             w=7,
@@ -2836,10 +2985,9 @@ def signal() -> Dashboard:
                 "use the values from the worker's next pass; files already stored keep their "
                 "results until they are processed again (poldq-reprocess), except that the "
                 "calibration applies to every file of the levitation at once. To let the "
-                "worker detect f0 again, empty the f0 field and save. Anyone who can open "
-                "this dashboard can save here: every Grafana user, role Viewer included, and "
-                "with anonymous access anyone who reaches Grafana. updated_by holds the login "
-                "the browser sends with the change; Grafana does not check it."
+                "worker detect f0 again, empty the f0 field and save. updated_by holds the "
+                f"login the browser sends with the change ('{TRUSTED_LOGIN}' from a trusted "
+                "network without a login); Grafana does not check it."
             ),
         ),
         levitation_form(
@@ -2854,8 +3002,7 @@ def signal() -> Dashboard:
                 "settings'. A name that exists moves the start of that levitation; a "
                 "levitation entered by mistake is put out of use by a start far in the "
                 "future. 'default' holds the data before the first levitation and cannot "
-                "move, and every levitation begins after 1970. Anyone who can open this "
-                "dashboard can save here."
+                "move, and every levitation begins after 1970."
             ),
         ),
     )
@@ -2869,6 +3016,7 @@ def signal() -> Dashboard:
 
 def timeline() -> Dashboard:
     d = Dashboard("timeline", time_from="now-30d", refresh="5m", variables=[var_run()])
+    annotate_gaps(d)
 
     d.row(
         8,
@@ -3026,6 +3174,7 @@ COMPRESSION_SQL = """
 
 def storage() -> Dashboard:
     d = Dashboard("storage", time_from="now-30d", refresh="5m", variables=[var_run()])
+    annotate_gaps(d)
 
     d.row(
         5,
@@ -3285,6 +3434,133 @@ def runs_shown_tile(*, w: int) -> dict:
     )
 
 
+def calibration_tile(*, w: int) -> dict:
+    return stat(
+        "Calibration",
+        w=w,
+        wide_layout=False,
+        no_value="no file in range",
+        description=(
+            "The modes of the levitation of the newest file that starts in the time "
+            "range, among the chosen runs (table mode_settings): 'modes', how many it "
+            "has, and 'calibrated', how many of them have a calibration. A mode "
+            "temperature needs two numbers per mode: conv_per_v, the motion per volt "
+            "(metres, or radians for a rotational mode), and modal_mass, the modal mass in "
+            "kg (for a rotational mode the moment of inertia); the temperature that the "
+            "force noise stands for needs the quality factor Q as well. Type them in "
+            f"'Edit mode settings' {FORMS_AT}; dashboard {DASHBOARDS['modes'][1]} then "
+            "shows the temperature and the force noise of each calibrated mode. Everything "
+            f"on dashboard {DASHBOARDS['precalibration'][1]} is in volts and hertz and "
+            "needs no calibration."
+        ),
+        # One row per levitation, so no row without a file in the range.
+        query="""
+            WITH newest AS (
+                SELECT levitation
+                FROM files
+                WHERE $__timeFilter(t_start)
+                  AND run IN (${run:sqlstring})
+                ORDER BY t_start DESC
+                LIMIT 1
+            )
+            SELECT
+                count(s.name)::float8 AS modes,
+                count(s.name) FILTER (WHERE s.conv_per_v IS NOT NULL
+                                        AND s.modal_mass IS NOT NULL)::float8 AS calibrated
+            FROM newest
+            LEFT JOIN mode_settings s ON s.levitation = newest.levitation
+            GROUP BY newest.levitation
+        """,
+        overrides=[override("modes", {"unit": "none"}), override("calibrated", {"unit": "none"})],
+    )
+
+
+# The text of tile 'Mode lines', for the file of the wall's spectra
+# (NEWEST_FILE) and the modes of its levitation that have an f0: per mode
+# whether its line is there (`found`) and the strongest line of the file
+# within LINE_MOVE_HZ of f0 that lies in no search window of the levitation
+# (`now_hz`). A file without such modes still gives a row, no file none.
+LINES_SQL = """
+    WITH newest AS (
+        SELECT path, levitation
+        FROM files
+        WHERE path IN ({paths})
+    ),
+    tracked AS (
+        SELECT
+            s.f0_hz,
+            coalesce((
+                SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db)
+                FROM modes m
+                WHERE m.path = newest.path
+                  AND m.mode = s.name
+            ) >= {snr:g}, false) AS found,
+            (
+                SELECT d.f_hz
+                FROM detected_lines d
+                WHERE d.path = newest.path
+                  AND abs(d.f_hz - s.f0_hz) <= {move:g}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM mode_settings w
+                      WHERE w.levitation = newest.levitation
+                        AND abs(d.f_hz - w.f0_hz) <= w.half_width_hz
+                  )
+                ORDER BY d.rank
+                LIMIT 1
+            ) AS now_hz
+        FROM newest
+        JOIN mode_settings s ON s.levitation = newest.levitation
+        WHERE s.f0_hz IS NOT NULL
+    )
+    SELECT
+        CASE
+            WHEN count(tracked.f0_hz) = 0 THEN 'no tracked mode'
+            WHEN 2 * count(*) FILTER (WHERE NOT found) >= count(*)
+                 AND count(now_hz) FILTER (WHERE NOT found) > 0
+            THEN 'moved: ' || string_agg(to_char(now_hz, 'FM9990.00'), ', ' ORDER BY f0_hz)
+                                  FILTER (WHERE NOT found) || ' Hz'
+            ELSE count(*) FILTER (WHERE found) || ' of ' || count(*) || ' in place'
+        END AS lines
+    FROM newest
+    LEFT JOIN tracked ON true
+    GROUP BY newest.path
+"""
+# Red for moved lines, else the text colour. A regex mapping without a text
+# keeps the text (getValueMappingResult in valueMappings.ts, 13.3.2).
+MOVED = [{"type": "regex",
+          "options": {"pattern": "/^moved/", "result": {"color": VERDICT_COLORS["bad"], "index": 0}}}]
+
+
+def lines_tile(*, w: int) -> dict:
+    return stat(
+        "Mode lines",
+        w=w,
+        text_mode="value",
+        wide_layout=False,
+        fields="/^lines$/",
+        no_value="no file in range",
+        description=(
+            "Whether the lines of the modes are where their frequency settings say, in "
+            f"{NEWEST_FILE.words} (the file of 'Amplitude spectrum of the newest file' on dashboard "
+            f"{DASHBOARDS['precalibration'][1]}), for the modes of its levitation that have an f0. A "
+            f"mode is in place when its line stands {LINE_SNR_DB:g} dB or more above the median of its "
+            "search window (the median SNR of its chunks in that file). 'N of M in place': N of those M "
+            "modes are. When at least half of them are not, and the worker found lines in that file "
+            f"within {LINE_MOVE_HZ:g} Hz of their f0 and outside every search window of the levitation "
+            f"(table 'Detected lines' on dashboard {DASHBOARDS['signal'][1]}: the strongest lines of "
+            "each file), the tile turns red and reads 'moved:' with the frequencies of those lines, in "
+            "the order of the modes' f0: the magnet was probably levitated anew. Then enter the new "
+            f"levitation from the time the lines moved with 'Begin a levitation' {FORMS_AT}, and "
+            "compare the frequencies the worker then takes with these in 'Edit mode settings'. A single "
+            "weak mode beside some other line is common and is not reported. 'no tracked mode': no "
+            "mode of the levitation has an f0 yet; the worker fills them in from the detected lines."
+        ),
+        query=LINES_SQL.format(paths=NEWEST_FILE.paths, snr=LINE_SNR_DB, move=LINE_MOVE_HZ),
+        overrides=[override("lines", {"mappings": MOVED})],
+    )
+
+
 # Grafana's own list of alert rules: it reads their states from Grafana, so it
 # has no query. Read in public/app/plugins/panel/alertlist of Grafana 13.3.2:
 # with nothing to list it says "No alerts matching filters". A rule takes about
@@ -3359,8 +3635,9 @@ def mode_amplitude(*, w: int) -> dict:
             "Filtered by the Mode variable. If every mode rises at the same moment, look "
             "at 'SQUID readout (inferred)': a jump in the readout makes the line powers "
             "of its chunk read high. If one mode falls to the noise level, its line may "
-            "have left the search window: compare 'Detected lines' with 'Mode settings' "
-            f"on dashboard {DASHBOARDS['signal'][1]}."
+            f"have left the search window: compare 'Detected lines' on dashboard {DASHBOARDS['signal'][1]} "
+            f"with 'Mode settings' on dashboard {DASHBOARDS['calibration'][1]}. The tile 'Mode lines' "
+            "says when most lines have moved."
         ),
         # The filter of MODE_WHERE, written out: this query stands further
         # left than those it is made for, and the generated JSON keeps its
@@ -3413,6 +3690,7 @@ def mass_spring_bands(*, w: int) -> dict:
 def modes() -> Dashboard:
     d = Dashboard("modes", time_from="now-24h", refresh="1m", variables=[var_run(), var_mode()])
     annotate_kicks(d)
+    annotate_gaps(d)
 
     # The wall display: a monitor of 1920 x 1200 shows this dashboard in
     # kiosk mode to people a few metres away, without scrolling. The rows
@@ -3424,18 +3702,19 @@ def modes() -> Dashboard:
     #
     # Temperature first: it is what the page is for.
 
-    # The strip: what is shown, the readout, whether data still comes in, and
-    # which alerts fire. Its tiles are short and wide, so they keep the name
-    # above the value (wide_layout False, see stat()); Worker and Newest data
-    # are the overview's tiles. The alert list is 4 units wide: on this screen
-    # that is too narrow for Grafana's link text beside a rule's name (it hides
-    # it below 320 px), which leaves the name the most room.
+    # The strip: what is shown, the readout, whether data still comes in,
+    # whether the lines of the modes are where they were, and which alerts
+    # fire. Its tiles are short and wide, so they keep the name above the
+    # value (wide_layout False, see stat()); Worker and Newest data are the
+    # overview's tiles. The alert list is 4 units wide: on this screen that is
+    # too narrow for Grafana's link text beside a rule's name (it hides it
+    # below 320 px), which leaves the name the most room.
     d.row(
         3,
         runs_shown_tile(w=3),
-        readout_timeline(w=6, legend=False),
-        newest_data_tile(w=3, text_mode="value", wide_layout=False),
-        worker_tile(w=5, wide_layout=False),
+        readout_timeline(w=5, legend=False),
+        newest_data_tile(w=2, text_mode="value", wide_layout=False),
+        worker_tile(w=4, wide_layout=False),
         stat(
             "FLAC copies",
             w=3,
@@ -3471,6 +3750,7 @@ def modes() -> Dashboard:
                 override("failed", FAILED_COPIES),
             ],
         ),
+        lines_tile(w=3),
         alerts_panel(w=4),
     )
     d.row(
@@ -3488,7 +3768,7 @@ def modes() -> Dashboard:
                 "energy of the mode in units of k_B, from the line power P (V^2, as in the "
                 "amplitude panel), the measured frequency f, and the calibration of the mode "
                 "in its levitation (conv in m/V, modal mass M in kg; table 'Mode settings' on "
-                f"dashboard {DASHBOARDS['signal'][1]}). A mode without a calibration has no "
+                f"dashboard {DASHBOARDS['calibration'][1]}). A mode without a calibration has no "
                 "line. Each point is the mean over one time bucket. The energy of a thermal "
                 "mode changes over about half its ring-down time (hours for Q ~ 1e6), so a "
                 "single point scatters by about 100 %; the level over many hours is the "
@@ -3582,7 +3862,7 @@ def modes() -> Dashboard:
                 "the worker chose the strongest free line, which need not be a mode; drive it "
                 "to confirm, then save its frequency. Empty cells: no calibration. The "
                 "frequencies and calibrations are in 'Mode settings' on dashboard "
-                f"{DASHBOARDS['signal'][1]}."
+                f"{DASHBOARDS['calibration'][1]}."
             ),
             # The force noise is used twice: worked out once, in the subquery.
             query=f"""
@@ -3825,6 +4105,7 @@ def precalibration() -> Dashboard:
                   variables=[var_run(), var_mode(), *var_window()])
 
     annotate_kicks(d)
+    annotate_gaps(d)
 
     # The second wall display, for a run whose calibration is not known yet:
     # everything on it is in volts and hertz, from what the worker stores
@@ -3835,47 +4116,11 @@ def precalibration() -> Dashboard:
     d.row(
         3,
         runs_shown_tile(w=3),
-        readout_timeline(w=6, legend=False),
-        newest_data_tile(w=3, text_mode="value", wide_layout=False),
-        worker_tile(w=5, wide_layout=False),
-        stat(
-            "Calibration",
-            w=3,
-            wide_layout=False,
-            no_value="no file in range",
-            description=(
-                "The modes of the levitation of the newest file that starts in the time "
-                "range, among the chosen runs (table mode_settings): 'modes', how many it "
-                "has, and 'calibrated', how many of them have a calibration. A mode "
-                "temperature needs two numbers per mode: conv_per_v, the motion per volt "
-                "(metres, or radians for a rotational mode), and modal_mass, the modal mass in "
-                "kg (for a rotational mode the moment of inertia); the temperature that the "
-                "force noise stands for needs the quality factor Q as well. Type them in "
-                f"'Edit mode settings' on dashboard {DASHBOARDS['signal'][1]}; dashboard "
-                f"{DASHBOARDS['modes'][1]} then shows the temperature and the force noise of "
-                "each calibrated mode. Everything on this page is in volts and hertz and needs "
-                "no calibration."
-            ),
-            # One row per levitation, so no row without a file in the range.
-            query="""
-                WITH newest AS (
-                    SELECT levitation
-                    FROM files
-                    WHERE $__timeFilter(t_start)
-                      AND run IN (${run:sqlstring})
-                    ORDER BY t_start DESC
-                    LIMIT 1
-                )
-                SELECT
-                    count(s.name)::float8 AS modes,
-                    count(s.name) FILTER (WHERE s.conv_per_v IS NOT NULL
-                                            AND s.modal_mass IS NOT NULL)::float8 AS calibrated
-                FROM newest
-                LEFT JOIN mode_settings s ON s.levitation = newest.levitation
-                GROUP BY newest.levitation
-            """,
-            overrides=[override("modes", {"unit": "none"}), override("calibrated", {"unit": "none"})],
-        ),
+        readout_timeline(w=5, legend=False),
+        newest_data_tile(w=2, text_mode="value", wide_layout=False),
+        worker_tile(w=4, wide_layout=False),
+        calibration_tile(w=3),
+        lines_tile(w=3),
         alerts_panel(w=4),
     )
     d.row(
@@ -3885,7 +4130,7 @@ def precalibration() -> Dashboard:
             NEWEST_FILE, "newest file",
             w=12,
             colours_in="'Mode amplitude'",
-            settings_in=f"on dashboard {DASHBOARDS['signal'][1]}",
+            settings_in=FORMS_AT,
             moves_in="'Mode frequency, deviation from median' and in the table 'Modes in the newest hour'",
         ),
     )
@@ -3913,8 +4158,8 @@ def precalibration() -> Dashboard:
                 "half width (the search window is f0 +- the half width) is about to leave the "
                 "window. A mode whose points stop, or that stays at f0 +- its half width, has "
                 "left it: look for its line in the spectrum and set its f0 anew in 'Edit mode "
-                f"settings' on dashboard {DASHBOARDS['signal'][1]}. Filtered by the Mode "
-                "variable."
+                f"settings' {FORMS_AT}. "
+                "Filtered by the Mode variable."
             ),
             # The series is named as on the amplitude panel (MODE_SERIES); it
             # holds the frequency setting, which belongs to one levitation.
@@ -3965,21 +4210,23 @@ def precalibration() -> Dashboard:
                 "f0, the line is near the edge of its search window or has left it. 'rms (V)': "
                 "the square root of the mean line power, as in 'Mode amplitude'. 'SNR': the "
                 "median peak over the median PSD of the search window; about 8 dB means no "
-                f"line, {LINE_SNR_DB:g} dB or more a clear one. The frequency settings are in "
-                f"'Mode settings' on dashboard {DASHBOARDS['signal'][1]}."
+                f"line, {LINE_SNR_DB:g} dB or more a clear one. 'P / quiet', quiet or not: the "
+                f"mean line power of the newest hour over that of the quietest {QUIET_HOURS} "
+                "hours of the last day, the 24 hours up to the newest chunk, as far as they lie "
+                "in the time range; it is also the ratio of the temperatures. The day is cut "
+                f"into windows of {QUIET_HOURS} hours counted back from the newest chunk, and a "
+                f"window counts when its chunks span {QUIET_HOURS / 2:g} hour or more and its line is "
+                f"clear (median SNR of {LINE_SNR_DB:g} dB or more). About 1: "
+                "as quiet as the quietest hours of the day; 10: ten times the energy; below 1: "
+                "the newest hour is quieter still. A dash: no such window. The frequency "
+                f"settings are in 'Mode settings' on dashboard {DASHBOARDS['calibration'][1]}."
             ),
             # The newest hour of each levitation: a median over a day is
             # mostly made of the hours before a change, and the plots show the
             # history. The newest chunk of a levitation is found after the
             # filter, so among the chosen runs and modes in the time range.
             query=f"""
-                SELECT
-                    {MODE_LABEL} AS mode,
-                    m.levitation,
-                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS "f (Hz)",
-                    sqrt(avg(m.line_power_v2)) AS "rms (V)",
-                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS "SNR (dB)"
-                FROM (
+                WITH sel AS (
                     SELECT
                         m.mode, m.t, m.freq_hz, m.line_power_v2, m.snr_db, f.levitation,
                         max(m.t) OVER (PARTITION BY f.levitation) AS newest
@@ -3988,17 +4235,41 @@ def precalibration() -> Dashboard:
                     WHERE $__timeFilter(m.t)
                       AND f.run IN (${{run:sqlstring}})
                       AND m.mode IN (${{mode:sqlstring}})
-                ) AS m
+                ),
+                quiet AS (
+                    SELECT levitation, mode, min(p) AS p
+                    FROM (
+                        SELECT levitation, mode, avg(line_power_v2) AS p
+                        FROM sel
+                        WHERE t > newest - interval '1 day'
+                        GROUP BY levitation, mode, floor(extract(epoch FROM newest - t) / {QUIET_HOURS * 3600})
+                        HAVING max(t) - min(t) >= interval '{QUIET_HOURS * 30} minutes'
+                           AND percentile_cont(0.5) WITHIN GROUP (ORDER BY snr_db) >= {LINE_SNR_DB:g}
+                    ) AS windows
+                    GROUP BY levitation, mode
+                )
+                SELECT
+                    {MODE_LABEL} AS mode,
+                    m.levitation,
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.freq_hz) AS "f (Hz)",
+                    sqrt(avg(m.line_power_v2)) AS "rms (V)",
+                    percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db) AS "SNR (dB)",
+                    avg(m.line_power_v2) / nullif(min(q.p), 0) AS "P / quiet"
+                FROM sel m
                 JOIN mode_settings s ON s.levitation = m.levitation AND s.name = m.mode
                 JOIN levitations l ON l.name = m.levitation
+                LEFT JOIN quiet q ON q.levitation = m.levitation AND q.mode = m.mode
                 WHERE m.t > m.newest - interval '1 hour'
                 GROUP BY m.levitation, l.since, m.mode, s.f0_hz
                 ORDER BY l.since DESC, s.f0_hz NULLS LAST, m.mode
             """,
+            # The mode's name takes the rest (a test checks that it fits).
             overrides=[
-                override("f (Hz)", {"decimals": 4, "custom.width": 95}),
+                override("levitation", {"custom.width": 90}),
+                override("f (Hz)", {"decimals": 4, "custom.width": 85}),
                 override("rms (V)", {"unit": "sci", "decimals": 2, "custom.width": 95}),
                 override("SNR (dB)", {"decimals": 1, "custom.width": 85}),
+                override("P / quiet", {"unit": "none", "decimals": 1, "noValue": "-", "custom.width": 85}),
             ],
         ),
         table(
@@ -4050,6 +4321,66 @@ def precalibration() -> Dashboard:
             ],
             no_value=f"No chosen mode has {Q_MIN_STEPS} steps in lock in the chunks counted (see the description)",
         ),
+    )
+    return d
+
+
+# =============================================================================
+# Dashboard 7: calibration
+# =============================================================================
+
+
+def calibration() -> Dashboard:
+    """What the modes are set to, what a temperature still needs, and where
+    that is changed: the forms are on the page of organisation Settings."""
+    d = Dashboard("calibration", time_from="now-24h", refresh="1m", variables=[var_run()])
+    d.row(4, calibration_tile(w=6), lines_tile(w=18))
+    d.row(12, mode_settings_table(w=GRID_COLUMNS, datasource=DATASOURCE))
+    d.row(
+        12,
+        table(
+            "Levitations",
+            w=12,
+            no_value="-",
+            description=(
+                "Each levitation of the magnet (table levitations), the newest first. It lasts "
+                "from 'since' (Central European time) until the next one begins, and every file "
+                "whose data start in that span is measured with its modes. 'files': how many "
+                "files of all runs lie in it, 'newest file' when the newest of them starts. "
+                "'modes' and 'calibrated': how many modes it has, and how many of them have "
+                "conv_per_v and modal_mass. updated_by: 'config', from the worker's "
+                "configuration; else the Grafana login that entered it. A new one is entered "
+                f"with 'Begin a levitation' on page {SETTINGS_TITLE} (see the text beside). "
+                "Current state: not affected by the time range or the run."
+            ),
+            query=f"""
+                SELECT
+                    l.name AS levitation,
+                    {local_time("l.since")} AS since,
+                    coalesce(f.files, 0) AS files,
+                    coalesce({local_time("f.newest")}, 'no file') AS "newest file",
+                    coalesce(s.modes, 0) AS modes,
+                    coalesce(s.calibrated, 0) AS calibrated,
+                    l.updated_by,
+                    l.note
+                FROM levitations l
+                LEFT JOIN (
+                    SELECT levitation, count(*) AS files, max(t_start) AS newest
+                    FROM files
+                    GROUP BY levitation
+                ) AS f ON f.levitation = l.name
+                LEFT JOIN (
+                    SELECT
+                        levitation,
+                        count(*) AS modes,
+                        count(*) FILTER (WHERE conv_per_v IS NOT NULL AND modal_mass IS NOT NULL) AS calibrated
+                    FROM mode_settings
+                    GROUP BY levitation
+                ) AS s ON s.levitation = l.name
+                ORDER BY l.since DESC
+            """,
+        ),
+        calibration_notes(w=12),
     )
     return d
 
@@ -4362,7 +4693,7 @@ def alert_rules() -> dict:
     return {
         "apiVersion": 1,
         "groups": [{
-            "orgId": 1,
+            "orgId": MAIN_ORG_ID,
             "name": RULE_GROUP,
             "folder": FOLDER,
             "interval": "1m",
@@ -4379,8 +4710,10 @@ def alert_rules() -> dict:
 def outputs() -> dict[Path, bytes]:
     """Every generated file: path -> exact bytes."""
     documents = {DASHBOARD_DIR / f"{d.key}.json": d.json()
-                 for d in (overview(), signal(), timeline(), storage(), modes(), precalibration())}
+                 for d in (overview(), signal(), timeline(), storage(), modes(), precalibration(),
+                           calibration())}
     documents[ALERTING_DIR / "rules.json"] = alert_rules()
+    documents[SETTINGS_DIR / "settings.json"] = settings().json()
     # ASCII only and a fixed layout, so the output is the same on every machine.
     return {path: (json.dumps(doc, indent=2, ensure_ascii=True) + "\n").encode("ascii")
             for path, doc in documents.items()}
@@ -4394,7 +4727,7 @@ def main(argv: list[str] | None = None) -> int:
 
     wanted = outputs()
     # A JSON file the generator does not know would still be provisioned.
-    on_disk = set(DASHBOARD_DIR.glob("*.json")) | set(ALERTING_DIR.glob("*.json"))
+    on_disk = {p for d in (DASHBOARD_DIR, ALERTING_DIR, SETTINGS_DIR) for p in d.glob("*.json")}
     strays = sorted(on_disk - set(wanted))
 
     if args.check:

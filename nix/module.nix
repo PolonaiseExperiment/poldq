@@ -21,7 +21,13 @@
 #                          poldq_settings gets its rights on mode_settings.
 #   poldq.service          The worker, "poldq run", in a sandbox.
 #   grafana.service        Reads the database as role grafana; its two
-#                          forms write as role poldq_settings.
+#                          forms write as role poldq_settings. It listens
+#                          only on a unix socket, for nginx.
+#   poldq-grafana-settings.service
+#                          After Grafana: makes its organisation Settings,
+#                          with the forms and their data source (see
+#                          "Grafana" below).
+#   nginx.service          Grafana on grafana.addr and grafana.port.
 #
 # More units, not part of that chain:
 #
@@ -313,6 +319,118 @@ let
     path = ../grafana/alerting/rules.json;
     name = "poldq-alert-rules.json";
   };
+
+  # Who may change what. Grafana lets every user of an organisation, an
+  # anonymous one too, send any query to any data source of that
+  # organisation (permissions per data source exist only in Grafana
+  # Enterprise and Cloud). So the forms and their data source poldq-settings
+  # are in an organisation of their own, Settings. Its members are the
+  # people the admin made members, after logging in, and visitors from
+  # grafana.trustedNetworks, without logging in: nginx names them to Grafana
+  # as user trustedLogin (Grafana's auth proxy), a member that
+  # poldq-grafana-settings makes. Anonymous visitors, the wall display
+  # among them, are in the main organisation (id 1), which has the
+  # read-only data source alone, and so change nothing.
+  #
+  # Id and name: SETTINGS_ORG_ID and SETTINGS_ORG_NAME of grafana/build.py,
+  # whose links name the id; trustedLogin is its TRUSTED_LOGIN.
+  settingsOrg = {
+    id = 2;
+    name = "Settings";
+  };
+  trustedLogin = "trusted-network";
+  # The page of the forms, made by grafana/build.py for that organisation.
+  settingsPage = builtins.path {
+    path = ../grafana/settings/settings.json;
+    name = "poldq-settings-page.json";
+  };
+  # Role poldq_settings may change mode_settings and add or move a
+  # levitation, and nothing else (grantsAfterSql above). See the data source
+  # poldq below for url, sslmode and maxOpenConns.
+  settingsDatasource = pkgs.writeText "poldq-settings-datasource.json" (
+    builtins.toJSON {
+      name = "poldq-settings";
+      uid = "poldq-settings";
+      type = "grafana-postgresql-datasource";
+      access = "proxy";
+      url = "/run/postgresql";
+      user = "poldq_settings";
+      isDefault = true;
+      jsonData = {
+        database = "poldq";
+        sslmode = "disable";
+        maxOpenConns = 2;
+      };
+    }
+  );
+
+  # Grafana listens only on this unix socket, which belongs to nginx's
+  # group: no other user of the machine reaches Grafana but through nginx.
+  grafanaSocket = config.services.grafana.settings.server.socket;
+  # The header in which nginx names the Grafana user of a visitor from a
+  # trusted network. nginx sets it on every request, empty (that is: not
+  # sent) for every other visitor, so that the same header from a browser
+  # never reaches Grafana.
+  userHeader = "X-Poldq-User";
+  # The admin's password, handed to Grafana and to poldq-grafana-settings by
+  # systemd, which reads the file as root.
+  adminCredential = "admin-password:${toString cfg.grafana.adminPasswordFile}";
+
+  # Organisation Settings through Grafana's HTTP API, as admin: Grafana
+  # cannot make an organisation from a file, and stops if a provisioning
+  # file names one that does not exist. Every step can be done again.
+  settingsSetup = pkgs.writeShellScript "poldq-grafana-settings" ''
+    set -euo pipefail
+    PATH=${
+      lib.makeBinPath [
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.jq
+      ]
+    }
+    url=http://localhost
+    org=${toString settingsOrg.id}
+    jar=$(mktemp)
+    # One request as admin; the answer on standard output.
+    grafana() {
+      curl --silent --show-error --fail-with-body --unix-socket ${grafanaSocket} \
+        --cookie "$jar" --cookie-jar "$jar" --header 'Content-Type: application/json' "$@"
+    }
+    in_org() { grafana --header "X-Grafana-Org-Id: $org" "$@"; }
+
+    until curl --silent --fail --output /dev/null --unix-socket ${grafanaSocket} $url/api/health; do
+      sleep 1
+    done
+    jq --null-input --rawfile password "$CREDENTIALS_DIRECTORY/admin-password" \
+      '{user: ${builtins.toJSON config.services.grafana.settings.security.admin_user}, password: ($password | trim)}' \
+      | grafana --data @- --output /dev/null $url/login
+
+    if ! grafana --output /dev/null $url/api/orgs/$org 2>/dev/null; then
+      grafana --data '{"name": "${settingsOrg.name}"}' --output /dev/null $url/api/orgs
+    fi
+    if [ "$(grafana $url/api/orgs/$org | jq --raw-output .name)" != ${settingsOrg.name} ]; then
+      echo "Grafana's organisation $org is not ${settingsOrg.name}; the dashboards link to it by that id" >&2
+      exit 1
+    fi
+
+    if in_org --output /dev/null $url/api/datasources/uid/poldq-settings 2>/dev/null; then
+      in_org --request PUT --data @${settingsDatasource} --output /dev/null $url/api/datasources/uid/poldq-settings
+    else
+      in_org --data @${settingsDatasource} --output /dev/null $url/api/datasources
+    fi
+    jq --null-input --slurpfile page ${settingsPage} '{dashboard: $page[0], overwrite: true}' \
+      | in_org --data @- --output /dev/null $url/api/dashboards/db
+    ${lib.optionalString (cfg.grafana.trustedNetworks != [ ]) ''
+
+      # The first request in its name makes the user (Grafana's auth proxy,
+      # auto_sign_up), in the main organisation only.
+      curl --silent --show-error --fail --output /dev/null --unix-socket ${grafanaSocket} \
+        --header '${userHeader}: ${trustedLogin}' $url/api/user
+      if ! grafana $url/api/orgs/$org/users | jq --exit-status 'any(.login == "${trustedLogin}")' > /dev/null; then
+        grafana --data '{"loginOrEmail": "${trustedLogin}", "role": "Viewer"}' --output /dev/null $url/api/orgs/$org/users
+      fi
+    ''}
+  '';
 
   # Where Grafana's secret key is read from. If the operator gives no file,
   # grafana.service creates one on its first start (see preStart below).
@@ -734,10 +852,11 @@ in
         default = "127.0.0.1";
         example = "0.0.0.0";
         description = ''
-          Address Grafana listens on. The default is reachable only from
-          this machine. To serve one network only, for example a WireGuard
-          VPN, listen on every address and open the port only on that
-          network's interface:
+          Address on which nginx serves Grafana (Grafana itself listens
+          only on a unix socket, for nginx). The default is reachable only
+          from this machine. To serve one network only, for example a
+          WireGuard VPN, listen on every address and open the port only on
+          that network's interface:
 
               services.poldq.grafana.addr = "0.0.0.0";
               networking.firewall.interfaces.wg0.allowedTCPPorts = [ 3000 ];
@@ -750,7 +869,61 @@ in
       port = mkOption {
         type = types.port;
         default = 3000;
-        description = "TCP port Grafana listens on.";
+        description = ''
+          TCP port on which nginx serves Grafana. Grafana's links (in its
+          alert messages, for example) name it, with
+          {option}`services.poldq.grafana.domain`.
+        '';
+      };
+
+      extraPorts = mkOption {
+        type = types.listOf types.port;
+        default = [ ];
+        example = [ 80 ];
+        description = ''
+          More TCP ports on which nginx serves the same Grafana, on the same
+          address and under the same rules: 80, for example, so that a
+          browser needs no port number. Nothing else on the machine may
+          listen there. The firewall is not opened for them.
+        '';
+      };
+
+      trustedNetworks = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "10.100.0.0/24" ];
+        description = ''
+          Networks (an address, or a range like 10.100.0.0/24) whose
+          visitors may change the mode settings and the levitations without
+          logging in. Everyone else changes nothing without a login: only
+          members of Grafana's organisation Settings reach the page of the
+          forms and their data source. See "Who may change what" in
+          module.nix.
+
+          A visitor from such a network who is not logged in is Grafana's
+          user `trusted-network`, a member of organisation Settings with
+          role Viewer; `updated_by` then holds that name. That needs all of:
+          the TCP connection comes from an address in such a network to
+          this machine's own address in it, and not from that address
+          itself, so that no user of this machine counts, whichever of its
+          addresses it connects from or to (headers such as X-Forwarded-For
+          do not count either); the browser names this machine by an IP
+          address or by {option}`services.poldq.grafana.domain` (so that a
+          web page under another name cannot use a visitor's browser, DNS
+          rebinding); and it sends no Grafana login cookie (a visitor who
+          logs in is themselves). All such visitors share that one user, so
+          for them a page that names no organisation is always in the main
+          one: Grafana's switch of organisation does not stay, and the link
+          on dashboard Calibration leads to the forms.
+
+          Only for networks whose every address is a person allowed to
+          change the settings, such as a WireGuard VPN whose peers each
+          have their own key, and in which this machine has one address
+          only: a user of this machine could connect from one of its
+          addresses there to another. So never 127.0.0.0/8. A relay on a
+          machine of such a network (an ssh tunnel, a TCP relay) lets in
+          everyone who can use it.
+        '';
       };
 
       domain = mkOption {
@@ -769,14 +942,15 @@ in
         type = types.bool;
         default = false;
         description = ''
-          Let anyone who can reach Grafana use it without logging in, with
-          Grafana's role Viewer. That role is NOT read-only here: Grafana
-          lets every user send any query to any data source, also to
-          `poldq-settings`, the data source of the forms that edit tables
-          `mode_settings` and `levitations`. So anyone who can reach Grafana
-          can then change the mode settings and the levitations, through
-          the forms or Grafana's HTTP API, and write any name into
-          `updated_by`. The build warns while this is on.
+          Let anyone who can reach Grafana see every dashboard without
+          logging in, with Grafana's role Viewer in its main organisation.
+          They change nothing: the forms and their data source are in
+          organisation Settings, which they cannot reach (see
+          {option}`services.poldq.grafana.trustedNetworks`). But a Viewer
+          may send any query to the data source `poldq`: anyone who can
+          reach Grafana can read every table of the database, through
+          Grafana's HTTP API too, and send queries that keep the machine
+          busy. The build warns while this is on.
         '';
       };
 
@@ -802,21 +976,24 @@ in
         default = null;
         example = "/run/secrets/grafana-admin-password";
         description = ''
-          File holding the first password of Grafana's `admin` user,
-          readable by user `grafana`. If null, the first password is
-          `admin`.
+          File holding the password of Grafana's `admin` user, which must
+          be set. At every start of Grafana, poldq-grafana-settings.service
+          logs in as admin with it to set up organisation Settings. So it
+          must hold the admin's current password: whoever changes that in
+          Grafana changes the file too.
 
-          Grafana reads it only when it creates the admin user, on its very
-          first start on this machine. So the file must exist, and this
-          option must be set, BEFORE the first `nixos-rebuild switch` that
-          enables this module (example-host.nix shows how). Once Grafana
-          has run, this option changes nothing: log in as `admin` and change
-          the password in Grafana (profile, "Change password").
+          Grafana also takes it as the first password, when it creates the
+          admin user on its very first start on this machine; so on a new
+          machine the file must exist before the first `nixos-rebuild
+          switch` that enables this module (example-host.nix shows how).
+          On a machine where Grafana has run, it must hold the password
+          admin has now.
 
           An absolute path, written as a string in quotes, to a file
-          outside the Nix store (every user can read the store) and not
-          under `/home`, `/root` or `/run/user` (the Grafana service cannot
-          see those directories).
+          outside the Nix store (every user can read the store). systemd
+          reads it as root and hands it to the two services, so it may be
+          anywhere else, also under `/home`. Grafana does not start without
+          it.
         '';
       };
     };
@@ -934,6 +1111,16 @@ in
         message = "services.poldq: mock.intervalMinutes (${toString cfg.mock.intervalMinutes}) must divide 60.";
       }
       {
+        assertion = cfg.grafana.adminPasswordFile != null;
+        message = "services.poldq: set grafana.adminPasswordFile, a file with the password of Grafana's admin: poldq-grafana-settings logs in with it to set up the organisation of the forms.";
+      }
+      {
+        # People log in to change the settings, and so does
+        # poldq-grafana-settings.
+        assertion = !(config.services.grafana.settings.auth.disable_login_form or false);
+        message = "services.poldq: Grafana needs its login form; remove services.grafana.settings.auth.disable_login_form.";
+      }
+      {
         assertion = cfg.kiosk.enable -> cfg.grafana.anonymousViewer;
         message = "services.poldq: kiosk.enable needs grafana.anonymousViewer; the wall display's browser does not log in.";
       }
@@ -945,21 +1132,8 @@ in
       }
     ];
 
-    warnings =
-      lib.optional
-        (
-          cfg.grafana.adminPasswordFile == null
-          && !(lib.elem cfg.grafana.addr [
-            "127.0.0.1"
-            "::1"
-            "localhost"
-          ])
-        )
-        "services.poldq: Grafana listens on ${cfg.grafana.addr} and its first admin password is 'admin'. If Grafana has never run on this machine, set services.poldq.grafana.adminPasswordFile before the first switch. If it has run, that option has no effect any more: log in as admin and change the password in Grafana now."
-      # See the option's description, and the data source poldq-settings
-      # below.
-      ++ lib.optional cfg.grafana.anonymousViewer
-        "services.poldq: grafana.anonymousViewer lets anyone who can reach Grafana change the mode settings and the levitations (tables mode_settings and levitations) without logging in: Grafana lets every user, an anonymous one too, send any query to any data source, also to poldq-settings, the data source of the forms. Whatever name the request gives goes into updated_by.";
+    # See the option's description.
+    warnings = lib.optional cfg.grafana.anonymousViewer "services.poldq: grafana.anonymousViewer lets anyone who can reach Grafana read every table of database poldq without logging in, through the data source poldq (also with Grafana's HTTP API), and send it queries that keep the machine busy. Changing the mode settings and the levitations needs a login, or a network in grafana.trustedNetworks.";
 
     # ---- user --------------------------------------------------------------
 
@@ -1257,11 +1431,13 @@ in
 
       settings = {
         server = {
-          http_addr = cfg.grafana.addr;
-          http_port = cfg.grafana.port;
-          # Grafana's own address for links (root_url) is built from this:
-          # http://<domain>:<http_port>/
+          # Only on the socket (grafanaSocket above), which nginx's group may
+          # open (socket_mode 0660); nginx serves it on grafana.addr.
+          protocol = "socket";
+          socket_gid = config.ids.gids.nginx;
           domain = cfg.grafana.domain;
+          # Grafana's own address, for its links.
+          root_url = "http://${cfg.grafana.domain}:${toString cfg.grafana.port}/";
         };
 
         security = {
@@ -1270,15 +1446,36 @@ in
           # Nix store. The NixOS Grafana module refuses to build without a
           # secret key.
           secret_key = "$__file{${secretKeyFile}}";
-          admin_password = mkIf (cfg.grafana.adminPasswordFile != null) "$__file{${toString cfg.grafana.adminPasswordFile}}";
+          # adminCredential above.
+          admin_password = "$__file{/run/credentials/grafana.service/admin-password}";
           # No avatar images from gravatar.com (see "without internet" below).
           disable_gravatar = true;
+          # A change must come from a page of this Grafana, also without a
+          # login cookie (from a trusted network): Grafana refuses it if the
+          # browser says it comes from a page under another host name
+          # (header Origin, compared with Host).
+          csrf_always_check = true;
         };
 
         "auth.anonymous" = mkIf cfg.grafana.anonymousViewer {
           enabled = true;
           org_role = "Viewer";
         };
+
+        # The user that nginx names for a visitor from a trusted network
+        # (userHeader, trustedLogin above). Grafana makes it on its first
+        # request, in the main organisation with role Viewer.
+        "auth.proxy" = mkIf (cfg.grafana.trustedNetworks != [ ]) {
+          enabled = true;
+          header_name = userHeader;
+          header_property = "username";
+          auto_sign_up = true;
+        };
+
+        # Grafana Live, its websockets, off: nothing here uses them, and
+        # Grafana would refuse every one, because nginx gives it the host
+        # name without the port the browser's Origin has.
+        live.max_connections = 0;
 
         # Grafana must not download plugins by itself. Without this, Grafana
         # 13.3 fetches nineteen plugins from grafana.com when it starts, the
@@ -1311,23 +1508,16 @@ in
       provision = {
         enable = true;
 
-        # Two data sources on the same database, both of the plugin's type.
-        # The dashboards and alert rules refer to them by uid.
+        # The data source of the main organisation; the dashboards and
+        # alert rules refer to it by uid.
         #
         #   poldq (uid poldq-pg)  role grafana, reads everything, writes
         #                         nothing. The default data source.
-        #   poldq-settings        role poldq_settings, for the form that
-        #                         edits tables mode_settings and
-        #                         levitations, and may nothing else
-        #                         (grantsAfterSql above).
         #
-        # Grafana does not limit who uses poldq-settings: every Grafana user,
-        # role Viewer included, may send any query to any data source
-        # (permissions per data source exist only in Grafana Enterprise and
-        # Cloud). So everyone who can log in to Grafana, and with
-        # grafana.anonymousViewer everyone who can reach it, can change those
-        # columns, through the forms or Grafana's HTTP API; updated_by
-        # holds whatever name the request gives. The grants are the limit.
+        # The forms' data source, poldq-settings, is in organisation
+        # Settings (settingsDatasource above), and not here: every user of
+        # this organisation, an anonymous one too, could use it. It used to
+        # be here as well; deleteDatasources removes that copy.
         #
         # url: a value starting with "/" is the DIRECTORY of the PostgreSQL
         # unix socket (plugin 13.0.7, pkg/postgresql/postgres.go; Grafana
@@ -1360,19 +1550,11 @@ in
                 maxOpenConns = 10;
               };
             }
+          ];
+          deleteDatasources = [
             {
               name = "poldq-settings";
-              uid = "poldq-settings";
-              type = "grafana-postgresql-datasource";
-              access = "proxy";
-              url = "/run/postgresql";
-              user = "poldq_settings";
-              editable = false;
-              jsonData = {
-                database = "poldq";
-                sslmode = "disable";
-                maxOpenConns = 2;
-              };
+              orgId = 1;
             }
           ];
         };
@@ -1445,6 +1627,108 @@ in
           (umask 077 && head -c 32 /dev/urandom | base64 > ${generatedSecretKey})
         fi
       '';
+      serviceConfig.LoadCredential = [ adminCredential ];
+    };
+    # Grafana gives its socket to nginx's group, of which it must be a member.
+    users.users.grafana.extraGroups = [ "nginx" ];
+
+    # After every start of Grafana (partOf: a restart of Grafana runs it again).
+    systemd.services.poldq-grafana-settings = {
+      description = "poldq: Grafana's organisation Settings, with the forms";
+      after = [ "grafana.service" ];
+      requires = [ "grafana.service" ];
+      partOf = [ "grafana.service" ];
+      wantedBy = [
+        "grafana.service"
+        "multi-user.target"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = settingsSetup;
+        # The owner of the socket.
+        User = "grafana";
+        LoadCredential = [ adminCredential ];
+        # Grafana's first start creates its database.
+        TimeoutStartSec = "10min";
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        NoNewPrivileges = true;
+      };
+    };
+
+    # Grafana for browsers. Every request goes to Grafana with userHeader
+    # set: to trustedLogin for a visitor from a trusted network (see the
+    # option trustedNetworks: the addresses at both ends of the TCP
+    # connection, a host name that cannot be a stranger's, no login
+    # cookie), empty for every other, and empty on the login form, where a
+    # visitor from a trusted network logs in as themselves. An empty value
+    # is not sent, and a header of that name from the browser never is.
+    # trustedLogin is one user for all those visitors, and Grafana keeps
+    # the organisation a user last switched to, so for it a request that
+    # names no organisation is in the main one.
+    services.nginx = {
+      enable = true;
+      commonHttpConfig =
+        let
+          trusted = lib.concatMapStrings (network: "\n  ${network} 1;") cfg.grafana.trustedNetworks;
+        in
+        ''
+          geo $poldq_from_trusted {
+            default 0;${trusted}
+          }
+          geo $server_addr $poldq_to_trusted {
+            default 0;${trusted}
+          }
+          # This machine to itself.
+          map "$remote_addr $server_addr" $poldq_from_here {
+            default 0;
+            "~^(\S+) \1$" 1;
+          }
+          map $host $poldq_known_name {
+            default 0;
+            "~^[0-9.]+$" 1;
+            ${builtins.toJSON (lib.toLower cfg.grafana.domain)} 1;
+          }
+          # Grafana's login cookie (its default login_cookie_name).
+          map "$poldq_from_trusted$poldq_to_trusted$poldq_from_here$poldq_known_name$cookie_grafana_session" $poldq_user {
+            default "";
+            1101 ${trustedLogin};
+          }
+          map "$poldq_user:$http_x_grafana_org_id" $poldq_org_id {
+            default $http_x_grafana_org_id;
+            "${trustedLogin}:" 1;
+          }
+        '';
+      virtualHosts.poldq-grafana = {
+        listen = map (port: {
+          # nginx writes an IPv6 address in brackets.
+          addr = if lib.hasInfix ":" cfg.grafana.addr then "[${cfg.grafana.addr}]" else cfg.grafana.addr;
+          inherit port;
+        }) ([ cfg.grafana.port ] ++ cfg.grafana.extraPorts);
+        locations =
+          let
+            toGrafana = user: org: {
+              proxyPass = "http://unix:${grafanaSocket}";
+              recommendedProxySettings = false;
+              # Host: Grafana compares it with Origin (csrf_always_check).
+              # A slow panel query gets ten minutes, not nginx's one.
+              extraConfig = ''
+                proxy_set_header Host $host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $remote_addr;
+                proxy_set_header ${userHeader} ${user};
+                proxy_set_header X-Grafana-Org-Id ${org};
+                proxy_read_timeout 10m;
+              '';
+            };
+          in
+          {
+            "/" = toGrafana "$poldq_user" "$poldq_org_id";
+            "= /login" = toGrafana ''""'' "$http_x_grafana_org_id";
+          };
+      };
     };
 
     # ---- wall display ------------------------------------------------------
@@ -1473,8 +1757,14 @@ in
     systemd.services."autovt@tty1" = mkIf cfg.kiosk.enable { enable = false; };
 
     systemd.services.cage-tty1 = mkIf cfg.kiosk.enable {
-      after = [ "grafana.service" ];
-      wants = [ "grafana.service" ];
+      after = [
+        "grafana.service"
+        "nginx.service"
+      ];
+      wants = [
+        "grafana.service"
+        "nginx.service"
+      ];
       # A page that is open keeps the dashboard and the Grafana it loaded, so
       # load it again when a switch changes either (both are in this command).
       restartTriggers = [ config.systemd.services.grafana.serviceConfig.ExecStart ];

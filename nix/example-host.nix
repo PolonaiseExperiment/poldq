@@ -64,13 +64,19 @@
     grafana = {
       # Every address, with the port open on the VPN only (below).
       addr = "0.0.0.0";
-      # Whoever reaches Grafana sees the dashboards and can change the mode
-      # settings; the wall display needs it.
+      # Whoever reaches Grafana sees the dashboards without logging in; the
+      # wall display needs it.
       anonymousViewer = true;
-      # Files with one line, readable by user grafana only, made BEFORE the
-      # first switch: Grafana reads the password only once.
-      # adminPasswordFile = "/var/lib/poldq-secrets/grafana-admin-password";
+      # The VPN may change the mode settings without logging in. Anyone
+      # else logs in, with an account that Grafana's admin made a member of
+      # organisation Settings.
+      trustedNetworks = [ "10.100.0.0/24" ];
+      # One line, readable by root only, made BEFORE the first switch: the
+      # admin's first password, and the one poldq-grafana-settings logs in
+      # with. Whoever changes it in Grafana changes this file too.
+      adminPasswordFile = "/var/lib/poldq-secrets/grafana-admin-password";
     };
+    # A file readable by user grafana only.
     # slackWebhookFile = "/var/lib/poldq-secrets/slack-webhook";
 
     # The machine's monitor shows one dashboard; needs a machine without a

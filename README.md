@@ -54,10 +54,13 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   directory and deleted afterwards. A file processed again whose raw file
   is unchanged is computed from its kept copy alone, without reading the
   archive again.
-- **Shows it in Grafana:** six dashboards (Overview, Signal, Timeline,
-  Storage, Modes, Pre-calibration) and four alert rules (worker stopped, bad
-  file, no new data, SQUID readout out of lock as inferred from the signal).
-  Times are stored in UTC and shown in Central European time.
+- **Shows it in Grafana:** seven dashboards (Overview, Signal, Timeline,
+  Storage, Modes, Pre-calibration, Calibration) and four alert rules (worker
+  stopped, bad file, no new data, SQUID readout out of lock as inferred from
+  the signal).
+  Times are stored in UTC and shown in Central European time. Anyone may
+  look without logging in; the mode settings and the levitations change only
+  on a page of their own, after a login or from a network the machine trusts.
 - **Runs as NixOS services** (`services.poldq`): worker, PostgreSQL and
   Grafana, with no need for the internet. Options add a wall display (one
   dashboard full screen on the machine's monitor), a replay of old data as
@@ -70,7 +73,7 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
 | `src/poldq/` | the worker and the `poldq` command |
 | `src/poldq/schema.sql` | tables and views: the contract between the worker and any display |
 | `config/poldq.example.toml` | every setting, with its default |
-| `grafana/build.py` | writes `grafana/dashboards/` and `grafana/alerting/`; never edit that JSON by hand |
+| `grafana/build.py` | writes `grafana/dashboards/`, `grafana/alerting/` and `grafana/settings/`; never edit that JSON by hand |
 | `nix/` | package, NixOS module, NixOS VM test, an example machine |
 | `tests/` | the tests |
 
@@ -120,7 +123,7 @@ shows what a machine adds to its configuration.
 ```
 .venv/bin/python -m pytest -q
 .venv/bin/python grafana/build.py --check
-.venv/bin/poldq check-sql grafana/dashboards grafana/alerting
+.venv/bin/poldq check-sql grafana/dashboards grafana/alerting grafana/settings
 nix flake check
 ```
 

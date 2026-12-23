@@ -1,0 +1,650 @@
+{
+  "uid": "poldq-calibration",
+  "title": "POLONAISE DQ - Calibration",
+  "tags": [
+    "poldq"
+  ],
+  "schemaVersion": 42,
+  "editable": true,
+  "timezone": "Europe/Berlin",
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timepicker": {
+    "quick_ranges": [
+      {
+        "display": "Last 5 minutes",
+        "from": "now-5m",
+        "to": "now"
+      },
+      {
+        "display": "Last 15 minutes",
+        "from": "now-15m",
+        "to": "now"
+      },
+      {
+        "display": "Last 30 minutes",
+        "from": "now-30m",
+        "to": "now"
+      },
+      {
+        "display": "Last 1 hour",
+        "from": "now-1h",
+        "to": "now"
+      },
+      {
+        "display": "Last 3 hours",
+        "from": "now-3h",
+        "to": "now"
+      },
+      {
+        "display": "Last 6 hours",
+        "from": "now-6h",
+        "to": "now"
+      },
+      {
+        "display": "Last 12 hours",
+        "from": "now-12h",
+        "to": "now"
+      },
+      {
+        "display": "Last 24 hours",
+        "from": "now-24h",
+        "to": "now"
+      },
+      {
+        "display": "Last 2 days",
+        "from": "now-2d",
+        "to": "now"
+      },
+      {
+        "display": "Last 7 days",
+        "from": "now-7d",
+        "to": "now"
+      },
+      {
+        "display": "Last 30 days",
+        "from": "now-30d",
+        "to": "now"
+      },
+      {
+        "display": "Last 90 days",
+        "from": "now-90d",
+        "to": "now"
+      },
+      {
+        "display": "Last 6 months",
+        "from": "now-6M",
+        "to": "now"
+      },
+      {
+        "display": "Last 1 year",
+        "from": "now-1y",
+        "to": "now"
+      },
+      {
+        "display": "Last 2 years",
+        "from": "now-2y",
+        "to": "now"
+      },
+      {
+        "display": "Last 5 years",
+        "from": "now-5y",
+        "to": "now"
+      },
+      {
+        "display": "Yesterday",
+        "from": "now-1d/d",
+        "to": "now-1d/d"
+      },
+      {
+        "display": "Day before yesterday",
+        "from": "now-2d/d",
+        "to": "now-2d/d"
+      },
+      {
+        "display": "This day last week",
+        "from": "now-7d/d",
+        "to": "now-7d/d"
+      },
+      {
+        "display": "Previous week",
+        "from": "now-1w/w",
+        "to": "now-1w/w"
+      },
+      {
+        "display": "Previous month",
+        "from": "now-1M/M",
+        "to": "now-1M/M"
+      },
+      {
+        "display": "Previous year",
+        "from": "now-1y/y",
+        "to": "now-1y/y"
+      },
+      {
+        "display": "Today",
+        "from": "now/d",
+        "to": "now/d"
+      },
+      {
+        "display": "Today so far",
+        "from": "now/d",
+        "to": "now"
+      },
+      {
+        "display": "This week",
+        "from": "now/w",
+        "to": "now/w"
+      },
+      {
+        "display": "This week so far",
+        "from": "now/w",
+        "to": "now"
+      },
+      {
+        "display": "This month",
+        "from": "now/M",
+        "to": "now/M"
+      },
+      {
+        "display": "This month so far",
+        "from": "now/M",
+        "to": "now"
+      },
+      {
+        "display": "This year",
+        "from": "now/y",
+        "to": "now/y"
+      },
+      {
+        "display": "This year so far",
+        "from": "now/y",
+        "to": "now"
+      }
+    ]
+  },
+  "refresh": "1m",
+  "links": [
+    {
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/poldq-overview",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Overview",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Signal",
+      "url": "/d/poldq-signal",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Signal",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Timeline",
+      "url": "/d/poldq-timeline",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Timeline",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Storage",
+      "url": "/d/poldq-storage",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Storage",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Modes",
+      "url": "/d/poldq-modes",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Modes",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    },
+    {
+      "type": "link",
+      "title": "Pre-calibration",
+      "url": "/d/poldq-precalibration",
+      "icon": "dashboard",
+      "tooltip": "POLONAISE DQ - Pre-calibration",
+      "tags": [],
+      "asDropdown": false,
+      "targetBlank": false,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "run",
+        "label": "Run",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "poldq-pg"
+        },
+        "query": {
+          "refId": "run",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC"
+        },
+        "definition": "SELECT coalesce(r.run, '(no data yet)') AS run\nFROM (SELECT 1) AS one\nLEFT JOIN (\n    SELECT run, max(mtime) AS newest\n    FROM files\n    GROUP BY run\n) AS r ON true\nORDER BY r.newest DESC",
+        "refresh": 2,
+        "sort": 0,
+        "multi": true,
+        "includeAll": true,
+        "options": [],
+        "regex": "",
+        "hide": 0,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Calibration",
+      "description": "The modes of the levitation of the newest file that starts in the time range, among the chosen runs (table mode_settings): 'modes', how many it has, and 'calibrated', how many of them have a calibration. A mode temperature needs two numbers per mode: conv_per_v, the motion per volt (metres, or radians for a rotational mode), and modal_mass, the modal mass in kg (for a rotational mode the moment of inertia); the temperature that the force noise stands for needs the quality factor Q as well. Type them in 'Edit mode settings' on page Settings (linked from dashboard Calibration); dashboard POLONAISE DQ - Modes then shows the temperature and the force noise of each calibrated mode. Everything on dashboard POLONAISE DQ - Pre-calibration is in volts and hertz and needs no calibration.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH newest AS (\n    SELECT levitation\n    FROM files\n    WHERE $__timeFilter(t_start)\n      AND run IN (${run:sqlstring})\n    ORDER BY t_start DESC\n    LIMIT 1\n)\nSELECT\n    count(s.name)::float8 AS modes,\n    count(s.name) FILTER (WHERE s.conv_per_v IS NOT NULL\n                            AND s.modal_mass IS NOT NULL)::float8 AS calibrated\nFROM newest\nLEFT JOIN mode_settings s ON s.levitation = newest.levitation\nGROUP BY newest.levitation"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no file in range"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "modes"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "calibrated"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": false
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "h": 4,
+        "w": 18,
+        "x": 6,
+        "y": 0
+      },
+      "type": "stat",
+      "title": "Mode lines",
+      "description": "Whether the lines of the modes are where their frequency settings say, in the newest file that starts in the time range, among the chosen runs (the file of 'Amplitude spectrum of the newest file' on dashboard POLONAISE DQ - Pre-calibration), for the modes of its levitation that have an f0. A mode is in place when its line stands 15 dB or more above the median of its search window (the median SNR of its chunks in that file). 'N of M in place': N of those M modes are. When at least half of them are not, and the worker found lines in that file within 2 Hz of their f0 and outside every search window of the levitation (table 'Detected lines' on dashboard POLONAISE DQ - Signal: the strongest lines of each file), the tile turns red and reads 'moved:' with the frequencies of those lines, in the order of the modes' f0: the magnet was probably levitated anew. Then enter the new levitation from the time the lines moved with 'Begin a levitation' on page Settings (linked from dashboard Calibration), and compare the frequencies the worker then takes with these in 'Edit mode settings'. A single weak mode beside some other line is common and is not reported. 'no tracked mode': no mode of the levitation has an f0 yet; the worker fills them in from the detected lines.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "WITH newest AS (\n    SELECT path, levitation\n    FROM files\n    WHERE path IN (\n        SELECT n.path\n        FROM files n\n        JOIN spectra USING (path)\n        WHERE $__timeFilter(n.t_start)\n          AND n.run IN (${run:sqlstring})\n        ORDER BY n.t_start DESC\n        LIMIT 1\n    )\n),\ntracked AS (\n    SELECT\n        s.f0_hz,\n        coalesce((\n            SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY m.snr_db)\n            FROM modes m\n            WHERE m.path = newest.path\n              AND m.mode = s.name\n        ) >= 15, false) AS found,\n        (\n            SELECT d.f_hz\n            FROM detected_lines d\n            WHERE d.path = newest.path\n              AND abs(d.f_hz - s.f0_hz) <= 2\n              AND NOT EXISTS (\n                  SELECT 1\n                  FROM mode_settings w\n                  WHERE w.levitation = newest.levitation\n                    AND abs(d.f_hz - w.f0_hz) <= w.half_width_hz\n              )\n            ORDER BY d.rank\n            LIMIT 1\n        ) AS now_hz\n    FROM newest\n    JOIN mode_settings s ON s.levitation = newest.levitation\n    WHERE s.f0_hz IS NOT NULL\n)\nSELECT\n    CASE\n        WHEN count(tracked.f0_hz) = 0 THEN 'no tracked mode'\n        WHEN 2 * count(*) FILTER (WHERE NOT found) >= count(*)\n             AND count(now_hz) FILTER (WHERE NOT found) > 0\n        THEN 'moved: ' || string_agg(to_char(now_hz, 'FM9990.00'), ', ' ORDER BY f0_hz)\n                              FILTER (WHERE NOT found) || ' Hz'\n        ELSE count(*) FILTER (WHERE found) || ' of ' || count(*) || ' in place'\n    END AS lines\nFROM newest\nLEFT JOIN tracked ON true\nGROUP BY newest.path"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "noValue": "no file in range"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lines"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "/^moved/",
+                      "result": {
+                        "color": "red",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^lines$/",
+          "values": false
+        },
+        "textMode": "value",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "wideLayout": false
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "type": "table",
+      "title": "Mode settings",
+      "description": "The modes of each levitation (tables mode_settings and levitations), the newest levitation first, as the worker uses them from its next pass. A levitation lasts from 'since' (Central European time) until the next one begins. f0 empty: not known yet; the worker fills it from the detected lines (source auto). conv_per_v (metres per recorded volt), modal_mass (kg) and the quality factor q are the calibration. 'missing': what the mode still lacks for its temperature (f0, conv_per_v, modal_mass) and for the temperature its force noise stands for (q as well). updated_by: 'config', the row follows the worker's configuration; 'poldq', the worker made the row or found the frequency, and the configuration still wins where it gives a value; else the Grafana login sent with a change on page Settings (not checked; 'trusted-network' from a trusted network without a login), and then nothing else changes the row. updated_at: when the row last changed. Current state: not affected by the time range or the run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    s.levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    s.name,\n    s.f0_hz,\n    s.half_width_hz,\n    s.check_snr,\n    s.conv_per_v,\n    s.modal_mass,\n    s.q,\n    coalesce(nullif(concat_ws(', ',\n        CASE WHEN s.f0_hz IS NULL THEN 'f0' END,\n        CASE WHEN s.conv_per_v IS NULL THEN 'conv_per_v' END,\n        CASE WHEN s.modal_mass IS NULL THEN 'modal_mass' END,\n        CASE WHEN s.q IS NULL THEN 'q (for T force)' END\n    ), ''), 'nothing') AS missing,\n    s.source,\n    s.updated_by,\n    to_char(s.updated_at AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN s.updated_at AT TIME ZONE 'Europe/Berlin' - (s.updated_at AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS updated_at\nFROM mode_settings s\nJOIN levitations l ON l.name = s.levitation\nORDER BY l.since DESC, s.f0_hz NULLS LAST, s.name"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "f0_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              },
+              {
+                "id": "decimals",
+                "value": 4
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null",
+                      "result": {
+                        "text": "not known yet",
+                        "index": 0
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "half_width_hz"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix:Hz"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "conv_per_v"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "modal_mass"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "q"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "sci"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "h": 12,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "type": "table",
+      "title": "Levitations",
+      "description": "Each levitation of the magnet (table levitations), the newest first. It lasts from 'since' (Central European time) until the next one begins, and every file whose data start in that span is measured with its modes. 'files': how many files of all runs lie in it, 'newest file' when the newest of them starts. 'modes' and 'calibrated': how many modes it has, and how many of them have conv_per_v and modal_mass. updated_by: 'config', from the worker's configuration; else the Grafana login that entered it. A new one is entered with 'Begin a levitation' on page Settings (see the text beside). Current state: not affected by the time range or the run.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "poldq-pg"
+      },
+      "pluginVersion": "13.3.1",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "poldq-pg"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT\n    l.name AS levitation,\n    to_char(l.since AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN l.since AT TIME ZONE 'Europe/Berlin' - (l.since AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END AS since,\n    coalesce(f.files, 0) AS files,\n    coalesce(to_char(f.newest AT TIME ZONE 'Europe/Berlin', 'YYYY-MM-DD HH24:MI:SS') || CASE WHEN f.newest AT TIME ZONE 'Europe/Berlin' - (f.newest AT TIME ZONE 'UTC') = interval '2 hours' THEN ' CEST (UTC+02:00)' ELSE ' CET (UTC+01:00)' END, 'no file') AS \"newest file\",\n    coalesce(s.modes, 0) AS modes,\n    coalesce(s.calibrated, 0) AS calibrated,\n    l.updated_by,\n    l.note\nFROM levitations l\nLEFT JOIN (\n    SELECT levitation, count(*) AS files, max(t_start) AS newest\n    FROM files\n    GROUP BY levitation\n) AS f ON f.levitation = l.name\nLEFT JOIN (\n    SELECT\n        levitation,\n        count(*) AS modes,\n        count(*) FILTER (WHERE conv_per_v IS NOT NULL AND modal_mass IS NOT NULL) AS calibrated\n    FROM mode_settings\n    GROUP BY levitation\n) AS s ON s.levitation = l.name\nORDER BY l.since DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "noValue": "-"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "h": 12,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "type": "text",
+      "title": "Changing the settings, and the formulas",
+      "description": "The forms are on a page of their own, in Grafana's organisation Settings; anonymous visitors cannot reach it. The formulas are those of view mode_temperature.",
+      "pluginVersion": "13.3.1",
+      "options": {
+        "mode": "markdown",
+        "code": {
+          "language": "plaintext",
+          "showLineNumbers": false,
+          "showMiniMap": false
+        },
+        "content": "The mode settings and the levitations are changed on page\n[Settings](/d/poldq-settings?orgId=2), with 'Edit mode settings' and\n'Begin a levitation'. Grafana opens it after a login with an account\nthat its admin has made a member of organisation Settings,\nand without a login from a network this machine trusts (a VPN, for\nexample). Everyone else sees the tables of this page, which hold the\nsame rows.\n\nPer mode, with P the line power (V^2), f its measured frequency, D the\npower the force feeds into it per second (V^2/s), c = conv_per_v,\nM = modal_mass, k_B the Boltzmann constant:\n\n- temperature: T = M (2 pi f)^2 c^2 P / k_B\n- force noise: S_F = 4 M (M (2 pi f)^2 c^2) D\n- temperature of the force noise: T force = S_F Q / (4 k_B M 2 pi f)\n- quality factor: Q = pi f tau, tau the ring-down time of the amplitude\n\nconv_per_v is the motion per **recorded** volt: it holds for the gain of\nthe readout at which it was found. Nothing records the gain yet, so enter\na change of gain as a new levitation, from the time of the change; give\nit the conv_per_v of the new gain, and check the f0 that the worker then\nfills in."
+      }
+    }
+  ]
+}
