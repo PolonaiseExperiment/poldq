@@ -1972,7 +1972,7 @@ def test_the_wall_fits_its_screen(wall, plots, fifth):
 # such a change, put the digests that the failing test prints here.
 WALL_WORDS = {
     "Runs shown": "ca1c8aa26add9ef7",
-    "SQUID readout (inferred)": "096ffcaf4b523b87",
+    "SQUID readout (inferred)": "c59e049945ac4c0b",
     "Newest data": "8c150d17174835d6",
     "Worker": "bb4042333da6c602",
     "Calibration": "9176f1f8f24f04ae",
@@ -2066,9 +2066,9 @@ def test_the_tables_of_the_walls_give_volts_with_three_digits(dashboard, title):
 
 
 @pytest.mark.parametrize(("dashboard", "title", "needs"), [
-    ("modes", "Mode temperature (equipartition, kelvin)", "no chosen mode has m/V and mass"),
-    ("modes", "Force noise on each mode (aN/\u221aHz)", "no chosen mode has m/V and mass"),
-    ("signal", "Detection noise beside each mode (pm/\u221aHz)", "no chosen mode has m/V")])
+    ("modes", "Mode temperature (equipartition, kelvin)", ("conv_per_v", "modal_mass")),
+    ("modes", "Force noise on each mode (aN/\u221aHz)", ("conv_per_v", "modal_mass")),
+    ("signal", "Detection noise beside each mode (pm/\u221aHz)", ("conv_per_v",))])
 def test_a_plot_that_needs_a_calibration_says_so_when_it_is_empty(dashboard, title, needs):
     """Without a calibrated mode the query returns no rows (see the test on
     PostgreSQL), and the panel says what may be missing in place of 'No data':
@@ -2076,9 +2076,17 @@ def test_a_plot_that_needs_a_calibration_says_so_when_it_is_empty(dashboard, tit
     series drop that text, so that the tooltip in a gap does not show it.
     The table of the modes wall writes a dash in a cell that needs a calibration."""
     config = find_panel(dashboard, title)["fieldConfig"]
-    assert needs in config["defaults"]["noValue"] and "(dashboard Calibration)" in config["defaults"]["noValue"]
-    assert "in the time range: no data, " in config["defaults"]["noValue"]
-    assert build.NEEDS_CALIBRATION == "needs m/V and mass"
+    # The settings in the words of the form that fills them in.
+    labels = {element["id"]: element["title"] for element in the_form()["options"]["elements"]}
+    words = {column: labels[column][0].lower() + labels[column][1:] for column in ("conv_per_v", "modal_mass")}
+    text = config["defaults"]["noValue"]
+    assert {column for column, word in words.items() if word in text} == set(needs), text
+    assert len(needs) == 1 or f"both {words['conv_per_v']} and {words['modal_mass']}" in text
+    assert "no chosen mode has " in text and "(dashboard Calibration)" in text
+    assert "in the time range: no data, " in text
+    assert build.NEEDS_CALIBRATION == "needs calibration, mass"
+    width = override_value("mode", "The mode in each file", "T (K)", "custom.width")
+    assert len(build.NEEDS_CALIBRATION) * LABEL_CHAR_PX + CELL_CHROME_PX <= width
     assert {"matcher": {"id": "byType", "options": "number"},
             "properties": [{"id": "noValue", "value": None}]} in config["overrides"]
     for column in ("rms (pm)", "T mean (K)", "T median (K)", "T force (K)", "Force (aN/\u221aHz)",
@@ -3301,6 +3309,26 @@ def test_the_chunks_in_the_zeros_at_the_end_of_a_file_hold_no_data(pg):
         "R/few_zeros.tdms": [("in lock", None), ("out of lock", "the output stood still for 0.30 s")]}
 
 
+def test_a_chunk_that_cannot_be_judged_says_why(pg):
+    """'unknown' has two reasons: a row stored before 0.3.0 has none of the
+    readout's numbers, and a chunk of at most three lags of the jump rule has
+    a flat run but no number of jumps. Its flat run alone decides nothing."""
+    add_levitations(pg, [("R/a.tdms", "L2", ago(hours=3))], [])
+    short = "too few samples to count jumps"
+    chunks = [  # rms, jumps, longest flat run (s); state, reason
+        ((None, None, None), ("no data", "NaN or infinity in the chunk")),
+        ((1.0, None, None), ("unknown", "stored before the readout was measured")),
+        ((1.0, None, 0.001), ("unknown", short)),
+        ((1.0, None, 2 * build.OUT_OF_LOCK_FLAT_S), ("unknown", short)),
+        ((1.0, 0, 0.001), ("in lock", None))]
+    for minute, (numbers, _expected) in enumerate(chunks):
+        pg.execute("INSERT INTO chunks (path, t, rms, n_jumps, flat_s)"
+                   " VALUES ('R/a.tdms', %s::timestamptz + %s * interval '1 minute', %s, %s, %s)",
+                   (ago(hours=3), minute, *numbers))
+    got = pg.execute("SELECT state, reason FROM readout_state ORDER BY t").fetchall()
+    assert got == [expected for _numbers, expected in chunks]
+
+
 @pytest.mark.skipif(not os.environ.get("POLDQ_TEST_DSN"), reason="POLDQ_TEST_DSN is not set")
 def test_readout_and_band_panels_on_postgresql():
     """The readout timeline (worst state per time bucket), the band plots
@@ -3343,7 +3371,7 @@ def test_readout_and_band_panels_on_postgresql():
             for minute, state in [(-2, flat),  # before the range
                                   (0, {}), (1, {}), (2, jump), (3, {}),  # one jump: the bucket is 'jump'
                                   (5, {}), (6, flat),
-                                  (10, {"n_jumps": None}), (11, {}),  # stored before 0.3.0
+                                  (10, {"n_jumps": None, "flat_s": None}), (11, {}),  # stored before 0.3.0
                                   (15, {"rms": None}), (16, jump),  # NaN in the chunk
                                   (20, {}),
                                   (25, many)]:
@@ -4814,6 +4842,13 @@ def test_the_table_of_the_mode_shows_the_file_of_the_plots_first(pg):
     assert len(f"2026-07-15 13:05:00 CEST{shown}") * LABEL_CHAR_PX + CELL_CHROME_PX <= width
 
 
+def test_the_table_of_the_mode_names_the_colour_of_its_jumps():
+    """The text says from how many jumps on the number has which colour."""
+    steps = override_value("mode", "The mode in each file", "jumps", "thresholds")["steps"]
+    assert steps == [{"color": build.NEUTRAL, "value": None}, {"color": "yellow", "value": 1}]
+    assert "(chunks.n_jumps; yellow from one)" in find_panel("mode", "The mode in each file")["description"]
+
+
 def test_the_table_of_the_mode_keeps_the_file_of_the_plots_among_more_files_than_it_shows(pg, monkeypatch):
     """The file of the plots is taken before the limit of rows, so that a
     file older than the newest MODE_TABLE_FILES still comes first."""
@@ -4938,7 +4973,7 @@ def test_a_line_that_does_not_stand_out_gives_an_upper_limit_and_a_calibration_a
 def test_where_the_chunks_see_no_line_there_is_no_rms_and_the_table_says_why_there_is_no_temperature(pg, calibrated):
     """A file without a fine spectrum whose chunks see no line: no
     frequency, no rms (the 5 bins around the strongest bin of noise are no
-    line); 'needs m/V and mass' only where the mode lacks them."""
+    line); 'needs calibration, mass' only where the mode lacks them."""
     add_mode_files(pg, calibrated=calibrated)
     pg.execute("UPDATE modes SET snr_db = 5 WHERE path = 'R/C.tdms'")
     c = table_rows(pg)["R/C.tdms"]

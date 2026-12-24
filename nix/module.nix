@@ -85,7 +85,9 @@ let
     if s == "/" then s else lib.removeSuffix "/" s;
   # A path as one word of a unit setting or of a tmpfiles.d line: in quotes,
   # because a folder on a file server may have a space in its name, which
-  # would end the word, and with "%" doubled, which would begin a specifier.
+  # would end the word. A backslash would begin an escape and a double quote
+  # would end the quotes, so each gets a backslash before it; "%" is
+  # doubled, because it would begin a specifier.
   quoted = path: "\"${lib.replaceStrings [ "\\" "\"" "%" ] [ "\\\\" "\\\"" "%%" ] path}\"";
   archiveRoot = withoutSlash cfg.archiveRoot;
   compressedRoot = withoutSlash cfg.compressedRoot;
@@ -1121,9 +1123,10 @@ in
           and cage with it, and systemd starts both again, as after a crash
           (unit `poldq-kiosk-return`, with swayidle). The monitor is dark
           for some seconds meanwhile (cage starts again after 10 s, then the
-          browser loads the page), and NRestarts of `cage-tty1.service`
-          counts these returns as well as crashes. A display that nobody
-          touched since it started is never restarted. A page that keeps
+          browser loads the page). This return never restarts a display that
+          nobody touched since it started; the browser starts afresh once a
+          day all the same. NRestarts of `cage-tty1.service` counts the
+          returns, the daily starts and crashes alike. A page that keeps
           the screen awake (a video, the Screen Wake Lock API) counts as
           use, and while it does, the display does not return.
 
@@ -1452,7 +1455,8 @@ in
     # of one in the file, which is then left out.
     #   systemctl stop poldq-start.timer poldq grafana
     #   sudo -u poldq psql -d poldq -c "DELETE FROM levitations WHERE name <> 'default'; DELETE FROM mode_settings"
-    #   (the two lines above)
+    #   sudo -u poldq psql -d poldq -f /var/lib/poldq/backup/settings-DD.sql
+    #   sudo -u poldq psql -d poldq -c "SELECT setval(pg_get_serial_sequence('logbook', 'id'), max(id)) FROM logbook"
     #   systemctl start grafana poldq-start.timer poldq
     systemd.services.poldq-backup = {
       description = "poldq: copy what people typed into Grafana";

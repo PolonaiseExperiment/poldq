@@ -60,12 +60,14 @@ raw TDMS files ──> poldq ──> PostgreSQL ──> Grafana
   mode at full resolution, reached from a point of a mode on the others)
   and four alert rules (worker
   stopped, bad file, no new data, SQUID readout out of lock as inferred from
-  the signal).
-  Times are stored in UTC and shown in Central European time. Anyone may
-  look without logging in; the mode settings and the levitations change,
-  and the logbook is written, only on pages of their own, after a login or
-  from a network the machine trusts (the machine itself too, if it trusts
-  itself). The logbook's entries show as marks on the plots.
+  the signal); their alerts also go to Slack if the option
+  `services.poldq.slackWebhookFile` names a file with a webhook.
+  Times are stored in UTC and shown in Central European time. Where the
+  option `services.poldq.grafana.anonymousViewer` is on, anyone who reaches
+  Grafana may look without logging in; the mode settings and the levitations
+  change, and the logbook is written, only on pages of their own, after a
+  login or from a network the machine trusts (the machine itself too, if it
+  trusts itself). The logbook's entries show as marks on the plots.
 - **Runs as NixOS services** (`services.poldq`): worker, PostgreSQL and
   Grafana, with no need for the internet, and a daily copy of what people
   typed into the forms (`/var/lib/poldq/backup`). Options add a wall
@@ -164,8 +166,13 @@ computation from the raw files. What to know when reading the numbers:
 - the force noise assumes a mode that rings much longer than a chunk lasts;
   for one that does not it reads a little low, and while a strongly excited
   mode decays it reads high; it is not valid with feedback cooling;
-- the readout state is inferred from the signal. Its thresholds were checked
-  on the logged readout events of one run.
+- the readout state is inferred from the signal. Its limits for a flat output
+  and for the low-frequency content were checked on the logged readout events
+  of one run, the latter while the tracked modes still counted in the total
+  (before version 0.4.0); the rule that counts jumps was checked on other
+  data, without such a log. The number of jumps is not a rate of resets: two
+  jumps less than about 2 ms apart count as one, and a fast, strong
+  oscillation can count as thousands.
 
 ## License
 

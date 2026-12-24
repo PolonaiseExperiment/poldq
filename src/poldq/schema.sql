@@ -122,7 +122,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     p2p    double precision,                 -- max - min
     kurtosis double precision,               -- excess kurtosis; spikes/blips push it up
     -- The readout (view readout_state). NULL in rows stored before 0.3.0,
-    -- and where the chunk holds NaN or infinity.
+    -- and where the chunk holds NaN or infinity. In a chunk of a few samples
+    -- n_jumps is NULL too, and max_step_v in a still shorter one
+    -- (metrics.readout).
     min      double precision,               -- volts
     max      double precision,
     -- Largest change over 0.5 ms (at least one sample), volts.
@@ -583,7 +585,9 @@ CROSS JOIN LATERAL (
 --                  run is a rail and reads 'out of lock'. The last stored
 --                  chunk is taken to end with the file, also when the
 --                  worker left out a rest shorter than half a chunk.
---   'unknown'      stored before 0.3.0, without the readout columns
+--   'unknown'      stored before 0.3.0, without the readout columns, or too
+--                  few samples to count jumps (n_jumps is NULL: a chunk of
+--                  at most three lags of the jump rule, metrics.readout)
 --   'out of lock'  - the output stood still for 0.1 s or longer: a working
 --                    readout always shows some noise, and an unlocked loop
 --                    rails at a constant value;
@@ -616,7 +620,8 @@ SELECT c.path, f.run, c.t,
        CASE
            WHEN c.rms IS NULL THEN 'NaN or infinity in the chunk'
            WHEN c.t >= zeros.t THEN zeros.reason
-           WHEN c.n_jumps IS NULL OR c.flat_s IS NULL THEN 'stored before the readout was measured'
+           WHEN c.flat_s IS NULL THEN 'stored before the readout was measured'
+           WHEN c.n_jumps IS NULL THEN 'too few samples to count jumps'
            WHEN c.flat_s >= 0.1 AND NOT flat.in_zeros
                THEN format('the output stood still for %s s', round(c.flat_s::numeric, 2))
            WHEN c.n_jumps >= 10 THEN format('%s jumps', c.n_jumps)

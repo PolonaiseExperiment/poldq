@@ -268,9 +268,12 @@ SPECTRUM_HEADROOM = 1.3
 SPECTRUM_STEP_HZ = 50
 SPECTRUM_TOP_HZ = 500
 
-# Status colours are used for a verdict (on a file, on the worker's last pass,
-# on FLAC copies that failed) and nothing else. Ordinary series are blue so
-# that a green line is never read as "good".
+# Grafana's green, yellow and red say whether something is as it should be (a
+# file, the worker, FLAC copies, the readout, the lines of the modes and so
+# on) and nothing else, but for the line of a mode without a colour in
+# MODE_COLORS, which takes one of Grafana's palette; the grey also draws what
+# is no verdict (medians, gaps). Ordinary series are blue so that a green line
+# is never read as "good".
 VERDICT_COLORS = {"good": "green", "warn": "yellow", "bad": "red", "unknown": "#808080"}
 SERIES_COLOR = "blue"
 # Volts with an SI prefix and three significant digits ("1.23 mV", "45.6 uV"):
@@ -284,11 +287,14 @@ NEUTRAL = "text"  # Grafana's name for the theme's text colour
 # dashboard. The hues are the first six of matplotlib's default cycle (blue,
 # orange, green, red, purple, brown), so that a mode looks as in figures
 # made with it. The shades are picked for the dark panels: neighbours in
-# the list stay apart for red-green colour-blind readers too (a distance in
-# OKLab of 8 or more under protanopia and deuteranopia, of 15 or more in
-# normal vision), and each stands out from the panel by 3:1 or more. Lines
-# cross, and not every pair is that far apart: brown is close to orange and
-# to red. Green and red are modes here, not verdicts.
+# the list stay apart for red-green colour-blind readers too (100 times the
+# distance in OKLab is 8 or more under protanopia and deuteranopia, simulated
+# as by Machado et al., 2009, and 15 or more in normal vision), and each
+# stands out from the panel by 3:1 or more. Lines cross, and not every pair
+# is that far apart. The closest: blue and purple (5.3 under protanopia),
+# brown and green, brown and red (5.4 each under deuteranopia); in normal
+# vision brown and orange, brown and red (13), blue and purple (14). Green
+# and red are modes here, not verdicts.
 MODE_COLORS = ["#2e75a3", "#f87004", "#29ae49", "#d71712", "#9169c4", "#b26c4d"]
 # Any other mode: a colour of Grafana's palette, by its name.
 BY_MODE = {"mode": "palette-classic-by-name"}
@@ -335,8 +341,9 @@ READOUT_ALERT_TITLE = "poldq readout out of lock (inferred)"
 # A panel that groups chunks into time buckets shows the worst state of each
 # bucket: the number of a state is its place in this list, counted from 1,
 # and the bucket gets the highest. A bucket is green only if every chunk in
-# it was in lock; 'no data' (NaN or infinity in a chunk) and 'unknown'
-# (stored before the readout was measured) say that a chunk could not be judged.
+# it was in lock; 'no data' (NaN or infinity in a chunk, or the zeros at the
+# end of a file) and 'unknown' (stored before the readout was measured, or
+# too few samples to count jumps) say that a chunk could not be judged.
 READOUT_STATES = [
     ("in lock", "in lock (inferred)", VERDICT_COLORS["good"]),
     ("unknown", "unknown", VERDICT_COLORS["unknown"]),
@@ -775,7 +782,7 @@ def heatmap(title: str, query: str, *, w: int, description: str,
                   "reverse": False},
         "cellValues": {"unit": cell_unit},
         # One hue, low values fade into the background. Blue, because green,
-        # yellow, orange and red mean a verdict on these dashboards.
+        # yellow and red mean a verdict on these dashboards.
         "color": {"mode": "scheme", "scheme": "Blues", "fill": "dark-orange",
                   "scale": "exponential", "exponent": 0.5, "steps": 64, "reverse": False},
         # The default (1e-9) hides every cell <= 1e-9. Decibels are negative.
@@ -2006,7 +2013,8 @@ def readout_timeline(*, w: int, narrow: bool) -> dict:
             "'in lock (inferred)': none of these. Grey: 'no data' (NaN or infinity in the "
             "chunk, or a chunk in the zeros at the end of a file, if they last "
             f"{OUT_OF_LOCK_FLAT_S:g} s or longer, an aborted acquisition) or 'unknown' "
-            "(processed before the readout was measured). The strip is "
+            "(processed before the readout was measured, or a chunk of too few samples to "
+            "count jumps). The strip is "
             "cut into time buckets of about 1/300 of the time range, and each bucket shows "
             "the worst state of its chunks, so one bad chunk is never hidden; hover over a "
             "bar for its time. Where there is no bar, no chunk was stored (no file, or a "
@@ -2059,9 +2067,10 @@ PULSE_TUBE_SERIES = "pulse-tube lines"
 # lower edge as it begins the series name (0, 1, 2 or 3, 4 to 7, 8 and up;
 # the default edges give one band each). The bands are configurable, and
 # Grafana matches series by name only. Magenta is none of the modes' hues
-# nor a verdict's (in OKLab, each shade is 12 or more from all of them but
-# the palest, near the theme's text), and each stands out from a dark panel
-# by 3:1 or more. The pulse-tube lines are the text colour, dashed.
+# nor a verdict's (in normal vision, 100 times the distance in OKLab, each
+# shade is about 12 or more from all of them; the palest is near the theme's
+# text), and each stands out from a dark panel by 3:1 or more. The pulse-tube
+# lines are the text colour, dashed.
 BAND_SHADES = [("0", "#ffc3e4"), ("1", "#f4a4d1"), ("[23]", "#e779bb"), ("[4-7]", "#d153a2"),
                (r"[89]|\d{2,}", "#b53989")]
 BAND_SQL = """
@@ -3347,8 +3356,8 @@ def signal() -> Dashboard:
             log_y=True,
             per_mode=True,
             min_interval=MIN_BUCKET,
-            no_value=(f"No noise in the time range: no data, or no chosen mode has m/V (dashboard "
-                      f"{CALIBRATION_TITLE})"),
+            no_value=(f"No noise in the time range: no data, or no chosen mode has a "
+                      f"calibration (m/V) (dashboard {CALIBRATION_TITLE})"),
             description=(
                 "The detection noise near each mode, as a motion of the magnet (view "
                 "mode_temperature, noise_psd): how small a motion the readout can see. It is "
@@ -4494,8 +4503,8 @@ def modes() -> Dashboard:
             log_y=True,
             per_mode=True,
             min_interval=MIN_BUCKET,
-            no_value=(f"No temperature in the time range: no data, or no chosen mode has m/V and mass "
-                      f"(dashboard {CALIBRATION_TITLE})"),
+            no_value=(f"No temperature in the time range: no data, or no chosen mode has both "
+                      f"calibration (m/V) and mass (kg) (dashboard {CALIBRATION_TITLE})"),
             description=(
                 "T = M (2 pi f)^2 c^2 P / k_B per mode (view mode_temperature): the mean "
                 "energy of the mode in units of k_B, from the line power P (V^2, as in the "
@@ -4535,7 +4544,7 @@ def modes() -> Dashboard:
             per_mode=True,
             min_interval=FORCE_BUCKET,
             no_value=(f"No force noise in the time range: no data, no line {LINE_SNR_DB:g} dB above the noise, "
-                      f"or no chosen mode has m/V and mass (dashboard {CALIBRATION_TITLE})"),
+                      f"or no chosen mode has both calibration (m/V) and mass (kg) (dashboard {CALIBRATION_TITLE})"),
             description=(
                 "The random force on each mode, from how far its motion (amplitude and phase) "
                 "moves from one minute to the next (view mode_temperature). Unlike the "
@@ -5257,7 +5266,7 @@ N_BY_CHANCE_WORDS = ("for a file with a line, noise alone gives an N up to about
                      "scatters; for a file without one, less, since the strongest bin of noise and its "
                      "neighbours are then left out")
 N_SPREAD = 1.2
-NEEDS_CALIBRATION = "needs m/V and mass"
+NEEDS_CALIBRATION = "needs calibration, mass"
 
 # The mode of the Mode variable (`focus`): its value is the mode's name, or
 # a series name that ends in it in brackets (MODE_LINK).
@@ -6103,7 +6112,7 @@ def mode_files(*, w: int) -> dict:
             f"fills, {LINE_SHAPE_WORDS}; 'N by chance': how many of the bins counted noise alone gives on "
             f"average, ± how much that scatters (about {N_SPREAD:g} times its root: neighbouring bins share "
             f"their fluctuations; {N_BY_CHANCE_WORDS}). 'jumps': the jumps of the readout in the file "
-            "(chunks.n_jumps; orange from one): a jump spreads over the whole spectrum of the file and lifts "
+            "(chunks.n_jumps; yellow from one): a jump spreads over the whole spectrum of the file and lifts "
             "its floor and wings. 'T (K)': the energy in the line as a temperature, M (2πf)^2 c^2 P / k_B, "
             "with c the calibration (m/V) and M the mass (kg), and its error as for 'rms'; it needs both "
             f"(dashboard {calibration}). The energy of a mode changes over its ring-down time, so beyond "
@@ -6140,7 +6149,7 @@ def mode_files(*, w: int) -> dict:
                 "decimals": 0, "custom.width": 70, "color": {"mode": "thresholds"},
                 "thresholds": thresholds((NEUTRAL, None), (VERDICT_COLORS["warn"], 1)),
                 "custom.cellOptions": {"type": "color-text"}}),
-            override("T (K)", {"custom.width": 170}),
+            override("T (K)", {"custom.width": 200}),
         ],
     )
 
