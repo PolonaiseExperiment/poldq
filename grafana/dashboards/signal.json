@@ -833,7 +833,7 @@
       },
       "type": "timeseries",
       "title": "Readout: jumps per chunk",
-      "description": "The number of jumps in a chunk (see 'Readout: largest step in 0.5 ms'); each point is the most of one chunk in the time bucket. Steps less than about 2 ms apart count as one jump; what stays above the threshold longer counts once per 3.5 ms, so a readout that resets all the time, or oscillates fast and strongly, shows thousands. The dashed line is 10: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Pre-calibration, POLONAISE DQ - Modes and POLONAISE DQ - Overview; 1 to 9 make it 'jump (inferred)'.",
+      "description": "The number of jumps in a chunk (see 'Readout: largest step in 0.5 ms'); each point is the most of one chunk in the time bucket. Steps less than about 2 ms apart count as one jump; what stays above the threshold longer counts once per 3.5 ms, so a readout that resets all the time, or oscillates fast and strongly, shows thousands. The dashed line is 10: from there a chunk is 'out of lock (inferred)' in 'SQUID readout (inferred)' on dashboards POLONAISE DQ - Pre-calibration, POLONAISE DQ - Modes and POLONAISE DQ - Overview; 1 to 9 make it 'jump (inferred)'. The axis is linear up to 1 and logarithmic above.",
       "datasource": {
         "type": "grafana-postgresql-datasource",
         "uid": "poldq-pg"
@@ -863,6 +863,11 @@
             "pointSize": 3,
             "showPoints": "always",
             "axisLabel": "",
+            "scaleDistribution": {
+              "type": "symlog",
+              "log": 10,
+              "linearThreshold": 1
+            },
             "thresholdsStyle": {
               "mode": "dashed"
             }

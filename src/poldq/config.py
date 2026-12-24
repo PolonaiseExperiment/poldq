@@ -106,6 +106,11 @@ class Worker:
 DEFAULT_MODES = tuple(Mode(f"mode{i}") for i in range(1, 7))
 
 
+# The threshold for a jump of the readout is at most this (volts; see
+# metrics.JUMP_SIGMAS), and at least 2 x metrics.jump_min_v.
+JUMP_CAP_V = 1.0
+
+
 @dataclass(frozen=True)
 class Metrics:
     chunk_s: float = 60.0
@@ -125,7 +130,8 @@ class Metrics:
     # bands and summed in chunks.pt_power_v2. 0 = none.
     pulse_tube_hz: float = 0.0
     # An abrupt step of the output larger than this counts as a jump of the
-    # readout (volts; chunks.n_jumps; see metrics.JUMP_LAG_S).
+    # readout (volts; chunks.n_jumps; see metrics.JUMP_LAG_S). At most
+    # JUMP_CAP_V / 2: a larger value would change nothing.
     jump_min_v: float = 0.1
     # The spectrum at full resolution (table spectra_fine): from 0 Hz to
     # fine_top_hz, in bins of 1 / fine_stretch_s.
@@ -324,6 +330,9 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("metrics.pulse_tube_hz must be 0 (no pulse tube) or a positive, finite frequency")
     if not 0 < m.jump_min_v < math.inf:
         raise ConfigError("metrics.jump_min_v must be positive and finite")
+    if m.jump_min_v > JUMP_CAP_V / 2:
+        raise ConfigError(f"metrics.jump_min_v must be at most {JUMP_CAP_V / 2:g} V: a step of more than about "
+                          "that always counts as a jump, so a larger value would change nothing")
     if not 0 < m.fine_top_hz < math.inf or not 0 < m.fine_stretch_s < math.inf:
         raise ConfigError("metrics.fine_top_hz and metrics.fine_stretch_s must be positive and finite")
     if cfg.worker.jobs < 1:

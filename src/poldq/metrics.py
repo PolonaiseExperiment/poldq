@@ -24,7 +24,7 @@ import scipy.fft
 from scipy.ndimage import median_filter
 from scipy.signal import get_window
 
-from .config import Metrics, Mode
+from .config import JUMP_CAP_V, Metrics, Mode
 
 
 @dataclass(frozen=True)
@@ -476,12 +476,12 @@ JUMP_LAG_S = 5e-4
 JUMP_SIGMAS = 30.0
 # The threshold is at least 2 x metrics.jump_min_v: an instant step of more
 # than jump_min_v counts, and a step smoothed over a few tenths of a
-# millisecond needs to be a little higher. It is at most JUMP_CAP_V (volts):
+# millisecond needs to be a little higher. It is at most config.JUMP_CAP_V:
 # a readout that resets a hundred times a second raises the spread of its own
 # td, and with a threshold from the spread alone it would count nothing. With
 # the cap a step of more than about half a volt always counts, and such a
 # readout reads as thousands of jumps a minute: it is not in lock.
-JUMP_CAP_V = 1.0
+#
 # Samples above the threshold no farther apart than this form one run. One
 # step keeps |td| above it for three lags (1.5 ms; a little more if the
 # readout smooths it), and what follows within JUMP_MERGE_S belongs to it. A

@@ -638,8 +638,8 @@ def stat(title: str, query: str, *, w: int, description: str,
 
 
 def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
-               style: str = "points", log_y: bool = False, axis_label: str = "",
-               y_min: float | None = None, y_max: float | None = None,
+               style: str = "points", log_y: bool = False, symlog_y: bool = False,
+               axis_label: str = "", y_min: float | None = None, y_max: float | None = None,
                color: dict | None = None, line_at: float | None = None,
                min_interval: str | None = None, legend: bool = True,
                overrides: list[dict] | None = None, per_mode: bool = False,
@@ -655,6 +655,7 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
                     data, so a pause is a gap in the line.
     "stacked_bars"  One bar from each time stamp to the next.
 
+    `symlog_y`: a log axis that also shows 0, linear up to 1.
     `min_interval` is the smallest $__interval the panel asks for.
     `legend` False leaves the legend out.
     `per_mode` True: one line per mode (column metric made from the mode's
@@ -686,6 +687,8 @@ def timeseries(title: str, query: str, *, w: int, description: str, unit: str,
     custom["axisLabel"] = axis_label
     if log_y:
         custom["scaleDistribution"] = {"type": "log", "log": 10}
+    elif symlog_y:
+        custom["scaleDistribution"] = {"type": "symlog", "log": 10, "linearThreshold": 1}
     defaults: dict = {"unit": unit, "custom": custom,
                       "color": BY_MODE if per_mode else color or fixed(SERIES_COLOR)}
     if y_min is not None:
@@ -2998,6 +3001,7 @@ def signal() -> Dashboard:
             w=6,
             unit="none",
             style="line",
+            symlog_y=True,
             y_min=0,
             line_at=OUT_OF_LOCK_JUMPS,
             min_interval=MIN_BUCKET,
@@ -3008,7 +3012,7 @@ def signal() -> Dashboard:
                 f"threshold longer counts once per {JUMP_APART_MS:g} ms, so a readout that resets all the "
                 "time, or oscillates fast and strongly, shows thousands. The dashed line is "
                 f"{OUT_OF_LOCK_JUMPS}: from there a chunk is {inferred}; 1 to {OUT_OF_LOCK_JUMPS - 1} make it "
-                f"'{READOUT_STATES[-2][1]}'."
+                f"'{READOUT_STATES[-2][1]}'. The axis is linear up to 1 and logarithmic above."
             ),
             query=CHUNK_SQL.format(aggregate="max(c.n_jumps)", name="jumps"),
         ),

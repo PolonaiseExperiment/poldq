@@ -30,10 +30,13 @@
 # (the wall display), or a login of a member of organisation Settings, may
 # change the mode settings, whatever headers, ports or host names a request
 # tries; that the wall display shows the dashboard and writes its picture
-# of the screen; and, last, that it goes back to its own page a minute
-# after a key, and not again untouched. It keeps that picture
-# (kiosk-screen.png) and one taken by the test driver (wall.png) in its
-# output, for a person to look at.
+# of the screen; that a person at the display, in its own Firefox, changes
+# a mode, writes the logbook on its page and from a point of a plot, and
+# crosses an entry out (forms-browser-test.py); and, last, that it goes
+# back to its own page a minute after a key, and not again untouched. It
+# keeps that picture (kiosk-screen.png), the browser's (forms-browser/) and
+# one taken by the test driver (wall.png) in its output, for a person to
+# look at.
 #
 # This is the first place where the three parts of the project (worker,
 # Grafana files, NixOS module) run together. Read a failure here as "one of
@@ -213,7 +216,18 @@ pkgs.testers.runNixOSTest {
       # What programs.firefox.enable makes on a desktop: with this file there,
       # Firefox ignores the policies of its own package.
       environment.etc."firefox/policies/policies.json".text = builtins.toJSON { policies = { }; };
-      environment.systemPackages = [ pkgs.netcat ];
+      environment.systemPackages = [
+        pkgs.netcat
+        # A person at the wall display, in its Firefox (forms-browser-test.py).
+        pkgs.geckodriver
+        (pkgs.writers.writePython3Bin "forms-browser-test" {
+          libraries = [ pkgs.python3Packages.selenium ];
+          flakeIgnore = [
+            "E501"
+            "W503"
+          ];
+        } (builtins.readFile ./forms-browser-test.py))
+      ];
 
       services.poldq = {
         # The synthetic files of the source, written again with their time
@@ -334,6 +348,8 @@ pkgs.testers.runNixOSTest {
     # Grafana's organisation of the forms (SETTINGS_ORG_ID of grafana/build.py).
     IN_SETTINGS = "--header 'X-Grafana-Org-Id: 2'"
     KIOSK_PICTURE = "/var/lib/poldq-kiosk/screen.png"
+    # The program that cage shows on the wall display.
+    KIOSK_PROGRAM = "${nodes.wall.services.cage.program}"
     PRECALIBRATION_WALL = "${nodes.wall.system.build.toplevel}/specialisation/precalibration"
     RETURNING_WALL = "${nodes.wall.system.build.toplevel}/specialisation/returning"
     CURL = "curl --silent --show-error --fail-with-body --user admin:${adminPassword}"
@@ -1552,6 +1568,68 @@ pkgs.testers.runNixOSTest {
         # Firefox's own services go to that proxy, not around it.
         wall.wait_until_succeeds("grep --text '^CONNECT ' /tmp/proxy-9", timeout=120)
         wall.succeed("systemctl stop proxy-9.service")
+
+    with subtest("wall: at the wall display, in its Firefox, a person changes a mode, writes the logbook, crosses out"):
+        # The display's Firefox and address, from the line of its program "exec <firefox> --kiosk <address>".
+        (program,) = [line for line in wall.succeed(f"cat {KIOSK_PROGRAM}").splitlines() if line.startswith("exec ")]
+        _, firefox, _, kiosk_url = shlex.split(program)
+        # As a user without rights, with a home of its own; the pictures go to forms-browser/ of the output.
+        pictures, home = "/tmp/forms-browser", "/tmp/forms-browser-home"
+        wall.succeed(f"install -d -o nobody {pictures} {home}")
+
+        def person(step: str, *what: str, address: str = kiosk_url) -> str:
+            """One step of nix/forms-browser-test.py; what it printed."""
+            status, out = wall.execute(
+                f"cd {home} && sudo -u nobody env HOME={home} forms-browser-test --firefox {firefox}"
+                f" --pictures {pictures} {shlex.quote(address)} {step} {shlex.join(what)} 2>&1"
+            )
+            print(out)
+            t.assertEqual(status, 0, f"the person did not get through step {step}: its last line above says why")
+            return out
+
+        try:
+            mode = "levitation = 'default' AND name = 'mode2'"
+            row = f"SELECT row_to_json(s) FROM mode_settings s WHERE {mode}"
+            before = wall_sql(row)
+            person("settings", "default/mode2", "0.75")
+            t.assertEqual(wall_sql(f"SELECT half_width_hz, updated_by FROM mode_settings WHERE {mode}"),
+                          "0.75|trusted-network", "mode2's half width is not the one saved at the display")
+            wall_sql(
+                "UPDATE mode_settings s SET (half_width_hz, source, updated_at, updated_by) ="
+                " (SELECT o.half_width_hz, o.source, o.updated_at, o.updated_by"
+                f" FROM json_populate_record(s, '{before}') o) WHERE {mode}", "poldq")
+            t.assertEqual(wall_sql(row), before, "mode2's settings are not back as before")
+
+            # Byte for byte as typed: what the requests and Grafana's macros could change.
+            text = "it's a \\ test\nof $__timeFilter(t), ''${run} and <b>bold</b> in the café"
+            person("logbook", text, "wall tester")
+            t.assertEqual(wall_sql(
+                "SELECT encode(convert_to(who, 'UTF8'), 'hex'), entered_as FROM logbook"
+                f" WHERE encode(convert_to(text, 'UTF8'), 'hex') = '{text.encode().hex()}'"
+            ), "wall tester".encode().hex() + "|trusted-network",
+                "the logbook has no entry with the typed text and who, byte for byte, as trusted-network")
+
+            # The display's page over the half hour of the replay's files: points across the whole plot.
+            span = wall_sql(
+                "SELECT (extract(epoch FROM min(t)) * 1000)::bigint, (extract(epoch FROM max(t)) * 1000)::bigint"
+                " FROM mode_temperature WHERE t_k IS NOT NULL AND path LIKE 'Replay_Run01_test/%'"
+            ).split("|")
+            panel = "Mode temperature (equipartition, kelvin)"
+            out = person("point", panel, "checked", address=f"{kiosk_url}&from={span[0]}&to={span[1]}")
+            at = int(out.rsplit("at=", 1)[1].split()[0])
+            entry, t_ms, entered_as = wall_sql(
+                "SELECT id, (extract(epoch FROM t) * 1000)::bigint, entered_as FROM logbook"
+                f" WHERE text LIKE '{panel}, %: checked'"
+            ).split("|")
+            # When has whole seconds.
+            t.assertEqual(int(t_ms), at // 1000 * 1000, "the entry's time is not that of the point")
+            t.assertEqual(entered_as, "trusted-network", "the entry from the point is not entered as trusted-network")
+
+            person("strike", entry)
+            t.assertEqual(wall_sql(f"SELECT struck_at IS NOT NULL FROM logbook WHERE id = {entry}"), "t",
+                          f"entry {entry} is not crossed out")
+        finally:
+            wall.copy_from_machine(pictures, "")
 
     with subtest("wall: a switch leaves the wall display on, and shows what it changed"):
         def cage_unit(name: str) -> str:

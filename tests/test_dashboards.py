@@ -1904,6 +1904,16 @@ def test_readout_thresholds_are_those_of_the_view_and_the_worker():
         "signal", "Readout: longest flat run")["description"]
 
 
+def test_jumps_per_chunk_are_drawn_from_none_to_thousands():
+    """A chunk holds 0 to about 17000 jumps: a linear axis would lay the line
+    at 10 flat on zero, and a plain log axis cannot show 0."""
+    panel = find_panel("signal", "Readout: jumps per chunk")
+    defaults = panel["fieldConfig"]["defaults"]
+    assert defaults["custom"]["scaleDistribution"] == {"type": "symlog", "log": 10, "linearThreshold": 1}
+    assert defaults["min"] == 0
+    assert "linear up to 1 and logarithmic above" in panel["description"]
+
+
 def test_the_lock_is_always_said_to_be_inferred():
     """Wherever a title, description, value text or alert speaks of the lock,
     it says that the state is inferred; a state on the walls' narrow strip,

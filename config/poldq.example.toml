@@ -80,7 +80,8 @@ pulse_tube_hz = 0.0
 # The readout (view readout_state): an abrupt step of the output, within
 # about 0.5 ms, larger than this many volts counts as a jump (a flux jump, or
 # a reset of the flux-locked loop). One flux quantum is typically a few
-# tenths of a volt at the output.
+# tenths of a volt at the output. At most 0.5: a step of more than about
+# half a volt always counts.
 jump_min_v = 0.1
 # The spectrum at full resolution (table spectra_fine), which the dashboard
 # Mode zooms into: the mean PSD of the file's whole stretches of

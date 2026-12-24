@@ -128,6 +128,7 @@ def test_environment_overrides_every_type(tmp_path):
     ('[metrics]\npulse_tube_hz = -1.2\n', "pulse_tube_hz"),
     ('[metrics]\npulse_tube_hz = inf\n', "pulse_tube_hz"),
     ('[metrics]\njump_min_v = 0.0\n', "jump_min_v"),
+    ('[metrics]\njump_min_v = 0.51\n', "jump_min_v must be at most 0.5 V"),
     ('[[metrics.modes]]\nname = "a"\nf0_hz = 1.0\nhalf_width_hz = 0.1\n'
      '[[metrics.modes]]\nname = "a"\nf0_hz = 2.0\nhalf_width_hz = 0.1\n', "own non-empty name"),
     ('[archive\n', "cannot read"),
@@ -137,6 +138,10 @@ def test_bad_files_are_rejected_with_the_key_named(tmp_path, text, message):
     path.write_text(text)
     with pytest.raises(ConfigError, match=message):
         config.load(path, env={})
+
+
+def test_jump_min_v_may_be_half_the_cap():
+    assert config.load(None, env={"POLDQ_METRICS_JUMP_MIN_V": "0.5"}).metrics.jump_min_v == config.JUMP_CAP_V / 2
 
 
 def test_mode_names_are_those_the_website_form_can_edit():
